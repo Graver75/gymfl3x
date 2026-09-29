@@ -19,6 +19,7 @@ class FreeExercise:
     target_reps_max: int = 12
     weight_step: float = 2.5
     machine_name: str | None = None
+    bodyweight: bool = False
 
 
 def touch_action_iso() -> str:
@@ -70,23 +71,25 @@ def next_exercise_id(exercises: list, done_ids: set[int]) -> int | None:
     return None
 
 
-def session_map_text(template_name: str, exercises: list, done_ids: set[int]) -> str:
+def session_map_text(
+    template_name: str,
+    exercises: list,
+    done_ids: set[int],
+    *,
+    session_results: dict[int, str] | None = None,  # noqa: ARG001 — buttons show sets
+    level_strips: list[str] | None = None,
+    replacements: dict[int, str] | None = None,  # noqa: ARG001 — buttons show names
+) -> str:
     total = len(exercises)
     done = sum(1 for ex in exercises if ex.id in done_ids)
     lines = [
         f"{ui.ICO_MAP} {ui.b(template_name)}",
         f"Прогресс: {ui.b(f'{done}/{total}')}",
-        "",
     ]
-    for ex in exercises:
-        if ex.id in done_ids:
-            mark = ui.ICO_DONE
-        elif next_exercise_id(exercises, done_ids) == ex.id:
-            mark = ui.ICO_NEXT
-        else:
-            mark = "▫️"
-        target = f"{ex.target_sets}×{ex.target_reps_min}-{ex.target_reps_max}"
-        lines.append(f"{mark} {ui.b(ex.name)} ({target})")
+    if level_strips:
+        lines.append("")
+        lines.append("📡 <b>Уровни сегодня</b>")
+        lines.extend(level_strips)
     return "\n".join(lines)
 
 
@@ -108,6 +111,7 @@ def free_from_archive(item) -> FreeExercise:
         target_reps_max=item.target_reps_max or 12,
         weight_step=item.weight_step or 2.5,
         machine_name=getattr(item, "machine_name", None),
+        bodyweight=bool(getattr(item, "bodyweight", False)),
     )
 
 
@@ -125,5 +129,6 @@ async def resolve_exercise(session, data: dict):
             target_reps_max=int(free.get("target_reps_max") or 12),
             weight_step=float(free.get("weight_step") or 2.5),
             machine_name=free.get("machine_name"),
+            bodyweight=bool(free.get("bodyweight")),
         )
     return None

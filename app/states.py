@@ -3,7 +3,6 @@ from aiogram.fsm.state import State, StatesGroup
 
 class OnboardingSG(StatesGroup):
     display_name = State()
-    short_code = State()
     age = State()
     body_weight = State()
     height = State()
@@ -16,6 +15,11 @@ class WorkoutSG(StatesGroup):
     pick_template = State()
     pick_archive = State()
     pick_exercise = State()
+    pick_replace = State()
+    confirm_replace = State()
+    replace_photo_wait = State()
+    replace_draft = State()
+    replace_edit_field = State()
     weight = State()
     custom_weight = State()
     reps = State()
@@ -37,16 +41,30 @@ class EditSessionSG(StatesGroup):
 
 class AdminSG(StatesGroup):
     new_template_name = State()
-    new_template_hashtag = State()
     add_exercise_name = State()
     add_exercise_machine = State()
     add_exercise_targets = State()
     edit_exercise_name = State()
     edit_exercise_machine = State()
+    edit_exercise_pair = State()
     edit_exercise_targets = State()
+    edit_archive_pair = State()
+    machine_photo_wait = State()
+    machine_photo_confirm = State()
     set_hours = State()
+    set_backup_hour = State()
+    set_backup_keep = State()
+    set_tokenn_key = State()
     compose_chat = State()
     edit_level_thresholds = State()
+    soft_ask_title = State()
+    soft_ask_instruction = State()
+    soft_ask_audience = State()
+    article_title = State()
+    article_brief = State()
+    article_edit_title = State()
+    article_edit_brief = State()
+    article_hour_custom = State()
 
 
 class ProfileSG(StatesGroup):
@@ -55,3 +73,15 @@ class ProfileSG(StatesGroup):
     edit_name = State()
     edit_code = State()
     edit_age = State()
+    add_coach_memory = State()
+
+
+class TennisSG(StatesGroup):
+    pick_a = State()
+    pick_b = State()
+    enter_score_a = State()
+    enter_score_b = State()
+
+
+class CoachSG(StatesGroup):
+    chatting = State()

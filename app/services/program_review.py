@@ -19,7 +19,9 @@ from app.config import get_settings
 from app.db.models import AppSetting, ScheduleDay, WorkoutTemplate
 from app.db.session import SessionLocal
 from app.services.nn_client import NnStatus, get_nn_status, request_coach
+from app.services.program_changelog import CHANGE_LOG_LIMIT, list_program_changes
 from app.services.reminders import WEEKDAY_NAMES
+from app.data.muscle_groups import muscles_payload, parse_muscle_groups
 
 logger = logging.getLogger("gymflex.program_review")
 
@@ -34,6 +36,14 @@ SETTING_RUN_HISTORY = "hidden_program_review_run_history"
 HISTORY_MAX = 20
 PREVIEW_CHUNK = 3500
 MAX_TOKENS = 2048
+
+
+def _crew_key(base: str, crew_id: int | None) -> str:
+    """Per-crew AppSetting key; None keeps legacy global key."""
+    if crew_id is None:
+        return base
+    return f"{base}:c{int(crew_id)}"
+
 
 ALARM_EMOJI = ui.PROGRAM_ALARM_EMOJI
 
@@ -64,7 +74,8 @@ def parse_review_response(raw: str) -> tuple[str, int]:
 
     data = extract_json_object(raw)
     if not data or not any(
-        data.get(k) for k in ("coverage", "order", "volume", "risks", "improvements")
+        data.get(k)
+        for k in ("coverage", "order", "volume", "risks", "improvements", "changes")
     ):
         text = (raw or "").strip()
         return text, 3
@@ -72,6 +83,7 @@ def parse_review_response(raw: str) -> tuple[str, int]:
     level = clamp_alarm_level(data.get("alarm_level"))
     emoji = alarm_emoji(level)
     sections = [
+        ("Изменения", data.get("changes")),
         ("Покрытие / баланс", data.get("coverage")),
         ("Порядок", data.get("order")),
         ("Объём", data.get("volume")),
@@ -96,6 +108,7 @@ def format_advice_html(advice: str | None) -> str:
     if not text:
         return ""
     section_titles = {
+        "Изменения",
         "Покрытие / баланс",
         "Порядок",
         "Объём",
@@ -129,20 +142,29 @@ def get_program_review_run_status() -> dict[str, Any] | None:
     return dict(_job_running)
 
 
+def set_program_review_progress(**fields: Any) -> None:
+    global _job_running
+    if _job_running is None:
+        return
+    _job_running.update(fields)
+    _job_running["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+
 def any_hidden_job_running() -> bool:
     from app.services.week_plan import is_week_plan_running
 
     return is_week_plan_running() or is_program_review_running()
 
 
-async def build_program_payload(session: AsyncSession) -> dict[str, Any]:
-    schedule_rows = list(
-        (
-            await session.execute(
-                select(ScheduleDay).options(selectinload(ScheduleDay.template))
-            )
-        ).scalars().all()
-    )
+async def build_program_payload(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> dict[str, Any]:
+    sched_q = select(ScheduleDay).options(selectinload(ScheduleDay.template))
+    tpl_q = select(WorkoutTemplate).options(selectinload(WorkoutTemplate.exercises))
+    if crew_id is not None:
+        sched_q = sched_q.where(ScheduleDay.crew_id == crew_id)
+        tpl_q = tpl_q.where(WorkoutTemplate.crew_id == crew_id)
+    schedule_rows = list((await session.execute(sched_q)).scalars().all())
     by_wd = {s.weekday: s for s in schedule_rows}
     schedule: list[dict[str, Any]] = []
     for wd in range(7):
@@ -167,13 +189,7 @@ async def build_program_payload(session: AsyncSession) -> dict[str, Any]:
                 }
             )
 
-    templates_db = list(
-        (
-            await session.execute(
-                select(WorkoutTemplate).options(selectinload(WorkoutTemplate.exercises))
-            )
-        ).scalars().all()
-    )
+    templates_db = list((await session.execute(tpl_q)).scalars().all())
     templates: list[dict[str, Any]] = []
     for tpl in templates_db:
         exercises = []
@@ -184,6 +200,9 @@ async def build_program_payload(session: AsyncSession) -> dict[str, Any]:
                     "position": ex.position,
                     "name": ex.name,
                     "machine_name": ex.machine_name,
+                    "muscles": muscles_payload(parse_muscle_groups(ex.muscle_groups)),
+                    "superset_pair_key": ex.superset_pair_key,
+                    "bodyweight": bool(ex.bodyweight),
                     "target_sets": ex.target_sets,
                     "target_reps_min": ex.target_reps_min,
                     "target_reps_max": ex.target_reps_max,
@@ -199,15 +218,25 @@ async def build_program_payload(session: AsyncSession) -> dict[str, Any]:
             }
         )
 
+    change_log = await list_program_changes(
+        session, limit=CHANGE_LOG_LIMIT, crew_id=crew_id, athlete_facing=True
+    )
+
     return {
         "kind": KIND,
         "schedule": schedule,
         "templates": templates,
+        "change_log": change_log,
     }
 
 
 def program_fingerprint(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    # Fingerprint = current program snapshot only (not change_log history).
+    slim = {
+        "schedule": payload.get("schedule"),
+        "templates": payload.get("templates"),
+    }
+    raw = json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -226,16 +255,31 @@ async def _set_setting(session: AsyncSession, key: str, value: str) -> None:
         row.value = value
 
 
-async def load_stored_advice(session: AsyncSession) -> str | None:
+async def load_stored_advice(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> str | None:
+    val = await _get_setting(session, _crew_key(SETTING_ADVICE, crew_id))
+    if val or crew_id is None:
+        return val
+    # Fallback to legacy global advice until first per-crew run
     return await _get_setting(session, SETTING_ADVICE)
 
 
-async def load_stored_fingerprint(session: AsyncSession) -> str | None:
+async def load_stored_fingerprint(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> str | None:
+    val = await _get_setting(session, _crew_key(SETTING_FINGERPRINT, crew_id))
+    if val or crew_id is None:
+        return val
     return await _get_setting(session, SETTING_FINGERPRINT)
 
 
-async def load_meta(session: AsyncSession) -> dict[str, Any]:
-    raw = await _get_setting(session, SETTING_META)
+async def load_meta(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> dict[str, Any]:
+    raw = await _get_setting(session, _crew_key(SETTING_META, crew_id))
+    if not raw and crew_id is not None:
+        raw = await _get_setting(session, SETTING_META)
     if not raw:
         return {}
     try:
@@ -264,8 +308,10 @@ async def append_run_history(session: AsyncSession, entry: dict[str, Any]) -> No
     await session.commit()
 
 
-async def load_alarm_level(session: AsyncSession) -> int | None:
-    meta = await load_meta(session)
+async def load_alarm_level(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> int | None:
+    meta = await load_meta(session, crew_id=crew_id)
     if not meta:
         return None
     if "alarm_level" not in meta:
@@ -273,31 +319,24 @@ async def load_alarm_level(session: AsyncSession) -> int | None:
     return clamp_alarm_level(meta.get("alarm_level"))
 
 
-async def build_program_card_text(session: AsyncSession) -> tuple[str, int | None]:
+async def build_program_card_text(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> tuple[str, int | None]:
     """Full program card HTML + alarm_level if advice exists."""
-    schedule = list(
-        (
-            await session.execute(
-                select(ScheduleDay).options(
-                    selectinload(ScheduleDay.template).selectinload(
-                        WorkoutTemplate.exercises
-                    )
-                )
-            )
-        ).scalars().all()
+    sched_q = select(ScheduleDay).options(
+        selectinload(ScheduleDay.template).selectinload(WorkoutTemplate.exercises)
     )
-    templates = list(
-        (
-            await session.execute(
-                select(WorkoutTemplate).options(selectinload(WorkoutTemplate.exercises))
-            )
-        ).scalars().all()
-    )
-    advice = await load_stored_advice(session)
+    tpl_q = select(WorkoutTemplate).options(selectinload(WorkoutTemplate.exercises))
+    if crew_id is not None:
+        sched_q = sched_q.where(ScheduleDay.crew_id == crew_id)
+        tpl_q = tpl_q.where(WorkoutTemplate.crew_id == crew_id)
+    schedule = list((await session.execute(sched_q)).scalars().all())
+    templates = list((await session.execute(tpl_q)).scalars().all())
+    advice = await load_stored_advice(session, crew_id=crew_id)
     if not advice:
         alarm = None
     else:
-        alarm = await load_alarm_level(session)
+        alarm = await load_alarm_level(session, crew_id=crew_id)
         if alarm is None:
             alarm = 3
 
@@ -336,26 +375,64 @@ async def save_review_result(
     advice: str,
     fingerprint: str,
     meta: dict[str, Any],
+    crew_id: int | None = None,
 ) -> None:
-    await _set_setting(session, SETTING_ADVICE, advice.strip())
-    await _set_setting(session, SETTING_FINGERPRINT, fingerprint)
-    await _set_setting(session, SETTING_META, json.dumps(meta, ensure_ascii=False))
+    await _set_setting(
+        session, _crew_key(SETTING_ADVICE, crew_id), advice.strip()
+    )
+    await _set_setting(
+        session, _crew_key(SETTING_FINGERPRINT, crew_id), fingerprint
+    )
+    await _set_setting(
+        session,
+        _crew_key(SETTING_META, crew_id),
+        json.dumps(meta, ensure_ascii=False),
+    )
     await session.commit()
 
 
 async def run_program_review(
     *,
     force: bool = False,
+    crew_id: int | None = None,
 ) -> dict[str, Any]:
-    """Compute fingerprint, optionally call LLM, store advice. Returns report dict."""
-    if await get_nn_status() != NnStatus.online:
-        return {"ok": False, "error": "nn_offline", "skipped": False}
+    """Compute fingerprint, optionally call LLM, store advice. Returns report dict.
 
+    Always scoped to one crew. If ``crew_id`` is None, runs for every crew and
+    returns an aggregate report (no mixed multi-crew JSON in a single LLM call).
+    """
+    if crew_id is None:
+        from app.db.models import Crew
+
+        async with SessionLocal() as session:
+            crew_ids = list(
+                (await session.execute(select(Crew.id).order_by(Crew.id))).scalars().all()
+            )
+        if not crew_ids:
+            return {"ok": False, "error": "no_crews", "skipped": False}
+        reports: list[dict[str, Any]] = []
+        for cid in crew_ids:
+            reports.append(await run_program_review(force=force, crew_id=cid))
+        ok_any = any(r.get("ok") for r in reports)
+        skipped_all = all(r.get("skipped") for r in reports) if reports else False
+        return {
+            "ok": ok_any or skipped_all,
+            "skipped": skipped_all,
+            "crews": reports,
+            "fingerprint": None,
+            "advice": None,
+        }
+
+    if await get_nn_status() != NnStatus.online:
+        return {"ok": False, "error": "nn_offline", "skipped": False, "crew_id": crew_id}
+
+    set_program_review_progress(job="program_review", phase="prepare")
     async with SessionLocal() as session:
-        payload = await build_program_payload(session)
+        payload = await build_program_payload(session, crew_id=crew_id)
+        payload["crew_id"] = crew_id
         fp = program_fingerprint(payload)
-        stored_fp = await load_stored_fingerprint(session)
-        advice_prev = await load_stored_advice(session)
+        stored_fp = await load_stored_fingerprint(session, crew_id=crew_id)
+        advice_prev = await load_stored_advice(session, crew_id=crew_id)
 
         if not force:
             if stored_fp and stored_fp == fp:
@@ -365,15 +442,17 @@ async def run_program_review(
                     "reason": "fingerprint_unchanged",
                     "fingerprint": fp,
                     "advice": advice_prev,
+                    "crew_id": crew_id,
                 }
 
+        set_program_review_progress(phase="llm")
         text = await request_coach(
             kind=KIND,
             athlete=payload,
-            focus={},
+            focus={"crew_id": crew_id},
             history=[],
             user_id=None,
-            user_label="program",
+            user_label=f"program_review:c{crew_id}",
             max_tokens=MAX_TOKENS,
         )
 
@@ -388,9 +467,12 @@ async def run_program_review(
                 "fingerprint": fp,
                 "force": force,
                 "model": model,
+                "crew_id": crew_id,
             }
             await _set_setting(
-                session, SETTING_META, json.dumps(fail_meta, ensure_ascii=False)
+                session,
+                _crew_key(SETTING_META, crew_id),
+                json.dumps(fail_meta, ensure_ascii=False),
             )
             await session.commit()
             return {
@@ -398,9 +480,11 @@ async def run_program_review(
                 "skipped": False,
                 "error": "llm_empty",
                 "fingerprint": fp,
+                "crew_id": crew_id,
                 "request_preview": json.dumps(payload, ensure_ascii=False, indent=2)[:8000],
             }
 
+        set_program_review_progress(phase="save")
         advice, alarm_level = parse_review_response(text)
         ok_meta = {
             "at": now,
@@ -410,8 +494,15 @@ async def run_program_review(
             "model": model,
             "chars": len(advice),
             "alarm_level": alarm_level,
+            "crew_id": crew_id,
         }
-        await save_review_result(session, advice=advice, fingerprint=fp, meta=ok_meta)
+        await save_review_result(
+            session,
+            advice=advice,
+            fingerprint=fp,
+            meta=ok_meta,
+            crew_id=crew_id,
+        )
         return {
             "ok": True,
             "skipped": False,
@@ -419,6 +510,7 @@ async def run_program_review(
             "advice": advice,
             "alarm_level": alarm_level,
             "meta": ok_meta,
+            "crew_id": crew_id,
             "request_preview": json.dumps(payload, ensure_ascii=False, indent=2)[:8000],
             "response_preview": text,
         }
@@ -429,6 +521,11 @@ async def maybe_run_scheduled_program_review(bot: Bot | None = None) -> None:
     global _job_running
     _ = bot
     from app.services.reminders import _already_sent, _mark_sent
+    from app.services.scheduled_tasks import is_cancelled_today
+
+    if await is_cancelled_today("program_review"):
+        logger.info("program_review scheduled skipped — cancelled today")
+        return
 
     settings = get_settings()
     from zoneinfo import ZoneInfo
@@ -446,8 +543,10 @@ async def maybe_run_scheduled_program_review(bot: Bot | None = None) -> None:
 
     async with _job_lock:
         _job_running = {
+            "job": "program_review",
             "scope": "cron",
             "started_at": datetime.now(timezone.utc).isoformat(),
+            "phase": "prepare",
         }
         report: dict[str, Any] = {}
         try:
@@ -489,15 +588,18 @@ async def force_program_review(
     if _job_running is not None or _job_lock.locked():
         run = get_program_review_run_status() or {}
         return (
-            f"Уже выполняется (с {run.get('started_at')}, {run.get('scope')}).",
+            f"Уже выполняется (с {ui.format_user_datetime(run.get('started_at'))}, "
+            f"{run.get('scope')}).",
             {},
         )
 
     async with _job_lock:
         _job_running = {
+            "job": "program_review",
             "scope": "force",
             "started_at": datetime.now(timezone.utc).isoformat(),
             "admin_telegram_id": admin_telegram_id,
+            "phase": "prepare",
         }
         report: dict[str, Any] = {}
         try:

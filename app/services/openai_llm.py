@@ -76,14 +76,18 @@ async def chat_completions(
     history: list[dict[str, str]] | None = None,
     timeout: float = 60.0,
     max_tokens: int = 1024,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
 ) -> GeminiResult:
-    """Never raises."""
+    """Never raises. Optional image_bytes → multimodal user content (image_url data URI)."""
+    import base64
+
     key = (api_key or "").strip()
     base = (base_url or "").rstrip("/")
     if not key or not base:
         return GeminiResult(status="error", error="OpenAI-compatible key/url empty")
 
-    messages: list[dict[str, str]] = [{"role": "system", "content": system}]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
     for turn in history or []:
         role = turn.get("role") or "user"
         if role not in {"user", "assistant", "system"}:
@@ -91,7 +95,24 @@ async def chat_completions(
         content = (turn.get("content") or "").strip()
         if content:
             messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": user_text})
+
+    if image_bytes:
+        mime = (image_mime or "image/jpeg").strip() or "image/jpeg"
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    },
+                ],
+            }
+        )
+    else:
+        messages.append({"role": "user", "content": user_text})
 
     url = f"{base}/chat/completions"
     payload: dict[str, Any] = {

@@ -50,17 +50,18 @@ def _format_template(template: WorkoutTemplate) -> str:
     return "\n".join(lines)
 
 
-async def _program_payload() -> tuple[str, int | None] | None:
+async def _program_payload(crew_id: int | None = None) -> tuple[str, int | None] | None:
     """Return (html, alarm_or_none) or None if no templates."""
     from app.services.program_review import build_program_card_text
 
     async with SessionLocal() as session:
-        templates = (
-            await session.execute(select(WorkoutTemplate).limit(1))
-        ).scalars().first()
+        q = select(WorkoutTemplate).limit(1)
+        if crew_id is not None:
+            q = q.where(WorkoutTemplate.crew_id == crew_id)
+        templates = (await session.execute(q)).scalars().first()
         if not templates:
             return None
-        return await build_program_card_text(session)
+        return await build_program_card_text(session, crew_id=crew_id)
 
 
 @router.message(Command("program"))
@@ -70,11 +71,21 @@ async def show_program(message: Message) -> None:
     if not user:
         return
 
-    payload = await _program_payload()
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        db = await get_or_create_user(
+            session, message.from_user.id, message.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, db)
+        await session.commit()
+        crew_id = db.active_crew_id
+
+    payload = await _program_payload(crew_id)
     if payload is None:
         await message.answer(
             f"Программа ещё не задана. Админ: кнопка «{ui.BTN_ADMIN}».",
-            reply_markup=main_menu(show_admin=can_open_admin(user)),
+            reply_markup=main_menu(user=user),
         )
         return
 
@@ -86,15 +97,25 @@ async def show_program(message: Message) -> None:
 async def prog_ai_open(callback: CallbackQuery) -> None:
     if callback.from_user is None or callback.message is None:
         return
+    from app.services.crew import fix_active_crew
     from app.services.program_review import (
         format_advice_view,
         load_alarm_level,
         load_stored_advice,
     )
+    from app.services.users import get_or_create_user
 
     async with SessionLocal() as session:
-        advice = await load_stored_advice(session)
-        alarm = await load_alarm_level(session)
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        crew_id = user.active_crew_id
+        advice = await load_stored_advice(session, crew_id=crew_id)
+        alarm = await load_alarm_level(session, crew_id=crew_id)
     if not advice:
         await callback.answer("Совета пока нет", show_alert=True)
         return
@@ -109,11 +130,56 @@ async def prog_ai_open(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data == "prog:log")
+async def prog_log_open(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    from app.services.crew import fix_active_crew
+    from app.services.program_changelog import (
+        CHANGE_LOG_LIMIT,
+        format_changelog_html,
+        list_program_changes,
+    )
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        crew_id = user.active_crew_id
+        changes = await list_program_changes(
+            session, limit=CHANGE_LOG_LIMIT, crew_id=crew_id, athlete_facing=True
+        )
+    text = format_changelog_html(changes)
+    if len(text) > 4000:
+        text = text[:3990] + "…"
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=program_advice_kb(),
+    )
+    await callback.answer()
+
+
 @router.callback_query(F.data == "prog:back")
 async def prog_ai_back(callback: CallbackQuery) -> None:
     if callback.from_user is None or callback.message is None:
         return
-    payload = await _program_payload()
+    from app.services.crew import fix_active_crew
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        crew_id = user.active_crew_id
+    payload = await _program_payload(crew_id)
     if payload is None:
         await callback.answer("Программа пуста", show_alert=True)
         return
@@ -138,9 +204,18 @@ async def show_today(message: Message) -> None:
     weekday = today.weekday()
 
     async with SessionLocal() as session:
-        template = await get_template_for_weekday(session, weekday)
+        from app.services.crew import fix_active_crew
 
-    kb = main_menu(show_admin=can_open_admin(user))
+        db = await get_or_create_user(
+            session, message.from_user.id, message.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, db)
+        await session.commit()
+        template = await get_template_for_weekday(
+            session, weekday, crew_id=db.active_crew_id
+        )
+
+    kb = main_menu(user=user)
     if not template:
         await message.answer(
             f"{ui.b(ui.BTN_TODAY)} {ui.b(WEEKDAY_NAMES[weekday])} — "

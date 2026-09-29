@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db.models import ExerciseNoteLog, SessionSet, SessionStatus, WorkoutSession
 from app.services.archive import name_key
-from app.services.progression import DIFFICULTY_LABELS, format_session_exercise
+from app.services.progression import DIFFICULTY_LABELS, format_segment, format_session_exercise
 from app import ui_copy as ui
 
 
@@ -494,10 +494,12 @@ async def format_exercise_history(
         return f"{ui.label_exercise(exercise_name)}\nПока нет записей."
     pr = await exercise_personal_records(session, user_id, exercise_name=exercise_name)
     lines = [ui.label_exercise(exercise_name)]
-    if pr["best_weight"] is not None:
+    if pr["best_weight"] is not None and float(pr["best_weight"]) > 0:
         lines.append(
             f"{ui.ICO_PR} PR: {pr['best_weight']:g} кг · лучший сет {pr['best_reps']}×{pr['best_set_weight']:g}"
         )
+    elif pr.get("best_reps") is not None:
+        lines.append(f"{ui.ICO_PR} PR: {pr['best_reps']} повт")
     lines.append("")
     for ws in history:
         rows = [s for s in ws.sets if name_key(s.exercise_name) == name_key(exercise_name)]
@@ -505,7 +507,7 @@ async def format_exercise_history(
         diff = DIFFICULTY_LABELS.get(rows[-1].difficulty, "") if rows else ""
         set_bits = []
         for s in rows:
-            bit = f"{s.reps}×{s.weight:g}"
+            bit = format_segment(int(s.reps), float(s.weight))
             if s.rpe_1_10 is not None:
                 bit += f"@{s.rpe_1_10}"
             set_bits.append(bit)
@@ -568,7 +570,12 @@ async def exercise_personal_records(
 
 
 def format_pr_line(pr: dict) -> str:
-    if pr.get("best_weight") is None:
+    if pr.get("best_weight") is None and pr.get("best_reps") is None:
+        return ""
+    bw = pr.get("best_weight")
+    if bw is None or float(bw) <= 0:
+        if pr.get("best_reps") is not None:
+            return f"PR: {pr['best_reps']} повт"
         return ""
     return (
         f"PR: {pr['best_weight']:g} кг"
@@ -685,14 +692,19 @@ async def list_athletes_missing_today(
     day,
     *,
     template_id: int | None,
+    crew_id: int | None = None,
 ) -> list:
     from app.db.models import User
+    from app.services.crew import crew_member_user_ids
 
     users = list(
         (
             await session.execute(select(User).where(User.onboarding_done.is_(True)))
         ).scalars().all()
     )
+    if crew_id is not None:
+        allowed = await crew_member_user_ids(session, crew_id)
+        users = [u for u in users if u.id in allowed]
     q = select(WorkoutSession.user_id).where(
         WorkoutSession.session_date == day,
         WorkoutSession.status == SessionStatus.finished,
@@ -703,11 +715,26 @@ async def list_athletes_missing_today(
     return [u for u in users if u.id not in finished_ids]
 
 
-async def format_missing_today(session: AsyncSession, day, template_id: int | None) -> str:
-    missing = await list_athletes_missing_today(session, day, template_id=template_id)
+async def format_missing_today(
+    session: AsyncSession,
+    day,
+    template_id: int | None,
+    *,
+    crew_id: int | None = None,
+) -> str:
+    missing = await list_athletes_missing_today(
+        session, day, template_id=template_id, crew_id=crew_id
+    )
     if not missing:
-        return f"{ui.ICO_DONE} Все онборждённые уже залогировали сегодня. Красавцы."
-    lines = [f"{ui.ICO_FIRE} Ещё не залогировали сегодня:"]
+        return (
+            f"{ui.b(ui.BTN_ADM_MISSING)}\n\n"
+            f"{ui.ICO_DONE} Все уже залогировали сегодня."
+        )
+    lines = [
+        f"{ui.b(ui.BTN_ADM_MISSING)}",
+        "",
+        f"{ui.ICO_FIRE} Ещё не залогировали · <b>{len(missing)}</b>:",
+    ]
     for u in missing:
-        lines.append(f"• {u.short_code} · {u.display_name}")
+        lines.append(f"· <b>{ui.esc(u.short_code)}</b> · {ui.esc(u.display_name)}")
     return "\n".join(lines)

@@ -96,6 +96,8 @@ async def build_session_group_payload(
     finished = await _finished_today(session, day, template.id)
     by_user = {ws.user_id: ws for ws in finished}
     rows: list[dict[str, Any]] = []
+    from app.services.recap import progress_vs_prev_same_template
+
     for user in athletes:
         ws = by_user.get(user.id)
         ctx = await build_coach_context(
@@ -104,6 +106,14 @@ async def build_session_group_payload(
             kind="session",
             focus_session_id=ws.id if ws else None,
         )
+        progress = None
+        if ws is not None:
+            progress = await progress_vs_prev_same_template(
+                session,
+                user_id=user.id,
+                template_id=template.id,
+                current=ws,
+            )
         rows.append(
             {
                 "code": user.short_code,
@@ -112,6 +122,12 @@ async def build_session_group_payload(
                 "sessions": ctx.get("sessions"),
                 "exercise_state": ctx.get("exercise_state"),
                 "focus": ctx.get("focus"),
+                "plan_adherence": ctx.get("plan_adherence"),
+                "plan_calibration": ctx.get("plan_calibration"),
+                "standards": ctx.get("standards"),
+                "progress_vs_prev": progress,
+                # Sensitive: model may adapt advice, must NEVER quote in group text
+                "private_notes": ctx.get("memory") or [],
             }
         )
     return {
@@ -137,10 +153,14 @@ async def build_week_group_payload(
                 "user": ctx.get("user"),
                 "adherence": ctx.get("adherence"),
                 "plan_adherence": ctx.get("plan_adherence"),
+                "plan_calibration": ctx.get("plan_calibration"),
                 "week_plans": ctx.get("week_plans"),
                 "aggregates": ctx.get("aggregates"),
                 "sessions": ctx.get("sessions"),
                 "exercise_state": ctx.get("exercise_state"),
+                "standards": ctx.get("standards"),
+                # Sensitive: adapt advice silently; NEVER disclose in group text
+                "private_notes": ctx.get("memory") or [],
             }
         )
     return {"kind": "week_group", "athletes": rows}
@@ -158,11 +178,20 @@ async def append_session_group_ai(
     """Generate Bender group block; returns text or None."""
     if await get_nn_status() != NnStatus.online:
         return None
+    from app.services.crew import crew_for_group_chat, crew_member_user_ids
+
     finished = await _finished_today(session, day, template.id)
+    crew = await crew_for_group_chat(session, group)
+    allowed: set[int] | None = None
+    if crew is not None:
+        allowed = await crew_member_user_ids(session, crew.id)
     candidates = [
         ws.user
         for ws in finished
-        if ws.user and wants_session_group(ws.user) and ws.user.onboarding_done
+        if ws.user
+        and wants_session_group(ws.user)
+        and ws.user.onboarding_done
+        and (allowed is None or ws.user.id in allowed)
     ]
     # unique by id
     seen: set[int] = set()
@@ -198,9 +227,12 @@ async def append_session_group_ai(
 
 async def send_week_digests(bot: Bot, settings: Settings) -> None:
     """Sunday (or configured weekday) personal + one group batch."""
+    from app.services.scheduled_tasks import is_cancelled_today
+
     tz = ZoneInfo(settings.timezone)
     now = datetime.now(tz)
     today = now.date()
+    week_digest_cancelled = await is_cancelled_today("week_digest")
 
     async with SessionLocal() as session:
         groups = list(
@@ -248,6 +280,10 @@ async def send_week_digests(bot: Bot, settings: Settings) -> None:
         except Exception:
             logger.exception("scheduled program_review failed")
 
+        if week_digest_cancelled:
+            logger.info("week digest skipped — cancelled today")
+            return
+
         users = list(
             (
                 await session.execute(
@@ -289,10 +325,13 @@ async def send_week_digests(bot: Bot, settings: Settings) -> None:
             except Exception:
                 logger.exception("week DM failed user=%s", user.id)
 
-        # Group batch — one message per active group
-        group_athletes = [u for u in users if wants_week_group(u)]
-        if not group_athletes:
-            return
+        # Group batch — one message per active group (athletes = crew members)
+        from app.services.crew import (
+            crew_for_group_chat,
+            crew_member_user_ids,
+            ensure_crew_for_group,
+        )
+
         targets = active_groups or groups
         for group in targets:
             wh = (
@@ -308,6 +347,18 @@ async def send_week_digests(bot: Bot, settings: Settings) -> None:
             if now.hour != wh or today.weekday() != wd:
                 continue
             if await _already_sent(session, group.chat_id, today, "ai_week_group"):
+                continue
+            crew = await crew_for_group_chat(session, group)
+            if crew is None:
+                crew = await ensure_crew_for_group(session, group)
+                await session.commit()
+            member_ids = await crew_member_user_ids(session, crew.id)
+            group_athletes = [
+                u for u in users if u.id in member_ids and wants_week_group(u)
+            ]
+            if not group_athletes:
+                group_athletes = [u for u in users if u.id in member_ids]
+            if not group_athletes:
                 continue
             payload = await build_week_group_payload(session, athletes=group_athletes)
             raw = await request_coach(
@@ -354,6 +405,7 @@ def digest_schedule_snapshot(settings: Settings | None = None) -> dict[str, Any]
             "week_group",
             "week_plan",
             "live_set",
+            "article",
         ],
         "coming_soon": [
             "morning_hype",

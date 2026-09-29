@@ -1,6 +1,18 @@
 from aiogram import Router
 
-from app.handlers import admin, coach, errors, fallback, group, history, profile, program, start, workout
+from app.handlers import (
+    admin,
+    coach,
+    errors,
+    fallback,
+    group,
+    history,
+    profile,
+    program,
+    start,
+    tennis,
+    workout,
+)
 
 
 def setup_routers() -> Router:
@@ -12,6 +24,7 @@ def setup_routers() -> Router:
     root.include_router(program.router)
     root.include_router(history.router)
     root.include_router(workout.router)
+    root.include_router(tennis.router)
     root.include_router(admin.router)
     root.include_router(group.router)
     # Last: restore menu for stray texts from onboarded users

@@ -1,4 +1,3 @@
-"""Build an athlete JSON snapshot for future NN feedback."""
 
 from __future__ import annotations
 
@@ -18,6 +17,11 @@ from app.db.models import (
     UserExerciseState,
     UserExerciseWeekPlan,
     WorkoutSession,
+)
+from app.services.bot_epoch import (
+    clamp_since,
+    get_bot_epoch_date,
+    user_join_date,
 )
 from app.services.reminders import get_template_for_weekday
 from app.services.users import effective_experience_months
@@ -79,13 +83,58 @@ def _note_for_set(
     return None
 
 
+def _ex_key(exercise_id: Any, exercise_name: str | None) -> str:
+    if exercise_id is not None:
+        return str(exercise_id)
+    return exercise_name or "?"
+
+
+def _calibration_counts(
+    session_payloads: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Finished sessions (in payload order) that include each exercise."""
+    counts: dict[str, int] = {}
+    for ws in session_payloads:
+        seen: set[str] = set()
+        for s in ws.get("sets") or []:
+            key = _ex_key(s.get("exercise_id"), s.get("exercise_name"))
+            if key in seen:
+                continue
+            seen.add(key)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _sessions_done_before(
+    session_payloads: list[dict[str, Any]],
+    *,
+    session_id: Any,
+    ex_key: str,
+) -> int:
+    """How many prior finished sessions already had this exercise."""
+    done = 0
+    for ws in session_payloads:
+        if ws.get("id") == session_id:
+            break
+        for s in ws.get("sets") or []:
+            if _ex_key(s.get("exercise_id"), s.get("exercise_name")) == ex_key:
+                done += 1
+                break
+    return done
+
+
 def _build_plan_adherence(
     session_payloads: list[dict[str, Any]],
     notes: list[Any],
+    *,
+    calibration_required: int = 3,
 ) -> dict[str, Any]:
-    """Aggregate planned vs actual from stamped SessionSet fields."""
+    """Aggregate planned vs actual; soft-handle calibration window per exercise."""
     by_ex: dict[str, dict[str, Any]] = {}
     deviations: list[dict[str, Any]] = []
+    calibration_notes: list[dict[str, Any]] = []
+    calibration_sets = 0
+    required = max(1, int(calibration_required))
 
     for ws in session_payloads:
         sid = ws.get("id")
@@ -95,7 +144,11 @@ def _build_plan_adherence(
             if pkg is None and preps is None:
                 continue
             name = s.get("exercise_name") or "?"
-            key = str(s.get("exercise_id") or name)
+            key = _ex_key(s.get("exercise_id"), name)
+            prior = _sessions_done_before(
+                session_payloads, session_id=sid, ex_key=key
+            )
+            calibrating = prior < required
             slot = by_ex.setdefault(
                 key,
                 {
@@ -105,8 +158,12 @@ def _build_plan_adherence(
                     "with_plan_n": 0,
                     "followed_n": 0,
                     "deviated_n": 0,
+                    "calibration_sets_n": 0,
                     "kg_deltas": [],
                     "reps_deltas": [],
+                    "calibrating": False,
+                    "calibration_done": 0,
+                    "calibration_required": required,
                 },
             )
             slot["sets_n"] += 1
@@ -118,27 +175,35 @@ def _build_plan_adherence(
                 followed = False
             elif fk is None and fr is None:
                 followed = False
-            if followed:
+
+            note = _note_for_set(
+                notes,
+                session_id=sid if isinstance(sid, int) else None,
+                exercise_id=s.get("exercise_id"),
+                exercise_name=name,
+            )
+            fact_row: dict[str, Any] = {
+                "ex": name,
+                "n": s.get("set_number"),
+                "planned": {"kg": pkg, "reps": preps},
+                "actual": {"kg": s.get("weight"), "reps": s.get("reps")},
+                "psrc": s.get("plan_source"),
+                "date": ws.get("date"),
+            }
+            if note:
+                fact_row["note"] = note[:120]
+
+            if calibrating:
+                slot["calibration_sets_n"] += 1
+                calibration_sets += 1
+                if not followed:
+                    calibration_notes.append({**fact_row, "calibrating": True})
+            elif followed:
                 slot["followed_n"] += 1
             else:
                 slot["deviated_n"] += 1
-                note = _note_for_set(
-                    notes,
-                    session_id=sid if isinstance(sid, int) else None,
-                    exercise_id=s.get("exercise_id"),
-                    exercise_name=name,
-                )
-                dev: dict[str, Any] = {
-                    "ex": name,
-                    "n": s.get("set_number"),
-                    "planned": {"kg": pkg, "reps": preps},
-                    "actual": {"kg": s.get("weight"), "reps": s.get("reps")},
-                    "psrc": s.get("plan_source"),
-                    "date": ws.get("date"),
-                }
-                if note:
-                    dev["note"] = note[:120]
-                deviations.append(dev)
+                deviations.append(fact_row)
+
             try:
                 if pkg is not None and s.get("weight") is not None:
                     slot["kg_deltas"].append(float(s["weight"]) - float(pkg))
@@ -150,10 +215,15 @@ def _build_plan_adherence(
             except (TypeError, ValueError):
                 pass
 
+    total_done = _calibration_counts(session_payloads)
     exercises: list[dict[str, Any]] = []
-    for slot in by_ex.values():
+    for key, slot in by_ex.items():
         kg_d = slot.pop("kg_deltas")
         reps_d = slot.pop("reps_deltas")
+        done = int(total_done.get(key, 0))
+        slot["calibration_done"] = done
+        slot["calibration_required"] = required
+        slot["calibrating"] = done < required
         slot["avg_kg_delta"] = (
             round(sum(kg_d) / len(kg_d), 2) if kg_d else None
         )
@@ -165,9 +235,31 @@ def _build_plan_adherence(
     return {
         "exercises": exercises,
         "deviations": deviations[-40:],
+        "calibration_notes": calibration_notes[-40:],
+        "calibration_sets": calibration_sets,
         "with_plan_sets": sum(e["with_plan_n"] for e in exercises),
         "followed_sets": sum(e["followed_n"] for e in exercises),
         "deviated_sets": sum(e["deviated_n"] for e in exercises),
+    }
+
+
+def _plan_calibration_block(
+    session_payloads: list[dict[str, Any]],
+    *,
+    calibration_required: int,
+) -> dict[str, Any]:
+    required = max(1, int(calibration_required))
+    counts = _calibration_counts(session_payloads)
+    by_exercise: dict[str, Any] = {}
+    for key, done in counts.items():
+        by_exercise[key] = {
+            "done": done,
+            "required": required,
+            "calibrating": done < required,
+        }
+    return {
+        "sessions_required": required,
+        "by_exercise": by_exercise,
     }
 
 
@@ -182,6 +274,9 @@ async def build_athlete_snapshot(
         return {"error": "user_not_found", "user_id": user_id}
 
     since = date.today() - timedelta(days=days - 1)
+    epoch = await get_bot_epoch_date(session)
+    join = user_join_date(user)
+    since = clamp_since(since, epoch, join)
     result = await session.execute(
         select(WorkoutSession)
         .where(
@@ -251,13 +346,24 @@ async def build_athlete_snapshot(
     ).scalars().all()
 
     from app.db.models import ExerciseArchive
+    from app.data.muscle_groups import muscles_payload, parse_muscle_groups
     from app.services.archive import name_key
     from app.services.week_plan import monday_of, parse_sets_json, target_week_start
 
+    archives = list(
+        (await session.execute(select(ExerciseArchive))).scalars().all()
+    )
     arch_machines: dict[str, str] = {
-        a.name_key: a.machine_name
-        for a in (await session.execute(select(ExerciseArchive))).scalars().all()
-        if a.machine_name
+        a.name_key: a.machine_name for a in archives if a.machine_name
+    }
+    arch_pairs: dict[str, str] = {
+        a.name_key: a.superset_pair_key for a in archives if a.superset_pair_key
+    }
+    arch_bw: dict[str, bool] = {
+        a.name_key: True for a in archives if a.bodyweight
+    }
+    arch_muscles: dict[str, str] = {
+        a.name_key: a.muscle_groups for a in archives if a.muscle_groups
     }
 
     session_payloads: list[dict[str, Any]] = []
@@ -268,6 +374,16 @@ async def build_athlete_snapshot(
             machine = s.exercise.machine_name if s.exercise else None
             if not machine and s.exercise_name:
                 machine = arch_machines.get(name_key(s.exercise_name))
+            pair_key = (
+                s.exercise.superset_pair_key
+                if s.exercise and s.exercise.superset_pair_key
+                else None
+            )
+            if not pair_key and s.exercise_name:
+                pair_key = arch_pairs.get(name_key(s.exercise_name))
+            is_bw = bool(s.exercise.bodyweight) if s.exercise else False
+            if not is_bw and s.exercise_name:
+                is_bw = bool(arch_bw.get(name_key(s.exercise_name)))
             planned_kg = getattr(s, "planned_kg", None)
             planned_reps = getattr(s, "planned_reps", None)
             planned_rpe = getattr(s, "planned_rpe", None)
@@ -276,6 +392,8 @@ async def build_athlete_snapshot(
                 "exercise_id": s.exercise_id,
                 "exercise_name": s.exercise_name,
                 "machine_name": machine,
+                "superset_pair_key": pair_key,
+                "bodyweight": is_bw,
                 "set_number": s.set_number,
                 "drop_index": s.drop_index,
                 "reps": s.reps,
@@ -315,22 +433,73 @@ async def build_athlete_snapshot(
             }
         )
 
-    # Adherence vs schedule for the window
+    # Adherence vs schedule for the window (this user's crew only)
+    # Never invent misses before bot launch or before the user joined.
+    crew_id = user.active_crew_id
     finished_dates = {ws.session_date for ws in sessions}
+    today = date.today()
+    count_from = clamp_since(since, epoch, join)
     scheduled_days = 0
     logged_on_schedule = 0
-    for offset in range(days):
-        day = since + timedelta(days=offset)
-        tpl = await get_template_for_weekday(session, day.weekday())
-        if not tpl:
-            continue
-        scheduled_days += 1
-        if day in finished_dates:
-            logged_on_schedule += 1
+    d = count_from
+    while d <= today:
+        tpl = await get_template_for_weekday(session, d.weekday(), crew_id=crew_id)
+        if tpl:
+            scheduled_days += 1
+            if d in finished_dates:
+                logged_on_schedule += 1
+        d += timedelta(days=1)
 
-    plan_adherence = _build_plan_adherence(session_payloads, list(notes))
+    # Last 7 calendar days — real attendance for scolding "this week"
+    last_7_since = clamp_since(today - timedelta(days=6), epoch, join)
+    scheduled_7 = 0
+    logged_7 = 0
+    finished_7 = 0
+    d = last_7_since
+    while d <= today:
+        if d in finished_dates:
+            finished_7 += 1
+        tpl = await get_template_for_weekday(session, d.weekday(), crew_id=crew_id)
+        if tpl:
+            scheduled_7 += 1
+            if d in finished_dates:
+                logged_7 += 1
+        d += timedelta(days=1)
 
-    today = date.today()
+    first_session_date = min(finished_dates) if finished_dates else None
+    logging_span_days = (
+        (today - first_session_date).days + 1 if first_session_date else 0
+    )
+    finished_n = len(sessions)
+    # Early logging: year-window scheduled_days ≠ invented year of skips
+    sparse = finished_n < 8 or logging_span_days < 28
+
+    # Attendance since first logged session (fair scolding window), still ≥ epoch
+    since_log_sched = 0
+    since_log_logged = 0
+    if first_session_date is not None:
+        log_from = clamp_since(first_session_date, epoch, join)
+        d = log_from
+        while d <= today:
+            tpl = await get_template_for_weekday(
+                session, d.weekday(), crew_id=crew_id
+            )
+            if tpl:
+                since_log_sched += 1
+                if d in finished_dates:
+                    since_log_logged += 1
+            d += timedelta(days=1)
+   
+    from app.services.plan_calibration import get_calibration_sessions
+
+    calib_n = await get_calibration_sessions(session)
+    plan_adherence = _build_plan_adherence(
+        session_payloads, list(notes), calibration_required=calib_n
+    )
+    plan_calibration = _plan_calibration_block(
+        session_payloads, calibration_required=calib_n
+    )
+
     week_starts = {
         monday_of(today) - timedelta(days=7),
         monday_of(today),
@@ -362,6 +531,7 @@ async def build_athlete_snapshot(
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "window_days": days,
+        "active_crew_id": user.active_crew_id,
         "user": {
             "id": user.id,
             "display_name": user.display_name,
@@ -373,6 +543,7 @@ async def build_athlete_snapshot(
             "experience_months": effective_experience_months(user),
             "sex": getattr(user, "sex", None),
             "age": getattr(user, "age", None),
+            "active_crew_id": user.active_crew_id,
         },
         "body_weight_series": [
             {"weight": row.weight, "recorded_at": _iso(row.recorded_at)} for row in bw
@@ -399,22 +570,71 @@ async def build_athlete_snapshot(
                         else None
                     )
                 ),
+                "muscles": muscles_payload(
+                    parse_muscle_groups(
+                        (st.exercise.muscle_groups if st.exercise else None)
+                        or (
+                            arch_muscles.get(name_key(st.exercise.name))
+                            if st.exercise and st.exercise.name
+                            else None
+                        )
+                    )
+                ),
+                "superset_pair_key": (
+                    (st.exercise.superset_pair_key if st.exercise else None)
+                    or (
+                        arch_pairs.get(name_key(st.exercise.name))
+                        if st.exercise and st.exercise.name
+                        else None
+                    )
+                ),
+                "bodyweight": bool(
+                    (st.exercise.bodyweight if st.exercise else False)
+                    or (
+                        arch_bw.get(name_key(st.exercise.name))
+                        if st.exercise and st.exercise.name
+                        else False
+                    )
+                ),
                 "working_weight": st.working_weight,
                 "suggested_weight": st.suggested_weight,
                 "last_reps": st.last_reps,
                 "last_sets": st.last_sets,
                 "last_difficulty": st.last_difficulty.value if st.last_difficulty else None,
                 "hard_streak": st.hard_streak,
-                "current_note": st.note,
+                # Sticky UserExerciseState.note deprecated; notes come from notes_timeline
+                "current_note": None,
                 "updated_at": _iso(st.updated_at),
             }
             for st in states
         ],
         "adherence": {
+            # scheduled_days in window = gym template weekdays from count_from
+            # (NOT "how many times athlete was supposed to train over a year")
+            # count_from ≥ bot_epoch and ≥ user join — no invented pre-bot misses
+            "bot_epoch": _iso(epoch),
+            "count_from": _iso(count_from),
             "scheduled_days": scheduled_days,
             "logged_on_schedule": logged_on_schedule,
-            "finished_sessions": len(sessions),
+            "finished_sessions": finished_n,
+            "first_session": _iso(first_session_date) if first_session_date else None,
+            "logging_span_days": logging_span_days,
+            "sparse": sparse,
+            # Fair scolding: since first logged workout only
+            "since_logging": {
+                "scheduled_days": since_log_sched,
+                "logged_on_schedule": since_log_logged,
+                "missed_on_schedule": max(0, since_log_sched - since_log_logged),
+                "finished_sessions": finished_n,
+            },
+            "last_7d": {
+                "scheduled_days": scheduled_7,
+                "logged_on_schedule": logged_7,
+                "missed_on_schedule": max(0, scheduled_7 - logged_7),
+                "finished_sessions": finished_7,
+            },
         },
+        "plan_calibration": plan_calibration,
         "plan_adherence": plan_adherence,
         "week_plans": week_plans,
         "sessions": session_payloads,

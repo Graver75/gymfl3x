@@ -14,7 +14,6 @@ from app.db.models import GroupChat, RecapSent, ScheduleDay, WorkoutTemplate
 from app.db.session import SessionLocal
 from app.services.broadcast_admin import (
     build_evening_fact,
-    build_morning_text,
     send_with_divert,
 )
 from app import ui_copy as ui
@@ -32,12 +31,20 @@ WEEKDAY_NAMES = (
 )
 
 
-async def get_template_for_weekday(session: AsyncSession, weekday: int) -> WorkoutTemplate | None:
-    result = await session.execute(
+async def get_template_for_weekday(
+    session: AsyncSession,
+    weekday: int,
+    *,
+    crew_id: int | None = None,
+) -> WorkoutTemplate | None:
+    q = (
         select(ScheduleDay)
         .where(ScheduleDay.weekday == weekday)
         .options(selectinload(ScheduleDay.template).selectinload(WorkoutTemplate.exercises))
     )
+    if crew_id is not None:
+        q = q.where(ScheduleDay.crew_id == crew_id)
+    result = await session.execute(q)
     day = result.scalar_one_or_none()
     return day.template if day else None
 
@@ -54,55 +61,25 @@ async def _already_sent(session: AsyncSession, chat_id: int, day: date, kind: st
 
 
 async def _mark_sent(session: AsyncSession, chat_id: int, day: date, kind: str) -> None:
+    if await _already_sent(session, chat_id, day, kind):
+        return
     session.add(RecapSent(chat_id=chat_id, recap_date=day, kind=kind))
     await session.commit()
 
 
-async def send_morning_reminders(bot: Bot, settings: Settings) -> None:
-    tz = ZoneInfo(settings.timezone)
-    now = datetime.now(tz)
-    today = now.date()
-
-    async with SessionLocal() as session:
-        text, kb = await build_morning_text(bot, session, today)
-        if "нет дня в графике" in text:
-            return
-
-        groups = (
-            await session.execute(select(GroupChat).where(GroupChat.active.is_(True)))
-        ).scalars().all()
-
-        for group in groups:
-            hour = group.reminder_hour if group.reminder_hour is not None else settings.reminder_hour
-            if now.hour != hour:
-                continue
-            if await _already_sent(session, group.chat_id, today, "reminder"):
-                continue
-            try:
-                await send_with_divert(
-                    bot,
-                    session,
-                    intended_chat_id=group.chat_id,
-                    intended_label=group.title or str(group.chat_id),
-                    text=text,
-                    reply_markup=kb,
-                )
-                await _mark_sent(session, group.chat_id, today, "reminder")
-            except Exception:
-                logger.exception("morning reminder failed chat=%s", group.chat_id)
-                continue
-
-
 async def send_evening_recaps(bot: Bot, settings: Settings) -> None:
+    from app.services.crew import crew_for_group_chat, ensure_crew_for_group
+    from app.services.scheduled_tasks import is_cancelled_today
+
+    if await is_cancelled_today("recap"):
+        logger.info("evening recap skipped — cancelled today")
+        return
+
     tz = ZoneInfo(settings.timezone)
     now = datetime.now(tz)
     today = now.date()
 
     async with SessionLocal() as session:
-        text, template = await build_evening_fact(session, today)
-        if template is None:
-            return
-
         groups = (
             await session.execute(select(GroupChat).where(GroupChat.active.is_(True)))
         ).scalars().all()
@@ -112,6 +89,15 @@ async def send_evening_recaps(bot: Bot, settings: Settings) -> None:
             if now.hour != hour:
                 continue
             if await _already_sent(session, group.chat_id, today, "recap"):
+                continue
+            crew = await crew_for_group_chat(session, group)
+            if crew is None:
+                crew = await ensure_crew_for_group(session, group)
+                await session.commit()
+            text, template = await build_evening_fact(
+                session, today, crew_id=crew.id
+            )
+            if template is None:
                 continue
             out = text
             try:
@@ -127,7 +113,6 @@ async def send_evening_recaps(bot: Bot, settings: Settings) -> None:
                 )
                 if ai_block:
                     safe_ai = ui.coach_html(ai_block)
-                    # Prefer two messages over mid-word truncation of a combined blob
                     try:
                         await send_with_divert(
                             bot,
@@ -169,3 +154,177 @@ async def send_evening_recaps(bot: Bot, settings: Settings) -> None:
 
 async def maybe_send_live_recap(bot: Bot, session: AsyncSession, settings: Settings, day: date) -> None:
     _ = (bot, session, settings, day)
+
+
+async def send_morning_reminders(bot: Bot, settings: Settings) -> None:
+    """Group morning reminder — only when morning_reminder_enabled (opt-in)."""
+    from app.services.broadcast_admin import build_morning_text
+    from app.services.crew import crew_for_group_chat, ensure_crew_for_group
+    from app.services.scheduled_tasks import is_cancelled_today
+    from app.services.user_actions import log_action
+    from app.db.models import CrewMember, User
+
+    if await is_cancelled_today("reminder"):
+        logger.info("morning reminder skipped — cancelled today")
+        return
+
+    tz = ZoneInfo(settings.timezone)
+    now = datetime.now(tz)
+    today = now.date()
+
+    async with SessionLocal() as session:
+        groups = (
+            await session.execute(select(GroupChat).where(GroupChat.active.is_(True)))
+        ).scalars().all()
+
+        for group in groups:
+            if not bool(getattr(group, "morning_reminder_enabled", False)):
+                continue
+            hour = (
+                group.reminder_hour
+                if group.reminder_hour is not None
+                else settings.reminder_hour
+            )
+            if now.hour != hour:
+                continue
+            if await _already_sent(session, group.chat_id, today, "reminder"):
+                continue
+            crew = await crew_for_group_chat(session, group)
+            if crew is None:
+                crew = await ensure_crew_for_group(session, group)
+                await session.commit()
+            text, kb = await build_morning_text(
+                bot, session, today, crew_id=crew.id
+            )
+            if "нет дня в графике" in text.lower():
+                continue
+            try:
+                await send_with_divert(
+                    bot,
+                    session,
+                    intended_chat_id=group.chat_id,
+                    intended_label=group.title or str(group.chat_id),
+                    text=text,
+                    reply_markup=kb,
+                )
+                await _mark_sent(session, group.chat_id, today, "reminder")
+                # Track for retention morning_open (per member)
+                member_ids = (
+                    await session.execute(
+                        select(CrewMember.user_id).where(CrewMember.crew_id == crew.id)
+                    )
+                ).scalars().all()
+                for uid in member_ids:
+                    user = await session.get(User, int(uid))
+                    if user and user.onboarding_done:
+                        await log_action(user.id, "morning.sent", detail=str(group.chat_id))
+            except Exception:
+                logger.exception("morning reminder failed chat=%s", group.chat_id)
+
+
+async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
+    """DM athletes who have not finished today's scheduled workout (opt-out via flag)."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    from app.db.models import CrewMember, User
+    from app.services.crew import crew_for_group_chat, ensure_crew_for_group
+    from app.services.history import list_athletes_missing_today
+    from app.services.scheduled_tasks import is_cancelled_today
+    from app.services.user_actions import log_action
+
+    if await is_cancelled_today("missing_nudge"):
+        logger.info("missing nudge skipped — cancelled today")
+        return
+
+    tz = ZoneInfo(settings.timezone)
+    now = datetime.now(tz)
+    today = now.date()
+    weekday = today.weekday()
+
+    async with SessionLocal() as session:
+        groups = (
+            await session.execute(select(GroupChat).where(GroupChat.active.is_(True)))
+        ).scalars().all()
+
+        me = await bot.get_me()
+        deep_link = f"https://t.me/{me.username}?start=workout"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=ui.BTN_OPEN_BOT, url=deep_link)]
+            ]
+        )
+
+        for group in groups:
+            if not bool(getattr(group, "missing_nudge_enabled", True)):
+                continue
+            hour = (
+                group.missing_nudge_hour
+                if group.missing_nudge_hour is not None
+                else settings.missing_nudge_hour
+            )
+            if now.hour != hour:
+                continue
+            if await _already_sent(session, group.chat_id, today, "missing_nudge"):
+                continue
+
+            crew = await crew_for_group_chat(session, group)
+            if crew is None:
+                crew = await ensure_crew_for_group(session, group)
+                await session.commit()
+
+            template = await get_template_for_weekday(
+                session, weekday, crew_id=crew.id
+            )
+            if not template:
+                await _mark_sent(session, group.chat_id, today, "missing_nudge")
+                continue
+
+            missing = await list_athletes_missing_today(
+                session, today, template_id=template.id, crew_id=crew.id
+            )
+            sent_any = False
+            for user in missing:
+                if not user.telegram_id:
+                    continue
+                text = (
+                    f"{ui.ICO_FIRE} Сегодня {ui.b(template.name)} — "
+                    f"тебя ещё нет в сводке.\n"
+                    f"#{ui.esc(template.hashtag)}\n\n"
+                    f"Залогируй подходы в личке, пока вечерняя сводка не ушла."
+                )
+                try:
+                    await bot.send_message(
+                        user.telegram_id, text, reply_markup=kb, parse_mode="HTML"
+                    )
+                    await log_action(
+                        user.id,
+                        "nudge.missing",
+                        detail=f"{template.hashtag}:{today.isoformat()}",
+                    )
+                    sent_any = True
+                except Exception:
+                    logger.exception(
+                        "missing nudge DM failed user=%s", user.telegram_id
+                    )
+            # Soft group ping if anyone missing
+            if missing:
+                codes = ", ".join(ui.esc(u.short_code) for u in missing[:12])
+                more = f" +{len(missing) - 12}" if len(missing) > 12 else ""
+                try:
+                    await send_with_divert(
+                        bot,
+                        session,
+                        intended_chat_id=group.chat_id,
+                        intended_label=group.title or str(group.chat_id),
+                        text=(
+                            f"{ui.ICO_FIRE} Ещё не в сводке #{ui.esc(template.hashtag)}: "
+                            f"{codes}{more}"
+                        ),
+                    )
+                    sent_any = True
+                except Exception:
+                    logger.exception(
+                        "missing nudge group failed chat=%s", group.chat_id
+                    )
+            if sent_any or not missing:
+                await _mark_sent(session, group.chat_id, today, "missing_nudge")

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
         alias="DATABASE_URL",
     )
     reminder_hour: int = Field(default=8, alias="REMINDER_HOUR")
+    missing_nudge_hour: int = Field(default=16, alias="MISSING_NUDGE_HOUR")
     recap_hour: int = Field(default=22, alias="RECAP_HOUR")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_file: str = Field(default="logs/gymflex.log", alias="LOG_FILE")
@@ -59,6 +60,8 @@ class Settings(BaseSettings):
     coach_live_cooldown_sec: float = Field(default=90.0, alias="COACH_LIVE_COOLDOWN_SEC")
     week_digest_hour: int = Field(default=20, alias="WEEK_DIGEST_HOUR")
     week_digest_weekday: int = Field(default=6, alias="WEEK_DIGEST_WEEKDAY")  # 0=Mon..6=Sun
+    # Earliest day for attendance / schedule math (YYYY-MM-DD). Empty → min(User.created_at).
+    bot_epoch_date: str | None = Field(default=None, alias="BOT_EPOCH_DATE")
 
     @field_validator("admin_telegram_ids", mode="before")
     @classmethod

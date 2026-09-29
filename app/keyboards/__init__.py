@@ -5,16 +5,30 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 from app.db.models import Difficulty, LogLevel, TemplateExercise, TrainingPhase, UserExerciseState
 from app.services.progression import PHASE_LABELS
 from app import ui_copy as ui
+from app.ui_buttons import ai, bad, btn, cta, ok
 
 
-def main_menu(*, show_admin: bool = False) -> ReplyKeyboardMarkup:
+def main_menu(
+    *,
+    user: object | None = None,
+    show_admin: bool = False,
+    full_admin: bool | None = None,
+) -> ReplyKeyboardMarkup:
+    """Reply keyboard. Full admin sees «Админка», program admin — «Настройки»."""
     rows = [
         [KeyboardButton(text=ui.BTN_WORKOUT), KeyboardButton(text=ui.BTN_TODAY)],
         [KeyboardButton(text=ui.BTN_HISTORY), KeyboardButton(text=ui.BTN_PROGRAM)],
-        [KeyboardButton(text=ui.BTN_PROFILE), KeyboardButton(text=ui.BTN_COACH)],
+        [KeyboardButton(text=ui.BTN_PROFILE), KeyboardButton(text=ui.BTN_TENNIS)],
     ]
+    if user is not None:
+        from app.services.users import can_open_admin
+
+        show_admin = can_open_admin(user)  # type: ignore[arg-type]
+        if full_admin is None:
+            full_admin = bool(getattr(user, "is_admin", False))
     if show_admin:
-        rows.append([KeyboardButton(text=ui.BTN_ADMIN)])
+        label = ui.BTN_ADMIN if full_admin else ui.BTN_SETTINGS
+        rows.append([KeyboardButton(text=label)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -99,13 +113,109 @@ def profile_kb(
         [InlineKeyboardButton(text=ui.BTN_PROFILE_PROGRESS, callback_data="profile:progress")]
     )
     rows.append(
-        [InlineKeyboardButton(text=ui.BTN_PROFILE_AI, callback_data="profile:ai")]
+        [ai(ui.BTN_PROFILE_AI, "profile:ai")]
     )
     rows.append(
-        [InlineKeyboardButton(text=ui.BTN_COACH, callback_data="coach:menu")]
+        [ai(ui.BTN_COACH, "coach:menu")]
     )
     rows.append(
-        [InlineKeyboardButton(text=ui.BTN_PROFILE_RESET, callback_data="profile:reset")]
+        [bad(ui.BTN_PROFILE_RESET, "profile:reset")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def profile_progress_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_PROFILE_RANKS, callback_data="profile:ranks"
+                )
+            ],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="profile:home")],
+        ]
+    )
+
+
+def profile_ranks_kb(
+    *,
+    tab: str = "overall",
+    page: int = 0,
+    pages: int = 1,
+    crews: list | None = None,
+    active_crew_id: int | None = None,
+) -> InlineKeyboardMarkup:
+    """tab: overall | abs | ex | titles | attend. crews: list of Crew for switcher."""
+    def _mark(name: str, label: str) -> str:
+        return f"· {label} ·" if tab == name else label
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if crews and len(crews) > 1:
+        crew_row: list[InlineKeyboardButton] = []
+        for c in crews[:4]:
+            mark = "✓ " if active_crew_id == c.id else ""
+            label = (c.name or f"#{c.id}")[:18]
+            crew_row.append(
+                InlineKeyboardButton(
+                    text=f"{mark}{label}",
+                    callback_data=f"profile:ranks:crew:{c.id}:{tab}:{page}",
+                )
+            )
+        rows.append(crew_row)
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text=_mark("overall", ui.BTN_RANKS_OVERALL),
+                    callback_data="profile:ranks:overall",
+                ),
+                InlineKeyboardButton(
+                    text=_mark("abs", ui.BTN_RANKS_ABS),
+                    callback_data="profile:ranks:abs",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=_mark("ex", ui.BTN_RANKS_BY_EX),
+                    callback_data="profile:ranks:ex:0",
+                ),
+                InlineKeyboardButton(
+                    text=_mark("titles", ui.BTN_RANKS_TITLES),
+                    callback_data="profile:ranks:titles:0",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=_mark("attend", ui.BTN_RANKS_ATTEND),
+                    callback_data="profile:ranks:attend",
+                ),
+            ],
+        ]
+    )
+    if tab in {"ex", "titles"} and pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_PREV,
+                    callback_data=f"profile:ranks:{tab}:{page - 1}",
+                )
+            )
+        if page + 1 < pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_NEXT,
+                    callback_data=f"profile:ranks:{tab}:{page + 1}",
+                )
+            )
+        if nav:
+            rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_BACK, callback_data="profile:progress"
+            )
+        ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -114,11 +224,8 @@ def profile_reset_confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text=ui.BTN_PROFILE_RESET_OK,
-                    callback_data="profile:resetok",
-                ),
-                InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data="profile:home"),
+                bad(ui.BTN_PROFILE_RESET_OK, "profile:resetok"),
+                btn(ui.BTN_CANCEL, "profile:home"),
             ]
         ]
     )
@@ -162,7 +269,50 @@ def profile_ai_kb(
             ]
         )
     rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_AI_MEMORY, callback_data="profile:ai:mem"
+            )
+        ]
+    )
+    rows.append(
         [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="profile:home")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def profile_ai_memory_kb(
+    items: list[tuple[int, str]], *, confirm_clear: bool = False
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for mid, text in items:
+        label = text if len(text) <= 48 else text[:45] + "…"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 {label}",
+                    callback_data=f"profile:ai:mem:del:{mid}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_AI_MEM_ADD, callback_data="profile:ai:mem:add"
+            )
+        ]
+    )
+    if items:
+        if confirm_clear:
+            rows.append(
+                [bad(ui.BTN_PROFILE_AI_MEM_CLEAR_OK, "profile:ai:mem:clearok")]
+            )
+        else:
+            rows.append(
+                [bad(ui.BTN_PROFILE_AI_MEM_CLEAR, "profile:ai:mem:clear")]
+            )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="profile:ai")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -192,14 +342,15 @@ def rpe_kb() -> InlineKeyboardMarkup:
     )
 
 
-def workout_mode_kb(*, has_today: bool) -> InlineKeyboardMarkup:
+def workout_mode_kb(*, has_today: bool, has_templates: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if has_today:
-        rows.append(
-            [InlineKeyboardButton(text=ui.BTN_MODE_TODAY, callback_data="wo:mode:today")]
-        )
-    rows.append([InlineKeyboardButton(text=ui.BTN_MODE_FREE, callback_data="wo:mode:free")])
-    rows.append([InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data="wo:cancel")])
+        rows.append([cta(ui.BTN_MODE_TODAY, "wo:mode:today")])
+    rows.append([btn(ui.BTN_MODE_NEW_DAY, "wo:mode:newday")])
+    rows.append([btn(ui.BTN_MODE_FREE, "wo:mode:free")])
+    if has_templates:
+        rows.append([btn(ui.BTN_MODE_OTHER, "wo:mode:other")])
+    rows.append([bad(ui.BTN_CANCEL, "wo:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -213,29 +364,149 @@ def workout_templates_kb(templates: list) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def workout_archive_kb(items: list, *, page: int = 0) -> InlineKeyboardMarkup:
+def workout_archive_kb(
+    items: list, *, page: int = 0, back_cb: str = "wo:mode:back"
+) -> InlineKeyboardMarkup:
     page_size = 8
     start = page * page_size
     chunk = items[start : start + page_size]
-    rows = [
+    rows: list[list] = []
+    rows.extend(
         [InlineKeyboardButton(text=item.name, callback_data=f"wo:archpick:{item.id}")]
         for item in chunk
-    ]
+    )
     nav = []
     pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"wo:archp:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"wo:archp:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"wo:archp:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"wo:archp:{page + 1}"))
     if nav:
         rows.append(nav)
     if not chunk:
-        rows.append([InlineKeyboardButton(text="📭 Архив пуст", callback_data="adm:noop")])
-    rows.append([InlineKeyboardButton(text=ui.BTN_FINISH_WORKOUT, callback_data="wo:finish")])
-    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:mode:free")])
+        rows.append([InlineKeyboardButton(text="📭 Пул пуст — сфоткай тренажёр", callback_data="adm:noop")])
+    rows.append([cta(ui.BTN_ARCH_PHOTO, "wo:archphoto")])
+    rows.append([ok(ui.BTN_FINISH_WORKOUT, "wo:finish")])
+    rows.append([btn(ui.BTN_BACK, back_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def workout_replace_kb(
+    candidates: list, *, page: int = 0, mode: str = "repl"
+) -> InlineKeyboardMarkup:
+    """candidates: list of ReplaceCandidate (or objects with .archive and button label)."""
+    from app.services.exercise_replace import candidate_button_label
+
+    pick_prefix = "wo:addpick" if mode in ("add_today", "arch") else "wo:replpick"
+    if mode == "arch":
+        back = "wo:archmenu"
+    elif mode == "add_today":
+        back = "wo:addtoday"
+    else:
+        back = "wo:repl"
+    page_size = 8
+    start = page * page_size
+    chunk = candidates[start : start + page_size]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=candidate_button_label(c),
+                callback_data=f"{pick_prefix}:{c.archive.id}",
+            )
+        ]
+        for c in chunk
+    ]
+    nav = []
+    pages = max(1, (len(candidates) + page_size - 1) // page_size) if candidates else 1
+    if page > 0:
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"wo:replp:{page - 1}"))
+    if pages > 1:
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"wo:replp:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if not chunk:
+        rows.append(
+            [InlineKeyboardButton(text="Нет подходящих в архиве", callback_data="adm:noop")]
+        )
+    rows.append([cta(ui.BTN_REPLACE_PHOTO, "wo:replphoto")])
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def workout_replace_confirm_kb(arch_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [ok(ui.BTN_REPLACE_CONFIRM, f"wo:replok:{arch_id}")],
+            [btn(ui.BTN_BACK, "wo:repllist")],
+        ]
+    )
+
+
+def workout_replace_menu_kb(*, mode: str = "repl") -> InlineKeyboardMarkup:
+    """mode: repl | add_today | arch — same actions, different back target."""
+    if mode == "arch":
+        back = "wo:arch"
+    elif mode == "add_today":
+        back = "wo:map"
+    else:
+        back = "wo:replback"
+    photo_cb = "wo:replphoto"
+    list_cb = "wo:repllist"
+    new_cb = "wo:replnew"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn(ui.BTN_REPLACE_POOL, list_cb)],
+            [btn(ui.BTN_REPLACE_NEW, new_cb)],
+            [btn(ui.BTN_REPLACE_PHOTO, photo_cb)],
+            [btn(ui.BTN_BACK, back)],
+        ]
+    )
+
+
+def workout_replace_matches_kb(
+    matches: list[tuple[int, str]], *, has_draft: bool, mode: str = "repl"
+) -> InlineKeyboardMarkup:
+    """matches: (archive_id, label). Existing first, then continue with own draft."""
+    pick_prefix = "wo:addpick" if mode in ("add_today", "arch") else "wo:replpick"
+    rows = [
+        [btn(f"📦 Взять: {label[:40]}", f"{pick_prefix}:{arch_id}")]
+        for arch_id, label in matches[:5]
+    ]
+    if has_draft:
+        rows.append([ok(ui.BTN_REPLACE_NEW, "wo:rd:show")])
+    # С экрана дублей «Назад» = меню режима (пул/карта — уже следующий шаг назад).
+    if mode == "arch":
+        back = "wo:archmenu"
+    elif mode == "add_today":
+        back = "wo:addtoday"
+    else:
+        back = "wo:repl"
+    rows.append([btn(ui.BTN_BACK, back)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def workout_replace_draft_kb(*, bodyweight: bool, mode: str = "repl") -> InlineKeyboardMarkup:
+    load = "⚖️ → Свой вес" if not bodyweight else "⚖️ → Внешний вес"
+    if mode == "arch":
+        save_label = ui.BTN_ARCH_SAVE
+    elif mode == "add_today":
+        save_label = ui.BTN_ADD_TODAY_SAVE
+    else:
+        save_label = ui.BTN_REPLACE_SAVE
+    # Back → экран дублей («Взять…»), если пришли оттуда; иначе меню режима.
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("✏️ Название", "wo:rd:name"), btn("🏋️ Тренажёр", "wo:rd:mach")],
+            [btn("💪 Мышцы", "wo:rd:mus"), btn("🎯 Цель", "wo:rd:tgt")],
+            [btn(load, "wo:rd:bw")],
+            [ok(save_label, "wo:rd:save")],
+            [btn(ui.BTN_BACK, "wo:rd:matches")],
+        ]
+    )
 
 
 def workout_exercise_kb(
@@ -243,14 +514,22 @@ def workout_exercise_kb(
     done_ids: set[int],
     *,
     weight_hints: dict[int, float] | None = None,
+    session_results: dict[int, str] | None = None,
     next_id: int | None = None,
+    started_ids: set[int] | None = None,
     can_reset: bool = False,
 ) -> InlineKeyboardMarkup:
+    from app.ui_buttons import STYLE_PRIMARY, btn as styled_btn
+
+    started = started_ids or set()
     rows = []
     for ex in exercises:
-        if ex.id in done_ids:
+        is_done = ex.id in done_ids
+        is_now = next_id is not None and ex.id == next_id
+        is_started = ex.id in started and not is_done
+        if is_done:
             mark = f"{ui.ICO_DONE} "
-        elif next_id is not None and ex.id == next_id:
+        elif is_now:
             mark = f"{ui.ICO_NEXT} "
         else:
             mark = ""
@@ -258,32 +537,117 @@ def workout_exercise_kb(
         hint = ""
         if weight_hints and ex.id in weight_hints and ex.id not in done_ids:
             hint = f" · {weight_hints[ex.id]:g}кг"
+        style = STYLE_PRIMARY if (is_done or is_now or is_started) else None
         rows.append(
             [
-                InlineKeyboardButton(
-                    text=f"{mark}{ex.name} ({target}){hint}",
-                    callback_data=f"wo:ex:{ex.id}",
+                styled_btn(
+                    f"{mark}{ex.name} ({target}){hint}",
+                    f"wo:ex:{ex.id}",
+                    style=style,
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text=ui.BTN_FINISH_WORKOUT, callback_data="wo:finish")])
+    rows.append([btn(ui.BTN_ADD_TODAY, "wo:addtoday")])
+    rows.append([ok(ui.BTN_FINISH_WORKOUT, "wo:finish")])
     if can_reset:
-        rows.append(
-            [InlineKeyboardButton(text=ui.BTN_RESET_WORKOUT, callback_data="wo:reset")]
+        rows.append([bad(ui.BTN_RESET_WORKOUT, "wo:reset")])
+    rows.append([bad(ui.BTN_CANCEL, "wo:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def workout_free_session_kb(
+    entries: list[dict],
+    *,
+    archive_items: list | None = None,
+    archive_open: bool = False,
+    archive_page: int = 0,
+    can_reset: bool = False,
+    back_cb: str = "wo:mode:other",
+) -> InlineKeyboardMarkup:
+    """Free/build-day map: blue done cards + collapsible archive + photo/finish."""
+    from app.ui_buttons import STYLE_PRIMARY, btn as styled_btn
+
+    rows: list[list] = []
+    for item in entries:
+        arch_id = int(item["archive_id"])
+        name = str(item["name"])
+        target = (
+            f"{int(item.get('target_sets') or 3)}×"
+            f"{int(item.get('target_reps_min') or 8)}-"
+            f"{int(item.get('target_reps_max') or 12)}"
         )
-    rows.append([InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data="wo:cancel")])
+        label = f"{ui.ICO_DONE} {name} ({target})"
+        if len(label) > 64:
+            label = label[:63] + "…"
+        rows.append(
+            [
+                styled_btn(
+                    label,
+                    f"wo:freex:{arch_id}",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+
+    rows.append([cta(ui.BTN_ARCH_PHOTO, "wo:archphoto")])
+    rows.append([ok(ui.BTN_FINISH_WORKOUT, "wo:finish")])
+    if can_reset:
+        rows.append([bad(ui.BTN_RESET_WORKOUT, "wo:reset")])
+
+    if archive_open:
+        rows.append([btn(ui.BTN_ARCH_CLOSE, "wo:freearch:close")])
+        items = archive_items or []
+        page_size = 8
+        page = max(0, int(archive_page))
+        start = page * page_size
+        chunk = items[start : start + page_size]
+        rows.extend(
+            [InlineKeyboardButton(text=it.name, callback_data=f"wo:archpick:{it.id}")]
+            for it in chunk
+        )
+        nav: list = []
+        pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_PREV, callback_data=f"wo:freearch:{page - 1}"
+                )
+            )
+        if pages > 1:
+            nav.append(
+                InlineKeyboardButton(
+                    text=f"{page + 1}/{pages}", callback_data="adm:noop"
+                )
+            )
+        if page + 1 < pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_NEXT, callback_data=f"wo:freearch:{page + 1}"
+                )
+            )
+        if nav:
+            rows.append(nav)
+        if not chunk:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📭 Пул пуст — сфоткай тренажёр",
+                        callback_data="adm:noop",
+                    )
+                ]
+            )
+    else:
+        rows.append([btn(ui.BTN_ARCH_OPEN, "wo:freearch:0")])
+
+    rows.append([btn(ui.BTN_BACK, back_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def workout_reset_confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=ui.BTN_RESET_WORKOUT_OK, callback_data="wo:resetok"
-                )
-            ],
-            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:map")],
+            [bad(ui.BTN_RESET_WORKOUT_OK, "wo:resetok")],
+            [btn(ui.BTN_BACK, "wo:map")],
         ]
     )
 
@@ -295,9 +659,13 @@ def weight_kb(
     *,
     weight_options: list[float] | None = None,
     show_coach: bool = False,
+    show_replace: bool = False,
+    show_as_last: bool = False,
     ai_kg: float | None = None,
+    working_kg: float | None = None,
 ) -> InlineKeyboardMarkup:
-    step = exercise.weight_step or 2.5
+    """Weight picker: top center = draft (★ if AI); row-2 center = last working."""
+    step = float(exercise.weight_step or 2.5)
     base = draft_weight
     if base is None:
         if state and state.suggested_weight is not None:
@@ -306,48 +674,97 @@ def weight_kb(
             base = state.working_weight
         else:
             base = 20.0
-    base = float(base)
+    top = float(base)
 
     def _w_label(val: float) -> str:
-        star = (
-            ai_kg is not None
-            and abs(float(val) - float(ai_kg)) < 0.01
-        )
+        star = ai_kg is not None and abs(float(val) - float(ai_kg)) < 0.01
         return f"★{val:g}" if star else f"{val:g}"
 
     buttons = [
         [
             InlineKeyboardButton(text=f"−{step:g}", callback_data=f"wo:w:-:{step}"),
-            InlineKeyboardButton(text=_w_label(base), callback_data=f"wo:w:=:{base}"),
+            InlineKeyboardButton(text=_w_label(top), callback_data=f"wo:w:=:{top}"),
             InlineKeyboardButton(text=f"+{step:g}", callback_data=f"wo:w:+:{step}"),
         ]
     ]
-    presets: list[InlineKeyboardButton] = []
-    values: list[float] = []
+
+    work: float | None = None
+    if working_kg is not None and abs(float(working_kg) - top) >= 0.01:
+        work = float(working_kg)
+
+    candidates: list[float] = []
     if weight_options:
-        values.extend(weight_options)
+        candidates.extend(float(w) for w in weight_options)
     else:
-        for delta in (-step * 2, step * 2, -step, step):
-            values.append(max(0.0, base + delta))
+        for delta in (-step * 2, -step, step, step * 2):
+            candidates.append(max(0.0, top + delta))
+    if work is not None:
+        candidates.append(work)
     if ai_kg is not None:
-        values.insert(0, float(ai_kg))
-    seen: set[float] = set()
-    for val in values:
-        key = round(float(val), 2)
-        if key in seen:
+        candidates.append(float(ai_kg))
+
+    # Dedupe candidates, keep order
+    uniq: list[float] = []
+    seen_c: set[float] = set()
+    for w in candidates:
+        key = round(float(w), 2)
+        if key in seen_c:
             continue
-        if abs(float(val) - base) < 0.01:
-            continue  # current weight already in the ± row
-        seen.add(key)
+        seen_c.add(key)
+        uniq.append(float(w))
+
+    presets: list[InlineKeyboardButton] = []
+    used: set[float] = {round(top, 2)}
+
+    if work is not None:
+        others = [w for w in uniq if abs(w - top) >= 0.01 and abs(w - work) >= 0.01]
+        lower = [w for w in others if w < work]
+        higher = [w for w in others if w > work]
+        left = max(lower) if lower else max(0.0, work - step)
+        right = min(higher) if higher else work + step
+        if abs(left - work) < 0.01 or abs(left - top) < 0.01:
+            left = max(0.0, work - step)
+            if abs(left - work) < 0.01 or abs(left - top) < 0.01:
+                left = max(0.0, work - 2 * step)
+        if abs(right - work) < 0.01 or abs(right - top) < 0.01:
+            right = work + step
+            if abs(right - work) < 0.01 or abs(right - top) < 0.01:
+                right = work + 2 * step
+        for val in (left, work, right):
+            key = round(float(val), 2)
+            if key in used and abs(val - work) >= 0.01:
+                continue
+            used.add(key)
+            presets.append(
+                InlineKeyboardButton(text=_w_label(val), callback_data=f"wo:w:=:{val}")
+            )
+
+    for val in uniq:
+        key = round(float(val), 2)
+        if key in used:
+            continue
+        if abs(float(val) - top) < 0.01:
+            continue
+        used.add(key)
         presets.append(
             InlineKeyboardButton(text=_w_label(val), callback_data=f"wo:w:=:{val}")
         )
         if len(presets) >= 6:
             break
+
     for i in range(0, len(presets), 3):
         buttons.append(presets[i : i + 3])
     if show_coach:
-        buttons.append([InlineKeyboardButton(text=ui.BTN_COACH_SET, callback_data="wo:coach")])
+        buttons.append(
+            [ai(ui.BTN_COACH_SET, "wo:coach")]
+        )
+    # Under «Совет ИИ» (or in that slot if coach offline)
+    if show_as_last:
+        buttons.append([btn(ui.BTN_AS_LAST, "wo:aslast")])
+    if show_replace:
+        buttons.append(
+            [InlineKeyboardButton(text=ui.BTN_REPLACE_EX, callback_data="wo:repl")]
+        )
     buttons.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:back")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -359,6 +776,7 @@ def reps_kb(
     *,
     reps_options: list[int] | None = None,
     show_coach: bool = False,
+    show_replace: bool = False,
     ai_reps: int | None = None,
 ) -> InlineKeyboardMarkup:
     options = list(reps_options or [8, 10, 12, 15])
@@ -378,9 +796,10 @@ def reps_kb(
         for r in options
     ]
     rows = [row[i : i + 4] for i in range(0, len(row), 4)]
-    rows.append([InlineKeyboardButton(text=ui.BTN_REP_FAIL, callback_data="wo:r:0")])
     if show_coach:
-        rows.append([InlineKeyboardButton(text=ui.BTN_COACH_SET, callback_data="wo:coach")])
+        rows.append([ai(ui.BTN_COACH_SET, "wo:coach")])
+    if show_replace:
+        rows.append([InlineKeyboardButton(text=ui.BTN_REPLACE_EX, callback_data="wo:repl")])
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -398,17 +817,32 @@ def sets_kb(target_sets: int, last_sets: int | None = None) -> InlineKeyboardMar
 
 
 def after_set_kb(
-    target_sets: int, done_sets: int, *, show_coach: bool = False
+    target_sets: int,
+    done_sets: int,
+    *,
+    show_coach: bool = False,
+    grip_switch_label: str | None = None,
+    grip_switch_cb: str | None = None,
 ) -> InlineKeyboardMarkup:
-    more = ui.more_set_label(target_sets, done_sets)
-    rows = [
-        [InlineKeyboardButton(text=more, callback_data="wo:more")],
-        [InlineKeyboardButton(text=ui.BTN_DROP_SET, callback_data="wo:drop")],
-        [InlineKeyboardButton(text=ui.BTN_EX_DONE, callback_data="wo:exdone")],
-        [InlineKeyboardButton(text=ui.BTN_UNDO_SET, callback_data="wo:undo")],
-    ]
+    """After a set: for grip supersets hide «Ещё подход» — continue only via partner."""
+    rows: list[list[InlineKeyboardButton]] = []
+    paired = bool(grip_switch_label and grip_switch_cb)
+    if paired:
+        rows.append(
+            [InlineKeyboardButton(text=grip_switch_label, callback_data=grip_switch_cb)]
+        )
+    else:
+        more = ui.more_set_label(target_sets, done_sets)
+        rows.append([InlineKeyboardButton(text=more, callback_data="wo:more")])
+    rows.extend(
+        [
+            [btn(ui.BTN_DROP_SET, "wo:drop")],
+            [ok(ui.BTN_EX_DONE, "wo:exdone")],
+            [btn(ui.BTN_UNDO_SET, "wo:undo")],
+        ]
+    )
     if show_coach:
-        rows.append([InlineKeyboardButton(text=ui.BTN_COACH_SET, callback_data="wo:coach")])
+        rows.append([ai(ui.BTN_COACH_SET, "wo:coach")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -444,13 +878,20 @@ def admin_menu_kb(*, full: bool = True) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text=ui.BTN_ADM_TEMPLATES, callback_data="adm:templates")],
         [InlineKeyboardButton(text=ui.BTN_ADM_CURRENT, callback_data="adm:current")],
-        [InlineKeyboardButton(text=ui.BTN_ADM_ARCHIVE, callback_data="adm:archive")],
+        [InlineKeyboardButton(text=ui.BTN_ADM_MY_EX, callback_data="adm:myex")],
         [InlineKeyboardButton(text=ui.BTN_ADM_SCHEDULE, callback_data="adm:schedule")],
     ]
     if full:
+        rows.insert(
+            2,
+            [InlineKeyboardButton(text=ui.BTN_ADM_ARCHIVE, callback_data="adm:archive")],
+        )
+        # Retention + hours near top so they are easy to find
         rows.extend(
             [
+                [InlineKeyboardButton(text=ui.BTN_ADM_RETENTION, callback_data="adm:ret:7")],
                 [InlineKeyboardButton(text=ui.BTN_ADM_HOURS, callback_data="adm:hours")],
+                [InlineKeyboardButton(text=ui.BTN_ADM_TASKS, callback_data="adm:tasks")],
                 [
                     InlineKeyboardButton(
                         text=ui.BTN_ADM_ATHLETES_HIST, callback_data="hist:athletes:adm"
@@ -458,6 +899,12 @@ def admin_menu_kb(*, full: bool = True) -> InlineKeyboardMarkup:
                 ],
                 [InlineKeyboardButton(text=ui.BTN_ADM_MISSING, callback_data="adm:missing")],
                 [InlineKeyboardButton(text=ui.BTN_ADM_USERS, callback_data="adm:users")],
+                [InlineKeyboardButton(text=ui.BTN_ADM_CREWS, callback_data="adm:crews")],
+                [
+                    InlineKeyboardButton(
+                        text=ui.BTN_ADM_RANKS_GLOBAL, callback_data="adm:ranks:global"
+                    )
+                ],
                 [
                     InlineKeyboardButton(
                         text=ui.BTN_ADM_ACTION_LOGS, callback_data="adm:actlogs:0"
@@ -465,13 +912,356 @@ def admin_menu_kb(*, full: bool = True) -> InlineKeyboardMarkup:
                 ],
                 [InlineKeyboardButton(text=ui.BTN_ADM_CHATS, callback_data="adm:chats")],
                 [InlineKeyboardButton(text=ui.BTN_ADM_LEVELS, callback_data="adm:levels")],
-                [InlineKeyboardButton(text=ui.BTN_ADM_SNAPSHOT, callback_data="adm:snapshot")],
-                [InlineKeyboardButton(text=ui.BTN_ADM_NN_LOAD, callback_data="adm:nnload")],
-                [InlineKeyboardButton(text=ui.BTN_ADM_BCAST, callback_data="adm:bcast")],
-                [InlineKeyboardButton(text=ui.BTN_ADM_HIDDEN_AI, callback_data="adm:hidden")],
+                [InlineKeyboardButton(text=ui.BTN_ADM_BACKUPS, callback_data="adm:backups")],
+                [btn(ui.BTN_ADM_SNAPSHOT, "adm:snapshot")],
+                [btn(ui.BTN_ADM_NN_LOAD, "adm:nnload")],
+                [btn(ui.BTN_ADM_BCAST, "adm:bcast")],
+                [btn(ui.BTN_ADM_ARTICLES, "adm:articles")],
+                [btn(ui.BTN_ADM_HIDDEN_AI, "adm:hidden")],
             ]
         )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_retention_kb(
+    *,
+    days: int = 7,
+    crew_id: int | None = None,
+    crews: list | None = None,
+) -> InlineKeyboardMarkup:
+    days = 28 if days >= 28 else 7
+    cid = crew_id if crew_id is not None else 0
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{'✓ ' if days == 7 else ''}7 дн",
+                callback_data=f"adm:ret:7:{cid}",
+            ),
+            InlineKeyboardButton(
+                text=f"{'✓ ' if days == 28 else ''}28 дн",
+                callback_data=f"adm:ret:28:{cid}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"{'✓ ' if crew_id is None else ''}Все тусовки",
+                callback_data=f"adm:ret:{days}:0",
+            )
+        ],
+    ]
+    for c in (crews or [])[:12]:
+        mark = "✓ " if crew_id == c.id else ""
+        label = f"{mark}{c.name}"[:40]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"adm:ret:{days}:{c.id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Обновить",
+                callback_data=f"adm:ret:{days}:{cid}",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_hours_kb(
+    *,
+    morning_on: bool,
+    nudge_on: bool,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{'✓ ' if morning_on else ''}Утро в группу: {'вкл' if morning_on else 'выкл'}",
+                    callback_data="adm:hours:morning",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{'✓ ' if nudge_on else ''}Nudge «кто не залогировал»: {'вкл' if nudge_on else 'выкл'}",
+                    callback_data="adm:hours:nudge",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ Задать часы текстом",
+                    callback_data="adm:hours:edit",
+                )
+            ],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")],
+        ]
+    )
+
+
+def as_last_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [ok(ui.BTN_AS_LAST_OK, "wo:aslast:ok")],
+            [btn(ui.BTN_BACK, "wo:aslast:back")],
+        ]
+    )
+
+
+def admin_crews_kb(crews: list) -> InlineKeyboardMarkup:
+    rows = []
+    for c in crews:
+        kind = "solo" if getattr(c, "kind", None) and c.kind.value == "solo" else "group"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{c.name} · {kind}",
+                    callback_data=f"adm:crew:{c.id}",
+                )
+            ]
+        )
+    rows.append(
+        [btn(ui.BTN_ADM_CREWS_SYNC, "adm:crews:sync")]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_crew_detail_kb(crew_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:crews")],
+        ]
+    )
+
+
+def admin_ranks_global_kb(
+    *,
+    tab: str = "overall",
+    page: int = 0,
+    pages: int = 1,
+) -> InlineKeyboardMarkup:
+    def _mark(name: str, label: str) -> str:
+        return f"· {label} ·" if tab == name else label
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=_mark("overall", ui.BTN_RANKS_OVERALL),
+                callback_data="adm:ranks:global:overall",
+            ),
+            InlineKeyboardButton(
+                text=_mark("abs", ui.BTN_RANKS_ABS),
+                callback_data="adm:ranks:global:abs",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=_mark("ex", ui.BTN_RANKS_BY_EX),
+                callback_data="adm:ranks:global:ex:0",
+            ),
+            InlineKeyboardButton(
+                text=_mark("titles", ui.BTN_RANKS_TITLES),
+                callback_data="adm:ranks:global:titles:0",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=_mark("attend", ui.BTN_RANKS_ATTEND),
+                callback_data="adm:ranks:global:attend",
+            ),
+        ],
+    ]
+    if tab in {"ex", "titles"} and pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_PREV,
+                    callback_data=f"adm:ranks:global:{tab}:{page - 1}",
+                )
+            )
+        if page + 1 < pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text=ui.ICO_NEXT,
+                    callback_data=f"adm:ranks:global:{tab}:{page + 1}",
+                )
+            )
+        if nav:
+            rows.append(nav)
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_tasks_kb(jobs: list) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for job in jobs:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=job.button_line[:64],
+                    callback_data=f"adm:tasks:v:{job.kind}",
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:tasks")]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_task_detail_kb(job) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if job.status == "cancelled":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="↩️ Вернуть сегодня",
+                    callback_data=f"adm:tasks:restore:{job.kind}",
+                )
+            ]
+        )
+    elif job.status in {"pending", "missed", "not_today"}:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🚫 Отменить сегодня",
+                    callback_data=f"adm:tasks:cancel:{job.kind}",
+                )
+            ]
+        )
+    # Force always available (except maybe not_today for week jobs — still allow)
+    force_kinds = {
+        "recap",
+        "week_digest",
+        "week_plan",
+        "program_review",
+        "backup",
+    }
+    if job.kind in force_kinds:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="▶️ Форс сейчас",
+                    callback_data=f"adm:tasks:force:{job.kind}",
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:tasks")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_snapshot_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_ADM_SNAPSHOT_DL, callback_data="adm:snapshot:dl"
+                )
+            ],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")],
+        ]
+    )
+
+
+def admin_backups_kb(*, enabled: bool) -> InlineKeyboardMarkup:
+    toggle = "⏹ Выключить авто" if enabled else "▶️ Включить авто"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=toggle, callback_data="adm:bak:toggle")],
+            [
+                InlineKeyboardButton(text="⏰ Час", callback_data="adm:bak:hour"),
+                InlineKeyboardButton(text="🗓 Хранить", callback_data="adm:bak:keep"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 Сделать сейчас", callback_data="adm:bak:run"),
+                InlineKeyboardButton(text="📜 Архивы", callback_data="adm:bak:hist:0"),
+            ],
+            [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:backups")],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")],
+        ]
+    )
+
+
+def admin_backup_hour_kb() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for h in (20, 21, 22, 23, 0, 1):
+        row.append(InlineKeyboardButton(text=f"{h:02d}:00", callback_data=f"adm:bak:h:{h}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [InlineKeyboardButton(text="✏️ Другой час", callback_data="adm:bak:hour:ask")]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:backups")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_backup_keep_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="7 дн", callback_data="adm:bak:k:7"),
+                InlineKeyboardButton(text="14 дн", callback_data="adm:bak:k:14"),
+                InlineKeyboardButton(text="30 дн", callback_data="adm:bak:k:30"),
+            ],
+            [InlineKeyboardButton(text="✏️ Другое", callback_data="adm:bak:keep:ask")],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:backups")],
+        ]
+    )
+
+
+def admin_backup_history_kb(items: list, *, page: int = 0) -> InlineKeyboardMarkup:
+    page_size = 8
+    start = page * page_size
+    chunk = items[start : start + page_size]
+    rows: list[list[InlineKeyboardButton]] = []
+    for info in chunk:
+        stem = info.name.removeprefix("gymflex_").removesuffix(".zip")
+        mark = "✅ " if info.ok else "⚠️ "
+        sets = f" · {info.sets_rows}с" if info.sets_rows is not None else ""
+        # Prefer human date from manifest stem often looks like 20260921_202700
+        label = f"{mark}{stem}{sets}"[:58]
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"adm:bak:view:{stem}")]
+        )
+    pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"adm:bak:hist:{page - 1}"))
+    if pages > 1:
+        nav.append(
+            InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop")
+        )
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"adm:bak:hist:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if not chunk:
+        rows.append(
+            [InlineKeyboardButton(text="📭 Пока пусто", callback_data="adm:noop")]
+        )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:backups")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_backup_detail_kb(stem: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("🗑️ Удалить", f"adm:bak:del:{stem}")],
+            [btn(ui.BTN_BACK, "adm:bak:hist:0")],
+        ]
+    )
 
 
 def admin_chats_kb(destinations: list | None = None, *, page: int = 0) -> InlineKeyboardMarkup:
@@ -493,11 +1283,11 @@ def admin_chats_kb(destinations: list | None = None, *, page: int = 0) -> Inline
     pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
     nav: list[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"adm:chats:p:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"adm:chats:p:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"adm:chats:p:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"adm:chats:p:{page + 1}"))
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton(text="🔄 Обновить статусы", callback_data="adm:chats")])
@@ -533,11 +1323,11 @@ def admin_levels_kb(items: list, *, page: int = 0) -> InlineKeyboardMarkup:
     pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
     nav: list[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"adm:levels:p:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"adm:levels:p:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"adm:levels:p:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"adm:levels:p:{page + 1}"))
     if nav:
         rows.append(nav)
     if not chunk:
@@ -581,6 +1371,7 @@ def admin_nn_load_kb(
     providers: list[dict] | None = None,
     *,
     coach_enabled: bool = True,
+    calibration_sessions: int = 3,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if coach_enabled:
@@ -617,7 +1408,31 @@ def admin_nn_load_kb(
     rows.append(
         [
             InlineKeyboardButton(
+                text="🔑 Ключ Tokenn", callback_data="adm:nntokennkey"
+            )
+        ]
+    )
+    cal_row: list[InlineKeyboardButton] = []
+    for n in (2, 3, 4):
+        mark = "✓" if n == calibration_sessions else ""
+        cal_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{n} трен.".strip(),
+                callback_data=f"adm:nncal:{n}",
+            )
+        )
+    rows.append(cal_row)
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text=ui.BTN_ADM_NN_LOGS, callback_data="adm:nnlogs:0"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_ADM_NN_DYN, callback_data="adm:nndyn:kind:7"
             )
         ]
     )
@@ -629,22 +1444,85 @@ def admin_nn_load_kb(
         ]
     )
     rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_ADM_NN_SOFT_ASK, callback_data="adm:softasks"
+            )
+        ]
+    )
+    rows.append(
         [InlineKeyboardButton(text="🔄 Обновить / проверить", callback_data="adm:nnload")]
     )
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_bcast_kb(*, test_dm_on: bool) -> InlineKeyboardMarkup:
-    tdm = "⏹ Выкл divert в мою личку" if test_dm_on else "▶️ Divert все рассылки → моя личка"
-    rows = [
+def admin_nn_dyn_kb(*, mode: str = "kind", days: int = 7) -> InlineKeyboardMarkup:
+    mode = "user" if mode == "user" else "kind"
+    days = days if days in (7, 14, 30) else 7
+    mode_row = [
+        InlineKeyboardButton(
+            text=("✓ типы" if mode == "kind" else "типы"),
+            callback_data=f"adm:nndyn:kind:{days}",
+        ),
+        InlineKeyboardButton(
+            text=("✓ люди" if mode == "user" else "люди"),
+            callback_data=f"adm:nndyn:user:{days}",
+        ),
+    ]
+    days_row = []
+    for n in (7, 14, 30):
+        mark = "✓" if n == days else ""
+        days_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{n}д".strip(),
+                callback_data=f"adm:nndyn:{mode}:{n}",
+            )
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            mode_row,
+            days_row,
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить", callback_data=f"adm:nndyn:{mode}:{days}"
+                )
+            ],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")],
+        ]
+    )
+
+
+def admin_tokenn_key_kb(*, has_override: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=tdm,
-                callback_data="adm:bcast:tdm:0" if test_dm_on else "adm:bcast:tdm:1",
+                text="✏️ Вставить новый ключ", callback_data="adm:nntokennkey:set"
             )
-        ],
-        [InlineKeyboardButton(text="—— Форс отправить ——", callback_data="adm:noop")],
+        ]
+    ]
+    if has_override:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="↩ Сбросить на .env", callback_data="adm:nntokennkey:clear"
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_bcast_kb(*, test_dm_on: bool) -> InlineKeyboardMarkup:
+    tdm = (
+        "⏹ Выкл divert → личка"
+        if test_dm_on
+        else "▶️ Divert все → моя личка"
+    )
+    rows = [
+        [InlineKeyboardButton(text=tdm, callback_data="adm:bcast:tdm:0" if test_dm_on else "adm:bcast:tdm:1")],
     ]
     from app.services.broadcast_admin import FORCE_KINDS
 
@@ -652,7 +1530,8 @@ def admin_bcast_kb(*, test_dm_on: bool) -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=title[:64], callback_data=f"adm:bcast:k:{key}"
+                    text=f"▶️ {title}"[:64],
+                    callback_data=f"adm:bcast:k:{key}",
                 )
             ]
         )
@@ -695,16 +1574,15 @@ def admin_hidden_kb(*, running: bool = False) -> InlineKeyboardMarkup:
     from app.services.week_plan import HIDDEN_JOBS
 
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="adm:hidden")],
-        [InlineKeyboardButton(text="📜 История полностью", callback_data="adm:hidden:hist")],
-        [InlineKeyboardButton(text="—— Форс скрытый job ——", callback_data="adm:noop")],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:hidden"),
+            InlineKeyboardButton(text="📜 История", callback_data="adm:hidden:hist"),
+        ],
     ]
     for key, title in HIDDEN_JOBS.items():
-        label = title[:64]
-        if running:
-            label = f"⏳ {label}"
+        label = f"⏳ {title}" if running else f"▶️ {title}"
         rows.append(
-            [InlineKeyboardButton(text=label, callback_data=f"adm:hidden:k:{key}")]
+            [InlineKeyboardButton(text=label[:64], callback_data=f"adm:hidden:k:{key}")]
         )
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -727,7 +1605,7 @@ def admin_hidden_week_plan_kb(*, running: bool = False) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="▶ Всем атлетам",
+                    text="▶️ Всем атлетам",
                     callback_data="adm:hidden:go:week_plan:all",
                 )
             ],
@@ -759,7 +1637,7 @@ def admin_hidden_program_review_kb(*, running: bool = False) -> InlineKeyboardMa
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="▶ Запустить разбор (force)",
+                    text="▶️ Запустить разбор",
                     callback_data="adm:hidden:go:program_review:force",
                 )
             ],
@@ -768,23 +1646,26 @@ def admin_hidden_program_review_kb(*, running: bool = False) -> InlineKeyboardMa
     )
 
 
-def program_card_kb(alarm_level: int | None) -> InlineKeyboardMarkup | None:
-    """Inline tip button under Program card; None if no review yet."""
-    if alarm_level is None:
-        return None
-    from app.services.program_review import alarm_emoji
-
-    emoji = alarm_emoji(alarm_level)
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=f"{emoji} {ui.BTN_PROGRAM_AI}",
-                    callback_data="prog:ai",
-                )
-            ]
+def program_card_kb(alarm_level: int | None) -> InlineKeyboardMarkup:
+    """Inline buttons under Program card: changelog, then AI tip if present."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{ui.ICO_HISTORY} {ui.BTN_PROGRAM_CHANGES}",
+                callback_data="prog:log",
+            )
         ]
-    )
+    ]
+    if alarm_level is not None:
+        from app.services.program_review import alarm_emoji
+
+        emoji = alarm_emoji(alarm_level)
+        rows.append(
+            [
+                ai(f"{emoji} {ui.BTN_PROGRAM_AI}", "prog:ai")
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def program_advice_kb() -> InlineKeyboardMarkup:
@@ -828,14 +1709,14 @@ def admin_hidden_raw_chunk_kb(
     if has_prev:
         nav.append(
             InlineKeyboardButton(
-                text="‹ Назад",
+                text=f"{ui.ICO_PREV} Назад",
                 callback_data=f"adm:hidden:raw:{user_id}:{chunk - 1}",
             )
         )
     if has_next:
         nav.append(
             InlineKeyboardButton(
-                text="Далее ›",
+                text=f"Далее {ui.ICO_NEXT}",
                 callback_data=f"adm:hidden:raw:{user_id}:{chunk + 1}",
             )
         )
@@ -854,14 +1735,488 @@ def admin_nn_prompts_kb(items: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(
-                text=title[:64], callback_data=f"adm:nnprompt:{idx}"
+                text=ui.BTN_ADM_NN_DIALOG_HIST, callback_data="adm:nnhist"
             )
         ]
-        for idx, (_key, title) in enumerate(items)
     ]
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text=title[:64], callback_data=f"adm:nnprompt:{idx}"
+                )
+            ]
+            for idx, (_key, title) in enumerate(items)
+        ]
+    )
     rows.append(
         [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_nn_dialog_hist_kb(*, digest: int, chat: int) -> InlineKeyboardMarkup:
+    from app.services.nn_dialog_settings import CHAT_PRESETS, DIGEST_PRESETS
+
+    rows: list[list[InlineKeyboardButton]] = []
+    dig_row: list[InlineKeyboardButton] = []
+    for n in DIGEST_PRESETS:
+        mark = "✓" if n == digest else ""
+        dig_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{n}".strip(),
+                callback_data=f"adm:nnhist:d:{n}",
+            )
+        )
+    rows.append(dig_row)
+    chat_row: list[InlineKeyboardButton] = []
+    for n in CHAT_PRESETS:
+        mark = "✓" if n == chat else ""
+        chat_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{n}".strip(),
+                callback_data=f"adm:nnhist:c:{n}",
+            )
+        )
+    rows.append(chat_row)
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnprompts")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_soft_asks_kb(items: list[tuple[int, str, bool]]) -> InlineKeyboardMarkup:
+    """items: (id, title, active)."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="➕ Новый запрос", callback_data="adm:softask:new"
+            )
+        ]
+    ]
+    for ask_id, title, active in items:
+        mark = "🟢" if active else "⏸"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{mark} #{ask_id} {title}"[:64],
+                    callback_data=f"adm:softask:{ask_id}",
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_soft_ask_detail_kb(ask_id: int, *, active: bool) -> InlineKeyboardMarkup:
+    toggle = "⏸ Выключить" if active else "▶️ Включить"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=toggle, callback_data=f"adm:softask:tog:{ask_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👁 Кто увидел", callback_data=f"adm:softask:seen:{ask_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⏳ Ещё не видели", callback_data=f"adm:softask:pend:{ask_id}"
+                )
+            ],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:softasks")],
+        ]
+    )
+
+
+def admin_soft_ask_audience_kb() -> InlineKeyboardMarkup:
+    from app.services.coach_soft_ask import AUDIENCE_LABELS
+
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=label, callback_data=f"adm:softask:aud:{key}"
+            )
+        ]
+        for key, label in AUDIENCE_LABELS.items()
+    ]
+    rows.append(
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="adm:softasks")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_articles_kb(
+    topics: list, *, slots_label: str = ""
+) -> InlineKeyboardMarkup:
+    """topics: ArticleTopic with chats/users loaded."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="➕ Новая тема", callback_data="adm:article:new")],
+        [
+            InlineKeyboardButton(
+                text="⚙️ Слоты рассылки", callback_data="adm:articles:slots"
+            )
+        ],
+    ]
+    for t in topics:
+        if t.last_sent_at is not None:
+            mark = "✓"
+        elif t.active:
+            mark = "·"
+        else:
+            mark = "⏸"
+        label = f"{mark} {t.title}"[:64]
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"adm:article:{t.id}")]
+        )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_detail_kb(topic_id: int, *, active: bool, sent: bool = False) -> InlineKeyboardMarkup:
+    toggle = "⏸ Выключить" if active else "▶️ Включить"
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="📍 Куда", callback_data=f"adm:article:dest:{topic_id}"
+            ),
+            InlineKeyboardButton(
+                text="🗓 Слот", callback_data=f"adm:article:sched:{topic_id}"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="✏️ Название", callback_data=f"adm:article:et:{topic_id}"
+            ),
+            InlineKeyboardButton(
+                text="📝 Бриф", callback_data=f"adm:article:eb:{topic_id}"
+            ),
+        ],
+    ]
+    if not sent:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=toggle, callback_data=f"adm:article:tog:{topic_id}"
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="▶️ Форс сейчас", callback_data=f"adm:article:force:{topic_id}"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🗑 Удалить", callback_data=f"adm:article:del:{topic_id}"
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:articles")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_del_confirm_kb(topic_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚠️ Да, удалить",
+                    callback_data=f"adm:article:delok:{topic_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Отмена", callback_data=f"adm:article:{topic_id}"
+                )
+            ],
+        ]
+    )
+
+
+def admin_article_global_slots_kb(weekdays: list[int], hour: int) -> InlineKeyboardMarkup:
+    from app.services.articles import WEEKDAY_SHORT
+
+    days = set(weekdays)
+    day_row: list[InlineKeyboardButton] = []
+    for i, name in enumerate(WEEKDAY_SHORT):
+        mark = "✓" if i in days else ""
+        day_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{name}".strip() or name,
+                callback_data=f"adm:articles:swd:{i}",
+            )
+        )
+    rows = [day_row[:4], day_row[4:]]
+    hour_row: list[InlineKeyboardButton] = []
+    for h in (12, 15, 17, 19, 21):
+        mark = "✓" if int(hour) == h else ""
+        hour_row.append(
+            InlineKeyboardButton(
+                text=f"{mark}{h}:00".strip(),
+                callback_data=f"adm:articles:shr:{h}",
+            )
+        )
+    rows.append(hour_row)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✏️ Другой час…",
+                callback_data="adm:articles:shrx",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:articles")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_sched_kb(
+    topic_id: int,
+    choices: list[tuple],
+    *,
+    current: object | None = None,
+) -> InlineKeyboardMarkup:
+    """choices: list[(date, occupied: bool)]."""
+    from app.services.articles import format_slot_date
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for d, occupied in choices:
+        iso = d.isoformat()
+        cur = current is not None and d == current
+        if cur:
+            label = f"✓ {format_slot_date(d)}"
+        elif occupied:
+            label = f"· {format_slot_date(d)} (занят)"
+        else:
+            label = f"{format_slot_date(d)}"
+        if occupied and not cur:
+            # still allow? no — skip clickable occupied
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label[:64],
+                        callback_data=f"adm:article:sched:{topic_id}",
+                    )
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label[:64],
+                        callback_data=f"adm:article:slot:{topic_id}:{iso}",
+                    )
+                ]
+            )
+    if not rows:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="(нет слотов — настрой дни)",
+                    callback_data="adm:articles:slots",
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"adm:article:{topic_id}")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_chats_kb(
+    topic_id: int, groups: list, selected_ids: set[int]
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="👤 Люди…", callback_data=f"adm:article:users:{topic_id}"
+            )
+        ]
+    ]
+    for g in groups:
+        mark = "✓ " if g.id in selected_ids else ""
+        title = (g.title or str(g.chat_id))[:40]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{mark}👥 {title}".strip()[:64],
+                    callback_data=f"adm:article:cg:{topic_id}:{g.id}",
+                )
+            ]
+        )
+    if len(rows) == 1:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="(нет известных групп)",
+                    callback_data=f"adm:article:dest:{topic_id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✅ Готово", callback_data=f"adm:article:{topic_id}"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_BACK, callback_data=f"adm:article:dest:{topic_id}"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_users_kb(
+    topic_id: int, users: list, selected_ids: set[int]
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="👥 Группы…", callback_data=f"adm:article:chats:{topic_id}"
+            )
+        ]
+    ]
+    for u in users:
+        mark = "✓ " if u.id in selected_ids else ""
+        label = f"{u.display_name} ({u.short_code})"[:40]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{mark}👤 {label}".strip()[:64],
+                    callback_data=f"adm:article:cu:{topic_id}:{u.id}",
+                )
+            ]
+        )
+    if len(rows) == 1:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="(нет пользователей)",
+                    callback_data=f"adm:article:dest:{topic_id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✅ Готово", callback_data=f"adm:article:{topic_id}"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_BACK, callback_data=f"adm:article:dest:{topic_id}"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_article_dest_kb(
+    topic_id: int, *, groups_n: int, users_n: int
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"👥 Группы · {groups_n}",
+                    callback_data=f"adm:article:chats:{topic_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"👤 Люди · {users_n}",
+                    callback_data=f"adm:article:users:{topic_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_BACK, callback_data=f"adm:article:{topic_id}"
+                )
+            ],
+        ]
+    )
+
+
+def admin_bcast_article_topics_kb(topics: list) -> InlineKeyboardMarkup:
+    from app.services.articles import topic_schedule_label
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for t in topics:
+        if not t.active:
+            continue
+        label = f"{t.title} · {topic_schedule_label(t)}"[:64]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label, callback_data=f"adm:bcast:art:{t.id}"
+                )
+            ]
+        )
+    if not rows:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="(нет активных тем)", callback_data="adm:bcast"
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:bcast")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_bcast_article_targets_kb(
+    topic_id: int, groups: list, users: list | None = None
+) -> InlineKeyboardMarkup:
+    users = users or []
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="👤 Мне в личку (превью)",
+                callback_data=f"adm:bcast:artgo:{topic_id}:me",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📣 Всем получателям темы",
+                callback_data=f"adm:bcast:artgo:{topic_id}:all",
+            )
+        ],
+    ]
+    for g in groups:
+        title = (g.title or str(g.chat_id))[:40]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👥 {title}",
+                    callback_data=f"adm:bcast:artgo:{topic_id}:g{g.id}",
+                )
+            ]
+        )
+    for u in users:
+        label = f"{u.display_name} ({u.short_code})"[:40]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👤 {label}",
+                    callback_data=f"adm:bcast:artgo:{topic_id}:u{u.id}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:bcast")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -903,11 +2258,13 @@ def admin_nn_logs_kb(
         lid = h.get("id")
         kind = h.get("kind") or "?"
         status = h.get("status") or "?"
-        when = str(h.get("finished_at") or "")
-        if "T" in when:
-            when = when.split("T", 1)[1].replace("Z", "")[:5]
-        else:
-            when = when[-8:-3] if len(when) >= 8 else "??:??"
+        when_full = ui.format_user_datetime(h.get("finished_at"))
+        # dd.mm.YYYY HH:MM → HH:MM (Moscow)
+        when = (
+            when_full[-5:]
+            if when_full and when_full != "—" and len(when_full) >= 5
+            else "??:??"
+        )
         qcost = int(h.get("quota_cost") or 0)
         toks = int(h.get("prompt_tokens") or 0) + int(h.get("output_tokens") or 0)
         cost = f"{qcost}q" if qcost > 0 else f"{toks}t"
@@ -921,7 +2278,7 @@ def admin_nn_logs_kb(
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(
-            InlineKeyboardButton(text="‹", callback_data=f"adm:nnlogs:{page - 1}")
+            InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"adm:nnlogs:{page - 1}")
         )
     if pages > 1:
         nav.append(
@@ -931,7 +2288,7 @@ def admin_nn_logs_kb(
         )
     if page + 1 < pages:
         nav.append(
-            InlineKeyboardButton(text="›", callback_data=f"adm:nnlogs:{page + 1}")
+            InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"adm:nnlogs:{page + 1}")
         )
     if nav:
         rows.append(nav)
@@ -973,7 +2330,7 @@ def admin_nn_log_chunk_kb(
     if has_prev:
         nav.append(
             InlineKeyboardButton(
-                text="‹",
+                text=ui.ICO_PREV,
                 callback_data=f"adm:nnlogv:{log_id}:{which}:{chunk - 1}:{page}",
             )
         )
@@ -985,7 +2342,7 @@ def admin_nn_log_chunk_kb(
     if has_next:
         nav.append(
             InlineKeyboardButton(
-                text="›",
+                text=ui.ICO_NEXT,
                 callback_data=f"adm:nnlogv:{log_id}:{which}:{chunk + 1}:{page}",
             )
         )
@@ -1039,7 +2396,7 @@ def admin_action_logs_kb(
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(
-            InlineKeyboardButton(text="‹", callback_data=f"{prefix}:{page - 1}")
+            InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"{prefix}:{page - 1}")
         )
     if pages > 1:
         nav.append(
@@ -1049,7 +2406,7 @@ def admin_action_logs_kb(
         )
     if page + 1 < pages:
         nav.append(
-            InlineKeyboardButton(text="›", callback_data=f"{prefix}:{page + 1}")
+            InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"{prefix}:{page + 1}")
         )
     if nav:
         rows.append(nav)
@@ -1090,11 +2447,11 @@ def current_exercises_kb(items: list[tuple], *, page: int = 0) -> InlineKeyboard
     nav = []
     pages = max(1, (len(items) + page_size - 1) // page_size) if items else 1
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"adm:cur:p:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"adm:cur:p:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"adm:cur:p:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"adm:cur:p:{page + 1}"))
     if nav:
         rows.append(nav)
     if not chunk:
@@ -1165,10 +2522,22 @@ def template_detail_kb(template_id: int, exercises: list | None = None) -> Inlin
         [InlineKeyboardButton(text="➕ Упражнение", callback_data=f"adm:ex:add:{template_id}")]
     )
     rows.append(
-        [InlineKeyboardButton(text="🗑️ Удалить шаблон", callback_data=f"adm:tpl:del:{template_id}")]
+        [btn("🗑️ Удалить шаблон", f"adm:tpl:del:{template_id}")]
     )
     rows.append([InlineKeyboardButton(text="⬅️ К шаблонам", callback_data="adm:templates")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def template_delete_confirm_kb(template_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("🗑️ Да, удалить", f"adm:tpl:delok:{template_id}"),
+                btn(ui.BTN_CANCEL, f"adm:tpl:{template_id}"),
+            ],
+            [btn(ui.BTN_BACK, f"adm:tpl:{template_id}")],
+        ]
+    )
 
 
 def exercise_edit_kb(
@@ -1187,9 +2556,12 @@ def exercise_edit_kb(
             ],
             [InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"adm:ex:name:{exercise_id}")],
             [InlineKeyboardButton(text="🏋️ Тренажёр", callback_data=f"adm:ex:mach:{exercise_id}")],
+            [InlineKeyboardButton(text="💪 Мышцы", callback_data=f"adm:ex:mus:{exercise_id}")],
+            [InlineKeyboardButton(text="🔗 Суперсет-пара", callback_data=f"adm:ex:pair:{exercise_id}")],
+            [InlineKeyboardButton(text="⚖️ Нагрузка (свой/внешний)", callback_data=f"adm:ex:bw:{exercise_id}")],
             [InlineKeyboardButton(text="🎯 Цели (подходы/повторы)", callback_data=f"adm:ex:tgt:{exercise_id}")],
             [InlineKeyboardButton(text="↗️ В другой шаблон", callback_data=f"adm:ex:move:{exercise_id}")],
-            [InlineKeyboardButton(text="🗑️ Удалить упражнение", callback_data=f"adm:ex:del:{exercise_id}")],
+            [btn("🗑️ Удалить упражнение", f"adm:ex:del:{exercise_id}")],
             [InlineKeyboardButton(text=back_label, callback_data=back_cb)],
         ]
     )
@@ -1205,10 +2577,10 @@ def exercise_delete_confirm_kb(
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🗑️ Да, удалить", callback_data=f"adm:ex:delok:{exercise_id}"),
-                InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data=f"adm:ex:view:{exercise_id}"),
+                btn("🗑️ Да, удалить", f"adm:ex:delok:{exercise_id}"),
+                btn(ui.BTN_CANCEL, f"adm:ex:view:{exercise_id}"),
             ],
-            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back_cb)],
+            [btn(ui.BTN_BACK, back_cb)],
         ]
     )
 
@@ -1246,7 +2618,7 @@ def schedule_pick_template_kb(weekday: int, templates: list) -> InlineKeyboardMa
         for t in templates
     ]
     rows.append(
-        [InlineKeyboardButton(text="🧹 Очистить день", callback_data=f"adm:schclear:{weekday}")]
+        [btn("🧹 Очистить день", f"adm:schclear:{weekday}")]
     )
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:schedule")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1261,10 +2633,10 @@ def _page_nav(page: int, total: int, prefix: str) -> list[list[InlineKeyboardBut
         return []
     row = []
     if page > 0:
-        row.append(InlineKeyboardButton(text="‹", callback_data=f"{prefix}:{page - 1}"))
+        row.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"{prefix}:{page - 1}"))
     row.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        row.append(InlineKeyboardButton(text="›", callback_data=f"{prefix}:{page + 1}"))
+        row.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"{prefix}:{page + 1}"))
     return [row]
 
 
@@ -1305,31 +2677,144 @@ def archive_pick_kb(
     rows.append(
         [InlineKeyboardButton(text="➕ Новое упражнение", callback_data=f"adm:ex:new:{template_id}")]
     )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📷 С фото", callback_data=f"adm:ex:photo:{template_id}"
+            )
+        ]
+    )
     rows.append([InlineKeyboardButton(text="⬅️ К шаблону", callback_data=f"adm:tpl:{template_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def archive_list_kb(items: list, page: int = 0) -> InlineKeyboardMarkup:
+def archive_list_kb(
+    items: list, page: int = 0, *, prefix: str = "adm:arch"
+) -> InlineKeyboardMarkup:
     start = page * ARCHIVE_PAGE
     chunk = items[start : start + ARCHIVE_PAGE]
+    # Always open via adm:arch:v — ownership gated in handler
+    page_cb = f"{prefix}:p"
     rows = [
         [InlineKeyboardButton(text=item.name, callback_data=f"adm:arch:v:{item.id}")]
         for item in chunk
     ]
     if not chunk:
         rows.append([InlineKeyboardButton(text="📭 Пока пусто", callback_data="adm:noop")])
-    rows.extend(_page_nav(page, len(items), "adm:arch:p"))
+    rows.extend(_page_nav(page, len(items), page_cb))
+    if prefix == "adm:myex":
+        rows.append(
+            [InlineKeyboardButton(text="📷 С фото", callback_data="adm:myex:photo")]
+        )
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def archive_item_kb(item_id: int) -> InlineKeyboardMarkup:
+def machine_photo_confirm_kb(
+    *,
+    tpl_id: int | None = None,
+    name_dups: list[tuple[int, str]] | None = None,
+    machine_dup: bool = False,
+) -> InlineKeyboardMarkup:
+    """Confirm save; when duplicates — use existing / force create / cancel.
+
+    name_dups: list of (archive_id, short_label).
+    """
+    _ = tpl_id
+    rows: list[list[InlineKeyboardButton]] = []
+    for arch_id, label in (name_dups or [])[:3]:
+        short = (label or "?")[:28]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📦 Взять: {short}",
+                    callback_data=f"adm:photo:use:{arch_id}",
+                )
+            ]
+        )
+    if name_dups:
+        rows.append([btn("➕ Всё равно создать своё", "adm:photo:ok")])
+    elif machine_dup:
+        rows.append([btn("✅ Всё равно сохранить", "adm:photo:ok")])
+    else:
+        rows.append([btn("✅ Сохранить", "adm:photo:ok")])
+    rows.append([btn("❌ Отмена", "adm:photo:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def archive_item_kb(
+    item_id: int, *, back: str = "adm:archive"
+) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🗑️ Удалить из архива", callback_data=f"adm:arch:del:{item_id}")],
-            [InlineKeyboardButton(text="⬅️ К архиву", callback_data="adm:archive")],
+            [InlineKeyboardButton(text="💪 Мышцы", callback_data=f"adm:arch:mus:{item_id}")],
+            [InlineKeyboardButton(text="🔗 Суперсет-пара", callback_data=f"adm:arch:pair:{item_id}")],
+            [
+                InlineKeyboardButton(
+                    text="⚖️ Нагрузка (свой/внешний)",
+                    callback_data=f"adm:arch:bw:{item_id}",
+                )
+            ],
+            [btn("🗑️ Удалить", f"adm:arch:del:{item_id}")],
+            [btn("⬅️ Назад", back)],
         ]
     )
+
+
+def muscle_groups_kb(
+    *,
+    selected: list[str],
+    zone_idx: int,
+    callback_prefix: str,
+    back_cb: str,
+) -> InlineKeyboardMarkup:
+    """Toggle keyboard by zone. callback_prefix e.g. adm:ex:mus:12 or adm:arch:mus:3."""
+    from app.data.muscle_groups import MUSCLE_BY_KEY, MUSCLE_KEY_INDEX, MUSCLE_ZONES
+
+    zone_idx = max(0, min(zone_idx, len(MUSCLE_ZONES) - 1))
+    zone_label, zone_keys = MUSCLE_ZONES[zone_idx]
+    selected_set = set(selected)
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text=f"📂 {zone_label}", callback_data="adm:noop")]
+    ]
+    row: list[InlineKeyboardButton] = []
+    for key in zone_keys:
+        idx = MUSCLE_KEY_INDEX[key]
+        mark = "✓ " if key in selected_set else ""
+        label = f"{mark}{MUSCLE_BY_KEY[key]}"[:32]
+        row.append(
+            InlineKeyboardButton(
+                text=label, callback_data=f"{callback_prefix}:t:{idx}"
+            )
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    nav: list[InlineKeyboardButton] = []
+    if zone_idx > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_PREV, callback_data=f"{callback_prefix}:z:{zone_idx - 1}"
+            )
+        )
+    nav.append(
+        InlineKeyboardButton(
+            text=f"{zone_idx + 1}/{len(MUSCLE_ZONES)}", callback_data="adm:noop"
+        )
+    )
+    if zone_idx + 1 < len(MUSCLE_ZONES):
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_NEXT, callback_data=f"{callback_prefix}:z:{zone_idx + 1}"
+            )
+        )
+    rows.append(nav)
+    rows.append([btn("✅ Готово", f"{callback_prefix}:done")])
+    rows.append([btn(ui.BTN_BACK, back_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def history_home_kb(*, is_admin: bool = False, viewing_other: bool = False) -> InlineKeyboardMarkup:
@@ -1372,11 +2857,11 @@ def history_athletes_kb(
     nav = []
     pages = max(1, (len(users) + page_size - 1) // page_size) if users else 1
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"hist:ap:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"hist:ap:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"hist:ap:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"hist:ap:{page + 1}"))
     if nav:
         rows.append(nav)
     if not chunk:
@@ -1415,11 +2900,11 @@ def history_exercises_kb(names: list[str], page: int = 0, *, back: str = "hist:h
     nav = []
     pages = max(1, (len(names) + page_size - 1) // page_size) if names else 1
     if page > 0:
-        nav.append(InlineKeyboardButton(text="‹", callback_data=f"hist:ep:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"hist:ep:{page - 1}"))
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="›", callback_data=f"hist:ep:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"hist:ep:{page + 1}"))
     if nav:
         rows.append(nav)
     if not chunk:
@@ -1439,15 +2924,8 @@ def history_session_detail_kb(
         rows.append(
             [InlineKeyboardButton(text=ui.BTN_HIST_EDIT_SETS, callback_data=f"hist:edit:{session_id}")]
         )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=ui.BTN_HIST_DELETE_SESSION,
-                    callback_data=f"hist:sdel:{session_id}",
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back)])
+        rows.append([bad(ui.BTN_HIST_DELETE_SESSION, f"hist:sdel:{session_id}")])
+    rows.append([btn(ui.BTN_BACK, back)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1455,11 +2933,8 @@ def history_delete_session_kb(session_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text=ui.BTN_HIST_DELETE_CONFIRM,
-                    callback_data=f"hist:sdelok:{session_id}",
-                ),
-                InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data=f"hist:s:{session_id}"),
+                bad(ui.BTN_HIST_DELETE_CONFIRM, f"hist:sdelok:{session_id}"),
+                btn(ui.BTN_CANCEL, f"hist:s:{session_id}"),
             ]
         ]
     )
@@ -1484,8 +2959,8 @@ def history_edit_set_kb(set_id: int, session_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="⚖️ Изменить вес", callback_data=f"hist:ew:{set_id}")],
             [InlineKeyboardButton(text="🔢 Изменить повторы", callback_data=f"hist:er:{set_id}")],
-            [InlineKeyboardButton(text="🗑️ Удалить подход", callback_data=f"hist:edel:{set_id}")],
-            [InlineKeyboardButton(text="⬅️ К подходам", callback_data=f"hist:edit:{session_id}")],
+            [bad("🗑️ Удалить подход", f"hist:edel:{set_id}")],
+            [btn("⬅️ К подходам", f"hist:edit:{session_id}")],
         ]
     )
 
@@ -1500,6 +2975,10 @@ def coach_menu_kb(
     *, online: bool, turns: int = 0, profile_enabled: bool = False
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    if online:
+        rows.append(
+            [InlineKeyboardButton(text=ui.BTN_COACH_CHAT, callback_data="coach:chat")]
+        )
     if online and profile_enabled:
         rows.extend(
             [
@@ -1519,7 +2998,7 @@ def coach_menu_kb(
     if turns:
         clear_label = f"{ui.BTN_COACH_CLEAR} ({turns})"
     rows.append(
-        [InlineKeyboardButton(text=clear_label, callback_data="coach:clear")]
+        [bad(clear_label, "coach:clear")]
     )
     rows.append(
         [InlineKeyboardButton(text=ui.BTN_COACH_REFRESH, callback_data="coach:refresh")]
@@ -1528,15 +3007,19 @@ def coach_menu_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def coach_chat_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="coach:menu")],
+        ]
+    )
+
+
 def coach_clear_confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=ui.BTN_COACH_CLEAR_OK, callback_data="coach:clearok"
-                )
-            ],
-            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="coach:menu")],
+            [bad(ui.BTN_COACH_CLEAR_OK, "coach:clearok")],
+            [btn(ui.BTN_BACK, "coach:menu")],
         ]
     )
 
@@ -1563,10 +3046,191 @@ def coach_exercises_kb(
     ]
     nav: list[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"coach:expage:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"coach:expage:{page - 1}"))
     if start + per_page < len(items):
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"coach:expage:{page + 1}"))
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"coach:expage:{page + 1}"))
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="coach:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_home_kb(
+    active: list,
+    *,
+    can_create: bool,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for m in active:
+        a = m.player_a.short_code if m.player_a else "?"
+        b = m.player_b.short_code if m.player_b else "?"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"#{m.id} {a} vs {b}",
+                    callback_data=f"tn:m:{m.id}",
+                )
+                
+            ]
+        )
+    if can_create:
+        rows.append([ok(ui.BTN_TN_NEW, "tn:new")])
+    rows.append(
+        [
+            InlineKeyboardButton(text=ui.BTN_TN_HISTORY, callback_data="tn:hist:0"),
+            InlineKeyboardButton(text=ui.BTN_TN_STATS, callback_data="tn:stats"),
+        ]
+    )
+    rows.append(
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="tn:home")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_pick_user_kb(
+    users: list,
+    *,
+    step: str,
+    exclude_id: int | None = None,
+) -> InlineKeyboardMarkup:
+    """step: a | b"""
+    rows: list[list[InlineKeyboardButton]] = []
+    for u in users:
+        if exclude_id is not None and u.id == exclude_id:
+            continue
+        label = f"{u.short_code} · {u.display_name}"[:64]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label, callback_data=f"tn:pick:{step}:{u.id}"
+                )
+            ]
+        )
+    back = "tn:home" if step == "a" else "tn:new"
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_match_kb(
+    match,
+    *,
+    viewer_id: int,
+    readonly: bool = False,
+    is_admin: bool = False,
+    hist_page: int | None = None,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    status = getattr(match, "status", None)
+    status_v = status.value if hasattr(status, "value") else str(status) if status else ""
+    is_player = viewer_id in (match.player_a_id, match.player_b_id)
+
+    if not readonly and status_v == "active":
+        rows.append([cta(ui.BTN_TN_SCORE, f"tn:score:{match.id}")])
+        if is_player:
+            rows.append([bad(ui.BTN_TN_LEAVE, f"tn:leave:{match.id}")])
+        if is_admin and not is_player:
+            rows.append([bad(ui.BTN_TN_ADMIN_CANCEL, f"tn:acancel:{match.id}")])
+
+    if is_admin:
+        if status_v == "finished":
+            rows.append([cta(ui.BTN_TN_EDIT_SCORE, f"tn:edit:{match.id}")])
+        rows.append([bad(ui.BTN_TN_DELETE, f"tn:del:{match.id}")])
+
+    back = f"tn:hist:{hist_page}" if hist_page is not None else "tn:home"
+    rows.append([btn(ui.BTN_BACK, back)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_delete_confirm_kb(
+    match_id: int, *, hist_page: int | None = None
+) -> InlineKeyboardMarkup:
+    back = (
+        f"tn:m:{match_id}"
+        if hist_page is None
+        else f"tn:hview:{match_id}:{hist_page}"
+    )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [bad(ui.BTN_TN_DELETE_OK, f"tn:delok:{match_id}")],
+            [btn(ui.BTN_CANCEL, back)],
+        ]
+    )
+
+
+def tennis_score_kb(
+    match_id: int,
+    *,
+    side: str,
+    label: str,
+) -> InlineKeyboardMarkup:
+    """side: a | b — quick 0..7 + custom + cancel."""
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for n in range(0, 8):
+        row.append(
+            InlineKeyboardButton(
+                text=str(n), callback_data=f"tn:sc:{match_id}:{side}:{n}"
+            )
+        )
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_TN_CUSTOM_SCORE,
+                callback_data=f"tn:scustom:{match_id}:{side}",
+            )
+        ]
+    )
+    rows.append(
+        [InlineKeyboardButton(text=ui.BTN_CANCEL, callback_data=f"tn:m:{match_id}")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_history_kb(
+    matches: list,
+    *,
+    page: int,
+    total: int,
+    per_page: int = 10,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for m in matches:
+        a = m.player_a.short_code if m.player_a else "?"
+        b = m.player_b.short_code if m.player_b else "?"
+        if getattr(m.status, "value", str(m.status)) == "cancelled":
+            text = f"#{m.id} {a} vs {b} · ✕"
+        else:
+            text = f"#{m.id} {a} {m.score_a}:{m.score_b} {b}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=text[:64], callback_data=f"tn:hview:{m.id}:{page}"
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"tn:hist:{page - 1}")
+        )
+    if (page + 1) * per_page < total:
+        nav.append(
+            InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"tn:hist:{page + 1}")
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="tn:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tennis_stats_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="tn:home")]
+        ]
+    )

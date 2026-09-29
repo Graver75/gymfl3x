@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
+from aiogram import Bot
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
@@ -19,6 +24,9 @@ _BENIGN_BAD_REQUEST = (
     "button_data_invalid",
 )
 
+# Telegram shows typing ~5s; refresh a bit sooner.
+_TYPING_REFRESH_SEC = 4.0
+
 
 def is_benign_telegram_error(exc: BaseException) -> bool:
     text = str(exc).lower()
@@ -27,6 +35,35 @@ def is_benign_telegram_error(exc: BaseException) -> bool:
     if isinstance(exc, TelegramBadRequest):
         return any(s in text for s in _BENIGN_BAD_REQUEST)
     return False
+
+
+@asynccontextmanager
+async def typing_indicator(bot: Bot, chat_id: int) -> AsyncIterator[None]:
+    """Keep «бот печатает…» visible until the block exits (LLM wait)."""
+
+    async def _loop() -> None:
+        while True:
+            try:
+                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            except Exception as exc:
+                if not is_benign_telegram_error(exc):
+                    logger.debug("send_chat_action typing failed: %s", exc)
+            try:
+                await asyncio.sleep(_TYPING_REFRESH_SEC)
+            except asyncio.CancelledError:
+                raise
+
+    task = asyncio.create_task(_loop(), name=f"typing:{chat_id}")
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
 
 
 def chunk_telegram_text(text: str, limit: int = 3500) -> list[str]:

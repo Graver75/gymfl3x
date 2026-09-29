@@ -97,19 +97,14 @@ async def get_or_create_user(
     return user
 
 
-def _default_code(name: str) -> str:
+def default_short_code(name: str) -> str:
+    """First letter of the name for recap codes — not unique."""
     cleaned = "".join(ch for ch in name if ch.isalpha())
     return (cleaned[:1] or "?").upper()
 
 
-async def short_code_taken(
-    session: AsyncSession, code: str, *, exclude_user_id: int | None = None
-) -> bool:
-    q = select(User).where(User.short_code == code.upper())
-    if exclude_user_id is not None:
-        q = q.where(User.id != exclude_user_id)
-    result = await session.execute(q.limit(1))
-    return result.scalar_one_or_none() is not None
+def _default_code(name: str) -> str:
+    return default_short_code(name)
 
 
 async def apply_onboarding(
@@ -117,25 +112,39 @@ async def apply_onboarding(
     user: User,
     *,
     display_name: str,
-    short_code: str,
+    short_code: str | None = None,
     body_weight: float,
     height_cm: float | None,
     experience_months: int,
     sex: str | None = None,
     age: int | None = None,
 ) -> User:
-    user.display_name = display_name[:64]
-    user.short_code = short_code[:8].upper()
-    user.body_weight = body_weight
-    user.height_cm = height_cm
+    user.display_name = (display_name or "Athlete")[:64]
+    code = (short_code or default_short_code(user.display_name) or "?").strip().upper()
+    user.short_code = code[:8] or "?"
+    user.body_weight = float(body_weight)
+    if height_cm is not None:
+        try:
+            user.height_cm = float(height_cm)
+        except (TypeError, ValueError):
+            user.height_cm = None
+    else:
+        user.height_cm = None
     if age is not None:
-        user.age = int(age)
+        try:
+            user.age = int(age)
+        except (TypeError, ValueError):
+            pass
     if sex in {"male", "female"}:
         user.sex = sex
-    set_experience_months(user, experience_months)
-    user.phase = phase_from_experience(experience_months)
+    set_experience_months(user, int(experience_months))
+    user.phase = phase_from_experience(int(experience_months))
     user.onboarding_done = True
-    await log_body_weight(session, user.id, body_weight)
+    await log_body_weight(session, user.id, float(body_weight))
+    from app.services.crew import ensure_solo_crew, fix_active_crew
+
+    await ensure_solo_crew(session, user)
+    await fix_active_crew(session, user)
     await session.commit()
     await session.refresh(user)
     return user

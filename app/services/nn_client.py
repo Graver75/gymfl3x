@@ -214,6 +214,8 @@ async def request_coach(
     user_label: str | None = None,
     locale: str = "ru",
     max_tokens: int | None = None,
+    question: str | None = None,
+    recent_screen: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Generate coach text via active LLM provider. Never raises."""
     settings = get_settings()
@@ -257,7 +259,30 @@ async def request_coach(
     if len(athlete_json) > 28_000:
         athlete_json = athlete_json[:27_990] + "…"
 
-    user_text = await user_prompt_for(kind, athlete_json, focus or {}, locale=locale)
+    user_text = await user_prompt_for(
+        kind,
+        athlete_json,
+        focus or {},
+        locale=locale,
+        question=question,
+        recent_screen=recent_screen if kind == "chat" else None,
+    )
+
+    soft_ask_id: int | None = None
+    if user_id is not None:
+        try:
+            from app.services.coach_soft_ask import (
+                format_soft_ask_block,
+                pick_soft_ask_for_user,
+            )
+
+            async with SessionLocal() as session:
+                picked = await pick_soft_ask_for_user(session, user_id, kind=kind)
+            if picked and picked.instruction:
+                soft_ask_id = picked.id
+                user_text = user_text + format_soft_ask_block(picked.instruction)
+        except Exception:
+            logger.debug("soft_ask pick failed", exc_info=True)
 
     hist = history or []
     if kind in {
@@ -267,16 +292,19 @@ async def request_coach(
         "week_group",
         "week_plan",
         "program_review",
+        "article",
+        "machine_card",
     }:
         hist = []
     else:
-        # Compact long prior tips so they don't re-bloat the prompt
+        # Delivery already sliced to admin limit; only compact long assistant turns
+        asst_cap = 600 if kind == "chat" else 400
         trimmed: list[dict[str, str]] = []
-        for turn in hist[-6:]:
+        for turn in hist:
             role = turn.get("role") or "user"
             content = (turn.get("content") or "").strip()
-            if role == "assistant" and len(content) > 400:
-                content = content[:397] + "…"
+            if role == "assistant" and len(content) > asst_cap:
+                content = content[: asst_cap - 3] + "…"
             if content:
                 trimmed.append({"role": role, "content": content})
         hist = trimmed
@@ -284,6 +312,8 @@ async def request_coach(
     # Larger completion budget for long coach digests (many exercises / group)
     tokens = max_tokens
     if tokens is None and kind == "week_plan":
+        tokens = 4096
+    elif tokens is None and kind == "article":
         tokens = 4096
     elif tokens is None and kind == "program_review":
         tokens = 2048
@@ -294,6 +324,7 @@ async def request_coach(
         "week_group",
         "exercise",
         "month",
+        "chat",
     }:
         tokens = 3072
     elif tokens is None and kind == "live_set":
@@ -368,7 +399,23 @@ async def request_coach(
         invalidate_status_cache()
         return None
 
+    text_out = (result.text or "").strip() or None
+    if soft_ask_id is not None and user_id is not None and text_out:
+        try:
+            from app.services.coach_soft_ask import mark_soft_ask_seen
+
+            async with SessionLocal() as session:
+                await mark_soft_ask_seen(
+                    session,
+                    ask_id=soft_ask_id,
+                    user_id=user_id,
+                    kind=kind,
+                    reply_excerpt=text_out,
+                )
+        except Exception:
+            logger.debug("soft_ask mark seen failed", exc_info=True)
+
     if kind == "live_set" and user_id is not None:
         mark_live_cooldown(user_id)
 
-    return (result.text or "").strip() or None
+    return text_out

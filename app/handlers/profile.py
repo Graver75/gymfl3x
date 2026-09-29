@@ -9,12 +9,28 @@ from app import ui_copy as ui
 from app.db.models import LogLevel, TrainingPhase
 from app.db.session import SessionLocal
 from app.filters import PrivateChat
-from app.keyboards import main_menu, profile_ai_kb, profile_kb, profile_reset_confirm_kb
+from app.keyboards import (
+    main_menu,
+    profile_ai_kb,
+    profile_ai_memory_kb,
+    profile_kb,
+    profile_progress_kb,
+    profile_ranks_kb,
+    profile_reset_confirm_kb,
+)
 from app.services.coach_delivery import format_nn_status_line
 from app.services.metrics_log import log_body_weight
 from app.services.nn_client import get_nn_status
 from app.services.progression import PHASE_LABELS, phase_from_experience
-from app.services.strength_levels import profile_progress_lines
+from app.services.strength_levels import (
+    collect_athlete_levels,
+    format_ranks_absolute,
+    format_ranks_by_exercise,
+    format_ranks_overall,
+    format_ranks_titles,
+    load_std_map,
+    profile_progress_lines,
+)
 from app.services.users import can_open_admin, effective_experience_months, get_or_create_user, reset_own_training_data, set_experience_months
 from app.services.user_actions import log_action
 from app.states import ProfileSG
@@ -102,7 +118,7 @@ def _profile_text(user, *, nn_line: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def _ai_settings_text(user) -> str:
+def _ai_settings_text(user, *, memory_n: int = 0) -> str:
     sess = bool(getattr(user, "ai_session_enabled", True))
     week = bool(getattr(user, "ai_week_enabled", True))
     dest = getattr(user, "ai_dest", None) or "both"
@@ -110,10 +126,34 @@ def _ai_settings_text(user) -> str:
         f"{ui.BTN_PROFILE_AI}\n\n"
         f"Разбор тренировки (после зала): {'вкл' if sess else 'выкл'}\n"
         f"Недельный разбор: {'вкл' if week else 'выкл'}\n"
-        f"Куда слать: {ui.AI_DEST_LABELS.get(dest, dest)}\n\n"
+        f"Куда слать: {ui.AI_DEST_LABELS.get(dest, dest)}\n"
+        f"Память тренера: {memory_n} заметок\n\n"
         "Общий чат видят все участники — включай group/both только если ок.\n"
-        "В общий чат разборы уходят одной сводкой (вечер / воскресенье), не по одному."
+        "В общий чат разборы уходят одной сводкой (вечер / воскресенье), не по одному.\n"
+        f"«{ui.BTN_PROFILE_AI_MEMORY}» — личные факты для ИИ (травмы, цели). "
+        "В личке тренер может их упоминать; в общем чате — только учитывать молча, "
+        "без огласки."
     )
+
+
+def _memory_screen_text(items: list[tuple[int, str]]) -> str:
+    lines = [
+        f"{ui.BTN_PROFILE_AI_MEMORY}\n",
+        "Сюда можно писать чувствительное: болячки, ограничения, цели.\n\n"
+        "• Личный чат и личные разборы — ИИ может опираться и упоминать.\n"
+        "• Общий чат (командные сводки) — ИИ может учесть в советах, "
+        "но не должен оглашать эти факты публично.\n"
+        "• «Очистить диалог» в меню ИИ память не трогает.\n",
+    ]
+    if not items:
+        lines.append(
+            "Пока пусто — добавь, например: «болит правое плечо» или «цель — сила»."
+        )
+    else:
+        lines.append("Нажми на заметку, чтобы удалить:")
+        for i, (_mid, text) in enumerate(items, 1):
+            lines.append(f"{i}. {text}")
+    return "\n".join(lines)
 
 
 async def _nn_line() -> str:
@@ -132,7 +172,7 @@ async def show_profile(message: Message, state: FSMContext) -> None:
     await message.answer(
         _profile_text(user, nn_line=nn_line) + "\n\nФаза, пол и детализация лога — кнопки ниже.\n"
         "Имя / код / возраст — кнопки. Вес: /weight · Стаж: /experience",
-        reply_markup=main_menu(show_admin=can_open_admin(user)),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Настройки профиля:",
@@ -250,17 +290,143 @@ async def profile_progress(callback: CallbackQuery) -> None:
         text = await profile_progress_lines(session, user)
     if len(text) > 4000:
         text = text[:3990] + "…"
-    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    await callback.message.edit_text(text, reply_markup=profile_progress_kb())
+    await callback.answer()
 
+
+async def _render_ranks(
+    callback: CallbackQuery,
+    *,
+    tab: str,
+    page: int = 0,
+    crew_id: int | None = None,
+) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew, list_user_crews
+
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        if not user.onboarding_done:
+            await callback.answer("Сначала /start", show_alert=True)
+            return
+        crews = await list_user_crews(session, user.id)
+        if crew_id is not None and any(c.id == crew_id for c in crews):
+            user.active_crew_id = crew_id
+            await session.commit()
+        else:
+            await fix_active_crew(session, user)
+            await session.commit()
+        view_crew = user.active_crew_id
+        athletes = await collect_athlete_levels(session, crew_id=view_crew)
+        std_map = await load_std_map(session)
+        attend_rows = None
+        if tab == "attend":
+            from app.services.streaks import collect_attendance_ranks
+
+            attend_rows = await collect_attendance_ranks(session, crew_id=view_crew)
+        viewer_id = user.id
+        crew_name = next(
+            (c.name for c in crews if c.id == view_crew), "Тусовка"
+        )
+
+    pages = 1
+    if tab == "ex":
+        text, pages = format_ranks_by_exercise(
+            athletes, viewer_id=viewer_id, page=page
+        )
+    elif tab == "titles":
+        text, pages = format_ranks_titles(athletes, viewer_id=viewer_id, page=page)
+    elif tab == "abs":
+        text = format_ranks_absolute(athletes, viewer_id=viewer_id)
+        page = 0
+    elif tab == "attend":
+        from app.services.streaks import format_ranks_attendance
+
+        text = format_ranks_attendance(attend_rows or [], viewer_id=viewer_id)
+        page = 0
+    else:
+        text = format_ranks_overall(
+            athletes, viewer_id=viewer_id, std_map=std_map
+        )
+        tab = "overall"
+        page = 0
+
+    header = f"Тусовка: {crew_name}\n\n"
+    text = header + text
+    if len(text) > 4000:
+        text = text[:3990] + "…"
     await callback.message.edit_text(
         text,
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="profile:home")]
-            ]
+        reply_markup=profile_ranks_kb(
+            tab=tab,
+            page=page,
+            pages=pages,
+            crews=crews,
+            active_crew_id=view_crew,
         ),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("profile:ranks:crew:"))
+async def profile_ranks_switch_crew(callback: CallbackQuery) -> None:
+    if callback.data is None:
+        return
+    # profile:ranks:crew:{id}:{tab}:{page}
+    parts = callback.data.split(":")
+    try:
+        cid = int(parts[3])
+        tab = parts[4] if len(parts) > 4 else "overall"
+        page = int(parts[5]) if len(parts) > 5 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    await _render_ranks(callback, tab=tab, page=page, crew_id=cid)
+
+
+@router.callback_query(F.data == "profile:ranks")
+@router.callback_query(F.data == "profile:ranks:overall")
+async def profile_ranks_overall(callback: CallbackQuery) -> None:
+    await _render_ranks(callback, tab="overall")
+
+
+@router.callback_query(F.data == "profile:ranks:abs")
+@router.callback_query(F.data.startswith("profile:ranks:abs:"))
+async def profile_ranks_abs(callback: CallbackQuery) -> None:
+    await _render_ranks(callback, tab="abs")
+
+
+@router.callback_query(F.data == "profile:ranks:attend")
+@router.callback_query(F.data.startswith("profile:ranks:attend:"))
+async def profile_ranks_attend(callback: CallbackQuery) -> None:
+    await _render_ranks(callback, tab="attend")
+
+
+@router.callback_query(F.data.startswith("profile:ranks:ex"))
+async def profile_ranks_ex(callback: CallbackQuery) -> None:
+    page = 0
+    if callback.data and callback.data.startswith("profile:ranks:ex:"):
+        try:
+            page = int(callback.data.rsplit(":", 1)[-1])
+        except ValueError:
+            page = 0
+    await _render_ranks(callback, tab="ex", page=page)
+
+
+@router.callback_query(F.data.startswith("profile:ranks:titles"))
+async def profile_ranks_titles(callback: CallbackQuery) -> None:
+    page = 0
+    if callback.data and callback.data.startswith("profile:ranks:titles:"):
+        try:
+            page = int(callback.data.rsplit(":", 1)[-1])
+        except ValueError:
+            page = 0
+    await _render_ranks(callback, tab="titles", page=page)
 
 
 @router.callback_query(F.data == "profile:home")
@@ -289,9 +455,12 @@ async def profile_home_cb(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "profile:ai")
-async def profile_ai_menu(callback: CallbackQuery) -> None:
+async def profile_ai_menu(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.from_user is None or callback.message is None:
         return
+    await state.clear()
+    from app.services.nn_memory import memory_count
+
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session,
@@ -301,7 +470,8 @@ async def profile_ai_menu(callback: CallbackQuery) -> None:
         if not user.onboarding_done:
             await callback.answer("Сначала /start", show_alert=True)
             return
-        text = _ai_settings_text(user)
+        mem_n = await memory_count(session, user.id)
+        text = _ai_settings_text(user, memory_n=mem_n)
         sess = bool(getattr(user, "ai_session_enabled", True))
         week = bool(getattr(user, "ai_week_enabled", True))
         dest = getattr(user, "ai_dest", None) or "both"
@@ -309,6 +479,20 @@ async def profile_ai_menu(callback: CallbackQuery) -> None:
         text, reply_markup=profile_ai_kb(session_on=sess, week_on=week, dest=dest)
     )
     await callback.answer()
+
+
+async def _ai_menu_refresh(callback: CallbackQuery, user) -> None:
+    from app.services.nn_memory import memory_count
+
+    async with SessionLocal() as session:
+        mem_n = await memory_count(session, user.id)
+    text = _ai_settings_text(user, memory_n=mem_n)
+    sess = bool(getattr(user, "ai_session_enabled", True))
+    week = bool(getattr(user, "ai_week_enabled", True))
+    dest = getattr(user, "ai_dest", None) or "both"
+    await callback.message.edit_text(
+        text, reply_markup=profile_ai_kb(session_on=sess, week_on=week, dest=dest)
+    )
 
 
 @router.callback_query(F.data == "profile:ai:sess")
@@ -324,14 +508,9 @@ async def profile_ai_toggle_session(callback: CallbackQuery) -> None:
         user.ai_session_enabled = not bool(getattr(user, "ai_session_enabled", True))
         await session.commit()
         uid = user.id
-        text = _ai_settings_text(user)
         sess = bool(user.ai_session_enabled)
-        week = bool(getattr(user, "ai_week_enabled", True))
-        dest = getattr(user, "ai_dest", None) or "both"
+        await _ai_menu_refresh(callback, user)
     await log_action(uid, "profile.ai", detail=f"session={'on' if sess else 'off'}")
-    await callback.message.edit_text(
-        text, reply_markup=profile_ai_kb(session_on=sess, week_on=week, dest=dest)
-    )
     await callback.answer("Сохранено")
 
 
@@ -348,14 +527,9 @@ async def profile_ai_toggle_week(callback: CallbackQuery) -> None:
         user.ai_week_enabled = not bool(getattr(user, "ai_week_enabled", True))
         await session.commit()
         uid = user.id
-        text = _ai_settings_text(user)
-        sess = bool(getattr(user, "ai_session_enabled", True))
         week = bool(user.ai_week_enabled)
-        dest = getattr(user, "ai_dest", None) or "both"
+        await _ai_menu_refresh(callback, user)
     await log_action(uid, "profile.ai", detail=f"week={'on' if week else 'off'}")
-    await callback.message.edit_text(
-        text, reply_markup=profile_ai_kb(session_on=sess, week_on=week, dest=dest)
-    )
     await callback.answer("Сохранено")
 
 
@@ -376,14 +550,136 @@ async def profile_ai_set_dest(callback: CallbackQuery) -> None:
         user.ai_dest = dest
         await session.commit()
         uid = user.id
-        text = _ai_settings_text(user)
-        sess = bool(getattr(user, "ai_session_enabled", True))
-        week = bool(getattr(user, "ai_week_enabled", True))
+        await _ai_menu_refresh(callback, user)
     await log_action(uid, "profile.ai", detail=f"dest={dest}")
-    await callback.message.edit_text(
-        text, reply_markup=profile_ai_kb(session_on=sess, week_on=week, dest=dest)
-    )
     await callback.answer("Куда слать — сохранено")
+
+
+@router.callback_query(F.data == "profile:ai:mem")
+@router.callback_query(F.data == "profile:ai:mem:clear")
+async def profile_ai_memory(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    await state.clear()
+    from app.services.nn_memory import list_memory_rows
+
+    confirm = callback.data.endswith(":clear")
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        if not user.onboarding_done:
+            await callback.answer("Сначала /start", show_alert=True)
+            return
+        items = await list_memory_rows(session, user.id)
+    text = _memory_screen_text(items)
+    if confirm and items:
+        text += "\n\n" + ui.confirm_screen(
+            title="Очистить всю память?",
+            lines=["Все сохранённые заметки коуча будут удалены."],
+        )
+    await callback.message.edit_text(
+        text,
+        reply_markup=profile_ai_memory_kb(items, confirm_clear=confirm),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "profile:ai:mem:add")
+async def profile_ai_memory_add(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _require_user_cb(callback)
+    if not user:
+        return
+    await state.set_state(ProfileSG.add_coach_memory)
+    await callback.message.answer(
+        "Напиши заметку для тренера одним сообщением "
+        "(например: «болит правое плечо» или «не давать советы по диете»).\n"
+        "До ~400 символов."
+    )
+    await callback.answer()
+
+
+@router.message(ProfileSG.add_coach_memory)
+async def profile_ai_memory_save(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    note = (message.text or "").strip()
+    if len(note) < 2:
+        await message.answer("Слишком коротко — напиши нормальную заметку.")
+        return
+    from app.services.nn_memory import add_memory, list_memory_rows
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.full_name or "Athlete",
+        )
+        saved = await add_memory(session, user.id, note)
+        items = await list_memory_rows(session, user.id)
+        uid = user.id
+    await log_action(uid, "profile.ai_memory", detail=saved[:80])
+    await state.clear()
+    await message.answer(
+        f"Сохранил: {saved}\n\n{_memory_screen_text(items)}",
+        reply_markup=profile_ai_memory_kb(items),
+    )
+
+
+@router.callback_query(F.data.startswith("profile:ai:mem:del:"))
+async def profile_ai_memory_del(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    try:
+        mid = int(callback.data.split(":")[-1])
+    except ValueError:
+        await callback.answer("?")
+        return
+    from app.services.nn_memory import delete_memory, list_memory_rows
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        ok = await delete_memory(session, user.id, mid)
+        items = await list_memory_rows(session, user.id)
+        uid = user.id
+    if ok:
+        await log_action(uid, "profile.ai_memory", detail=f"del:{mid}")
+    await callback.message.edit_text(
+        _memory_screen_text(items),
+        reply_markup=profile_ai_memory_kb(items),
+    )
+    await callback.answer("Удалено" if ok else "Уже нет")
+
+
+@router.callback_query(F.data == "profile:ai:mem:clearok")
+async def profile_ai_memory_clear(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    from app.services.nn_memory import clear_memories, list_memory_rows
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        n = await clear_memories(session, user.id)
+        items = await list_memory_rows(session, user.id)
+        uid = user.id
+    await log_action(uid, "profile.ai_memory", detail=f"clear:{n}")
+    await callback.message.edit_text(
+        _memory_screen_text(items),
+        reply_markup=profile_ai_memory_kb(items),
+    )
+    await callback.answer(f"Очищено ({n})")
 
 
 @router.callback_query(F.data == "profile:reset")
@@ -391,16 +687,21 @@ async def profile_reset_ask(callback: CallbackQuery) -> None:
     if callback.message is None:
         return
     await callback.message.edit_text(
-        "Обнулить только свои данные?\n\n"
-        "Удалится:\n"
-        "• все тренировки и подходы\n"
-        "• автоподбор весов / состояния упражнений\n"
-        "• история веса тела\n"
-        "• заметки к упражнениям\n"
-        "• диалог с нейросетью\n\n"
-        "Останется: имя, код, текущий вес/рост/стаж/фаза, "
-        "настройки лога и роли админа.\n"
-        "Чужие данные и общая программа не трогаются.",
+        ui.confirm_screen(
+            title="Обнулить только свои данные?",
+            lines=[
+                "• все тренировки и подходы",
+                "• автоподбор весов / состояния",
+                "• история веса тела",
+                "• заметки к упражнениям",
+                "• диалог с нейросетью",
+            ],
+            footer=(
+                "Останется: имя, код, вес/рост/стаж/фаза, "
+                "настройки лога и роли.\n"
+                "Чужие данные и программа не трогаются."
+            ),
+        ),
         reply_markup=profile_reset_confirm_kb(),
     )
     await callback.answer()
@@ -439,7 +740,7 @@ async def profile_reset_ok(callback: CallbackQuery) -> None:
     )
     await callback.message.answer(
         "Можно начинать с чистого листа.",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )
     await callback.answer("Обнулено")
 
@@ -482,7 +783,7 @@ async def profile_save_name(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"Имя обновлено.\n\n{text}",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Настройки профиля:",
@@ -512,7 +813,6 @@ async def profile_save_code(message: Message, state: FSMContext) -> None:
     if not (1 <= len(code) <= 4):
         await message.answer("Код 1–4 символа.")
         return
-    from app.services.users import short_code_taken
 
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -520,9 +820,6 @@ async def profile_save_code(message: Message, state: FSMContext) -> None:
             message.from_user.id,
             message.from_user.full_name or "Athlete",
         )
-        if await short_code_taken(session, code, exclude_user_id=user.id):
-            await message.answer("Этот код уже занят. Выбери другой.")
-            return
         user.short_code = code
         await session.commit()
         uid = user.id
@@ -535,7 +832,7 @@ async def profile_save_code(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"Код обновлён: {code}\n\n{text}",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Настройки профиля:",
@@ -587,7 +884,7 @@ async def profile_save_age(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"Возраст обновлён: {age}\n\n{text}",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Настройки профиля:",
@@ -630,7 +927,7 @@ async def save_weight(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"Вес обновлён: {weight:g} кг",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )
 
 
@@ -675,5 +972,5 @@ async def save_experience(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"Стаж: {months} мес, фаза: {PHASE_LABELS[phase]}",
-        reply_markup=main_menu(show_admin=show_admin),
+        reply_markup=main_menu(user=user),
     )

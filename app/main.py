@@ -15,14 +15,24 @@ from app.db.session import SessionLocal, init_db
 from app.fsm_storage import SQLiteStorage, sqlite_path_from_database_url
 from app.handlers import setup_routers
 from app.logging_setup import setup_logging
-from app.middlewares import ClearStateOnMenuMiddleware, EnsureCallbackAnsweredMiddleware
+from app.middlewares import (
+    ChatTailInboundMiddleware,
+    ChatTailOutboundMiddleware,
+    ClearStateOnMenuMiddleware,
+    EnsureCallbackAnsweredMiddleware,
+)
 from app.services.archive import backfill_archive
-from app.services.reminders import send_evening_recaps, send_morning_reminders
+from app.services.reminders import (
+    send_evening_recaps,
+    send_missing_nudges,
+    send_morning_reminders,
+)
 from app.services.ai_digests import send_week_digests
+from app.services.backup import send_scheduled_backup
 from app.services.strength_levels import (
     ensure_standards,
+    reseed_standards,
     sync_standards_from_catalog,
-    upgrade_standards_to_v10,
 )
 
 logger = logging.getLogger("gymflex")
@@ -50,15 +60,18 @@ async def main() -> None:
         seeded = await ensure_standards(session)
         if seeded:
             logger.info("Strength standards seed: +%s", seeded)
-        upgraded = await upgrade_standards_to_v10(session)
-        if upgraded:
-            logger.info("Strength standards upgraded to 10 levels: %s rows", upgraded)
+        reseeded = await reseed_standards(session)
+        if reseeded:
+            logger.info("Strength standards reseed: %s rows", reseeded)
         synced = await sync_standards_from_catalog(session)
         if synced:
             logger.info("Strength standards catalog sync: +%s", synced)
         from app.services.coach_prompts import ensure_prompt_seeds
 
         await ensure_prompt_seeds(session)
+        from app.services.llm_providers import reload_tokenn_api_key_cache
+
+        await reload_tokenn_api_key_cache(session)
         from app.services.archive import sync_machines_from_archive
 
         synced_m = await sync_machines_from_archive(session)
@@ -78,14 +91,31 @@ async def main() -> None:
         migrated = await migrate_session_finished_at_to_utc(session)
         if migrated:
             logger.info("Session finished_at → UTC migration: %s rows", migrated)
+        from app.services.forearm_superset_migrate import migrate_forearm_superset_split
+
+        forearm_n = await migrate_forearm_superset_split(session)
+        if forearm_n:
+            logger.info("Forearm superset split migration: ~%s set rows", forearm_n)
+        from app.services.forearm_superset_migrate import seed_forearm_pair_keys
+
+        pair_n = await seed_forearm_pair_keys(session)
+        if pair_n:
+            logger.info("Forearm pair key seed: ~%s rows", pair_n)
+        from app.services.bodyweight_migrate import seed_bodyweight_flags
+
+        bw_n = await seed_bodyweight_flags(session)
+        if bw_n:
+            logger.info("Bodyweight flag seed: ~%s rows", bw_n)
 
     bot = Bot(
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot.session.middleware(ChatTailOutboundMiddleware())
     storage = _build_fsm_storage(settings)
     dp = Dispatcher(storage=storage)
     dp.message.middleware(ClearStateOnMenuMiddleware())
+    dp.message.middleware(ChatTailInboundMiddleware())
     dp.callback_query.middleware(EnsureCallbackAnsweredMiddleware())
     dp.include_router(setup_routers())
 
@@ -96,6 +126,16 @@ async def main() -> None:
         minute=0,
         args=[bot, settings],
         id="morning_reminder",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        send_missing_nudges,
+        "cron",
+        minute=8,
+        args=[bot, settings],
+        id="missing_nudge",
         replace_existing=True,
         misfire_grace_time=3600,
         coalesce=True,
@@ -120,9 +160,52 @@ async def main() -> None:
         misfire_grace_time=3600,
         coalesce=True,
     )
+    scheduler.add_job(
+        send_scheduled_backup,
+        "cron",
+        minute=20,
+        args=[bot, settings],
+        id="daily_backup",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+
+    async def _crew_sync_job() -> None:
+        from app.db.session import SessionLocal
+        from app.services.crew import sync_crews
+
+        async with SessionLocal() as session:
+            stats = await sync_crews(session, bot)
+        logger.info("crew sync: %s", stats)
+
+    scheduler.add_job(
+        _crew_sync_job,
+        "cron",
+        hour="*/6",
+        minute=35,
+        id="crew_sync",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+
+    from app.services.articles import run_due_articles
+
+    scheduler.add_job(
+        run_due_articles,
+        "cron",
+        minute=25,
+        args=[bot, settings],
+        id="articles",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
     scheduler.start()
     logger.info(
-        "Scheduler started (tz=%s) week_digest=%s@%sh",
+        "Scheduler started (tz=%s) morning@min0 missing_nudge@min8 "
+        "week_digest=%s@%sh backup@min20 crew_sync@*/6h articles@min25",
         settings.timezone,
         settings.week_digest_weekday,
         settings.week_digest_hour,

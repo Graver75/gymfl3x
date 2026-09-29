@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
@@ -30,19 +30,35 @@ from app.filters import PrivateChat
 from app.services.timeutil import utc_now
 from app.keyboards import (
     after_set_kb,
+    as_last_confirm_kb,
     difficulty_kb,
     main_menu,
+    muscle_groups_kb,
     reps_kb,
     rpe_kb,
     scale_1_5_kb,
     weight_kb,
     workout_archive_kb,
     workout_exercise_kb,
+    workout_free_session_kb,
     workout_mode_kb,
+    workout_replace_confirm_kb,
+    workout_replace_draft_kb,
+    workout_replace_kb,
+    workout_replace_matches_kb,
+    workout_replace_menu_kb,
     workout_reset_confirm_kb,
     workout_templates_kb,
 )
-from app.services.archive import list_archive, upsert_archive
+from app.services.archive import list_archive_visible, name_key
+from app.services.exercise_replace import (
+    build_candidate,
+    get_session_replacements,
+    list_replace_candidates,
+    preview_text,
+    replacement_done_ids,
+    set_session_replacement,
+)
 from app import ui_copy as ui
 from app.services.history import (
     build_smart_presets,
@@ -53,18 +69,31 @@ from app.services.metrics_log import log_exercise_note
 from app.services.progression import (
     DIFFICULTY_LABELS,
     format_logged_parts,
+    format_session_exercise,
+    is_bodyweight,
     suggest_next_weight,
 )
 from app.services.recap import build_personal_retrospective
 from app.services.reminders import WEEKDAY_NAMES, get_template_for_weekday
 from app.services.coach_delivery import run_coach_and_reply
 from app.services.nn_client import NnStatus, get_nn_status
+from app.services.telegram_safe import safe_edit_text
 from app.services.user_actions import log_action
 from app.services.strength_levels import (
+    best_parts_before_session,
+    build_session_level_strips,
+    evaluate_level,
     evaluate_logged_exercise,
-    format_level_feedback,
+    format_level_delta_block,
+    get_standard,
 )
 from app.services.users import can_open_admin, get_or_create_user
+from app.services.build_day import (
+    create_day_template_from_session,
+    format_build_day_notice,
+    weekday_hashtag,
+    weekday_title,
+)
 from app.services.workout_ui import (
     load_template_with_exercises,
     next_exercise_id,
@@ -117,6 +146,35 @@ async def _active_session(session, user_id: int) -> WorkoutSession | None:
     return result.scalar_one_or_none()
 
 
+async def _crew_has_templates(session, crew_id: int | None) -> bool:
+    if not crew_id:
+        return False
+    row = (
+        await session.execute(
+            select(WorkoutTemplate.id)
+            .where(WorkoutTemplate.crew_id == crew_id)
+            .limit(1)
+        )
+    ).first()
+    return row is not None
+
+
+async def _list_crew_templates(session, crew_id: int | None) -> list[WorkoutTemplate]:
+    if not crew_id:
+        return []
+    return list(
+        (
+            await session.execute(
+                select(WorkoutTemplate)
+                .where(WorkoutTemplate.crew_id == crew_id)
+                .order_by(WorkoutTemplate.name)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 async def _get_state(session, user_id: int, exercise_id: int) -> UserExerciseState | None:
     result = await session.execute(
         select(UserExerciseState).where(
@@ -127,8 +185,119 @@ async def _get_state(session, user_id: int, exercise_id: int) -> UserExerciseSta
     return result.scalar_one_or_none()
 
 
+async def _visible_archive(session, user: User) -> list[ExerciseArchive]:
+    """Shared + own personal + crew mates' personal."""
+    from app.services.crew import fix_active_crew
+
+    await fix_active_crew(session, user)
+    return await list_archive_visible(
+        session, viewer_user_id=user.id, crew_id=user.active_crew_id
+    )
+
+
+async def _session_exercise_note(
+    session,
+    *,
+    user_id: int,
+    exercise_id: int | None,
+    session_id: int | None,
+) -> str | None:
+    """Note for this exercise in the current workout only (not sticky across days)."""
+    if not session_id or not exercise_id:
+        return None
+    row = (
+        await session.execute(
+            select(ExerciseNoteLog)
+            .where(
+                ExerciseNoteLog.user_id == user_id,
+                ExerciseNoteLog.exercise_id == exercise_id,
+                ExerciseNoteLog.session_id == session_id,
+            )
+            .order_by(ExerciseNoteLog.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not row or row.cleared:
+        return None
+    text = (row.text or "").strip()
+    return text or None
+
+
 async def _done_exercise_ids(ws: WorkoutSession) -> set[int]:
-    return {s.exercise_id for s in ws.sets if s.exercise_id is not None}
+    done = {s.exercise_id for s in ws.sets if s.exercise_id is not None}
+    done |= replacement_done_ids(ws)
+    return done
+
+
+def _replacement_names_by_slot(ws: WorkoutSession) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for key, meta in get_session_replacements(ws).items():
+        try:
+            eid = int(key)
+        except (TypeError, ValueError):
+            continue
+        name = (meta or {}).get("name")
+        if name:
+            out[eid] = str(name)
+    return out
+
+
+def _sets_for_exercise(
+    ws: WorkoutSession,
+    *,
+    exercise_id: int | None = None,
+    exercise_name: str | None = None,
+) -> list:
+    rows = []
+    key = name_key(exercise_name) if exercise_name else None
+    for s in ws.sets:
+        if exercise_id is not None and s.exercise_id == exercise_id:
+            rows.append(s)
+        elif key and name_key(s.exercise_name) == key:
+            rows.append(s)
+    rows.sort(
+        key=lambda s: (s.set_number or 0, s.drop_index or 0, s.id or 0)
+    )
+    return rows
+
+
+def _current_session_log_line(
+    ws: WorkoutSession | None,
+    *,
+    exercise_id: int | None = None,
+    exercise_name: str | None = None,
+) -> str:
+    if ws is None:
+        return ""
+    rows = _sets_for_exercise(
+        ws, exercise_id=exercise_id, exercise_name=exercise_name
+    )
+    text = format_session_exercise(rows)
+    if not text:
+        return ""
+    return f"\n{ui.label_now(text)}"
+
+
+def _session_results_by_exercise(ws: WorkoutSession) -> dict[int, str]:
+    from collections import defaultdict
+
+    by_id: dict[int, list] = defaultdict(list)
+    for s in ws.sets:
+        if s.exercise_id is None:
+            continue
+        by_id[int(s.exercise_id)].append(s)
+    # Map replacement-logged sets (exercise_id=None) onto original slots
+    for slot_id, repl_name in _replacement_names_by_slot(ws).items():
+        rows = _sets_for_exercise(ws, exercise_name=repl_name)
+        if rows:
+            by_id[slot_id] = rows
+    out: dict[int, str] = {}
+    for eid, rows in by_id.items():
+        rows.sort(key=lambda s: (s.set_number or 0, s.drop_index or 0, s.id or 0))
+        text = format_session_exercise(rows)
+        if text:
+            out[eid] = text
+    return out
 
 
 async def _show_session_map(
@@ -150,21 +319,150 @@ async def _show_session_map(
         fresh = result.scalar_one()
         done = await _done_exercise_ids(fresh)
         hints = await weight_hints_for_user(session, user_id, template.exercises)
+        results = _session_results_by_exercise(fresh)
+        replacements = _replacement_names_by_slot(fresh)
+        user = await session.get(User, user_id)
+        level_strips: list[str] = []
+        if user is not None:
+            level_strips = await build_session_level_strips(
+                session,
+                user,
+                fresh,
+                exercises=template.exercises,
+            )
     nxt = next_exercise_id(template.exercises, done)
-    text = session_map_text(template.name, template.exercises, done)
+    text = session_map_text(
+        template.name,
+        template.exercises,
+        done,
+        session_results=results,
+        level_strips=level_strips or None,
+        replacements=replacements,
+    )
     if prefix:
         text = f"{prefix}\n\n{text}"
     kb = workout_exercise_kb(
         template.exercises,
         done,
         weight_hints=hints,
+        session_results=results,
         next_id=nxt,
+        started_ids=set(results.keys()),  # any logged sets → blue; next_id also blue
         can_reset=bool(done),
     )
     await state.set_state(WorkoutSG.pick_exercise)
     await state.update_data(session_id=ws.id, template_id=template.id)
     if edit:
         await message_or_cb_message.edit_text(text, reply_markup=kb)
+    else:
+        await message_or_cb_message.answer(text, reply_markup=kb)
+
+
+async def _free_session_entries(session, user: User, ws: WorkoutSession) -> list[dict]:
+    """Unique logged free exercises → archive-backed map rows (order = first set)."""
+    from app.services.archive import _any_archive_by_name
+
+    order: list[str] = []
+    names: dict[str, str] = {}
+    for s in sorted(ws.sets or [], key=lambda row: (row.id or 0)):
+        raw = (s.exercise_name or "").strip()
+        if not raw:
+            continue
+        key = name_key(raw)
+        if key in names:
+            continue
+        names[key] = raw
+        order.append(key)
+
+    visible = await _visible_archive(session, user)
+    by_key = {item.name_key: item for item in visible}
+    entries: list[dict] = []
+    for key in order:
+        name = names[key]
+        arch = by_key.get(key) or await _any_archive_by_name(session, name)
+        if arch is None:
+            continue
+        rows = _sets_for_exercise(ws, exercise_name=name)
+        entries.append(
+            {
+                "archive_id": int(arch.id),
+                "name": arch.name,
+                "target_sets": int(arch.target_sets or 3),
+                "target_reps_min": int(arch.target_reps_min or 8),
+                "target_reps_max": int(arch.target_reps_max or 12),
+                "result": format_session_exercise(rows),
+            }
+        )
+    return entries
+
+
+async def _show_free_session_map(
+    message_or_cb_message,
+    state: FSMContext,
+    *,
+    user_id: int,
+    ws: WorkoutSession,
+    prefix: str = "",
+    edit: bool = True,
+    archive_open: bool | None = None,
+    archive_page: int | None = None,
+) -> None:
+    """Post-exercise card for free/build-day: blue done buttons + collapsible archive."""
+    data = await state.get_data()
+    is_build = bool(data.get("build_day")) or (ws.notes or "") == "build-day"
+    if archive_open is None:
+        archive_open = bool(data.get("free_arch_open"))
+    if archive_page is None:
+        archive_page = int(data.get("free_arch_page") or 0)
+
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(WorkoutSession)
+            .where(WorkoutSession.id == ws.id)
+            .options(selectinload(WorkoutSession.sets))
+        )
+        fresh = result.scalar_one()
+        user = await session.get(User, user_id)
+        if user is None:
+            return
+        entries = await _free_session_entries(session, user, fresh)
+        archive_items = await _visible_archive(session, user)
+        level_strips = await build_session_level_strips(session, user, fresh)
+
+    title = weekday_title(fresh.session_date.weekday()) if is_build else "Свободная"
+    done_n = len(entries)
+    lines = [
+        f"{ui.ICO_MAP} {ui.b(title)}",
+        f"Прогресс: {ui.b(f'{done_n}/{done_n}' if done_n else '0/0')}",
+    ]
+    if level_strips:
+        lines.append("")
+        lines.append("📡 <b>Уровни сегодня</b>")
+        lines.extend(level_strips)
+    text = "\n".join(lines)
+    if prefix:
+        text = f"{prefix}\n\n{text}"
+
+    back = "wo:mode:back" if is_build else "wo:mode:other"
+    kb = workout_free_session_kb(
+        entries,
+        archive_items=archive_items,
+        archive_open=bool(archive_open),
+        archive_page=int(archive_page or 0),
+        can_reset=bool(entries),
+        back_cb=back,
+    )
+    await state.set_state(WorkoutSG.pick_archive)
+    await state.update_data(
+        session_id=fresh.id,
+        template_id=None,
+        free_session=True,
+        build_day=is_build,
+        free_arch_open=bool(archive_open),
+        free_arch_page=int(archive_page or 0),
+    )
+    if edit:
+        await safe_edit_text(message_or_cb_message, text, reply_markup=kb)
     else:
         await message_or_cb_message.answer(text, reply_markup=kb)
 
@@ -179,13 +477,35 @@ def _set_prompt(data: dict) -> str:
     return ui.label_set(set_no, drop)
 
 
+def _bw_load_line(data: dict) -> str:
+    return f"Свой вес · {_set_prompt(data)}"
+
+
+def _reps_screen_text(exercise, data: dict, *, weight_line: str | None = None) -> str:
+    title = _ex_title(exercise.name, data, exercise)
+    rest = rest_line(data)
+    if is_bodyweight(exercise):
+        return (
+            f"{title}\n{_bw_load_line(data)}{rest}\n"
+            "Сколько повторений? (или напиши число)"
+        )
+    wline = weight_line or f"Вес: {float(data.get('draft_weight') or 20):g} кг"
+    return (
+        f"{title}\n{_set_prompt(data)}\n{wline}{rest}\n"
+        "Сколько повторений? (или напиши число)"
+    )
+
+
 def _ex_title(name: str, data: dict | None = None, exercise=None) -> str:
     machine = None
     if exercise is not None:
         machine = getattr(exercise, "machine_name", None)
     if not machine and data:
         machine = data.get("machine_name")
-    return ui.label_exercise(name, machine)
+    title = ui.label_exercise(name, machine)
+    if data and data.get("replace_slot_name"):
+        title = f"{title}\n(вместо {data['replace_slot_name']})"
+    return title
 
 
 async def _resolve_machine(
@@ -279,14 +599,27 @@ async def _weight_kb_from_data(
     ex_state,
     data: dict,
     draft: float | None = None,
+    *,
+    show_replace: bool = False,
 ):
+    last_parts = data.get("last_parts") or []
+    logged = data.get("logged") or []
+    show_as_last = (
+        bool(last_parts)
+        and not logged
+        and int(data.get("current_set") or 1) == 1
+        and int(data.get("drop_index") or 0) == 0
+    )
     return weight_kb(
         exercise,
         ex_state,
         draft if draft is not None else data.get("draft_weight"),
         weight_options=data.get("smart_weight_options"),
         show_coach=await get_nn_status() == NnStatus.online,
+        show_replace=show_replace,
+        show_as_last=show_as_last,
         ai_kg=data.get("ai_plan_kg"),
+        working_kg=data.get("last_working_kg"),
     )
 
 
@@ -294,6 +627,8 @@ async def _reps_kb_from_data(
     exercise,
     data: dict,
     last_reps: int | None = None,
+    *,
+    show_replace: bool = False,
 ):
     preferred = data.get("smart_default_reps")
     if preferred is None:
@@ -304,16 +639,62 @@ async def _reps_kb_from_data(
         preferred,
         reps_options=data.get("smart_reps_options"),
         show_coach=await get_nn_status() == NnStatus.online,
+        show_replace=show_replace,
         ai_reps=data.get("ai_plan_reps"),
     )
 
 
-async def _after_set_kb(target_sets: int, done_sets: int):
+def _can_show_replace(data: dict, *, has_slot_sets: bool = False) -> bool:
+    """Replace only for template slots with no logged work yet."""
+    if not data.get("exercise_id"):
+        return False
+    if data.get("replace_slot_id"):
+        return False
+    if data.get("logged"):
+        return False
+    if has_slot_sets:
+        return False
+    return True
+
+
+async def _after_set_kb(
+    target_sets: int,
+    done_sets: int,
+    *,
+    grip_switch_label: str | None = None,
+    grip_switch_cb: str | None = None,
+):
     return after_set_kb(
         target_sets,
         done_sets,
         show_coach=await get_nn_status() == NnStatus.online,
+        grip_switch_label=grip_switch_label,
+        grip_switch_cb=grip_switch_cb,
     )
+
+
+async def _resolve_grip_switch(
+    session, data: dict
+) -> tuple[str | None, str | None]:
+    """Return (button label, callback_data) for superset partner, if any.
+
+    A→B (partner later in template): plain «→ партнёр».
+    B→A (partner earlier): «→ партнёр · круг» — rest happens after the pair.
+    """
+    from app.services.forearm_superset_migrate import find_superset_partner
+
+    exercise = await resolve_exercise(session, data)
+    if not isinstance(exercise, TemplateExercise) or not exercise.id:
+        return None, None
+    partner = await find_superset_partner(session, exercise)
+    if not partner:
+        return None, None
+    next_round = (partner.position, partner.id) < (exercise.position, exercise.id)
+    return (
+        ui.grip_switch_label(partner.name, next_round=next_round),
+        f"wo:grip:{partner.id}",
+    )
+
 
 async def _load_presets_into_state(
     state: FSMContext,
@@ -382,6 +763,22 @@ async def _load_presets_into_state(
         ]
         reps_options = reps_options[:6]
 
+    # Last session working weight for the pin under AI draft on the keyboard
+    last_working_kg = None
+    if presets.last_parts:
+        mains = [
+            p
+            for p in presets.last_parts
+            if int(p.get("drop_index") or 0) == 0 and p.get("weight") is not None
+        ]
+        if mains:
+            # Prefer the first main set of last session (typical working weight)
+            last_working_kg = float(mains[0]["weight"])
+        elif presets.last_parts[0].get("weight") is not None:
+            last_working_kg = float(presets.last_parts[0]["weight"])
+    if last_working_kg is None and working is not None:
+        last_working_kg = float(working)
+
     await state.update_data(
         draft_weight=draft,
         smart_weight_options=weight_options,
@@ -390,6 +787,7 @@ async def _load_presets_into_state(
         last_parts=presets.last_parts,
         last_pattern_text=presets.last_pattern_text,
         last_pattern_date=presets.last_date,
+        last_working_kg=last_working_kg,
     )
     return {
         "draft": draft,
@@ -406,6 +804,17 @@ async def _load_presets_into_state(
 @router.message(Command("workout"))
 @router.message(F.text == ui.BTN_WORKOUT)
 async def start_workout(message: Message, state: FSMContext) -> None:
+    await _start_workout_flow(message, state, prefer_today=False)
+
+
+async def start_workout_from_deeplink(message: Message, state: FSMContext) -> None:
+    """Deep-link ?start=workout — jump into today's template when scheduled."""
+    await _start_workout_flow(message, state, prefer_today=True)
+
+
+async def _start_workout_flow(
+    message: Message, state: FSMContext, *, prefer_today: bool
+) -> None:
     if message.from_user is None:
         return
     user = await _load_user(
@@ -419,11 +828,16 @@ async def start_workout(message: Message, state: FSMContext) -> None:
     settings = get_settings()
     today = datetime.now(ZoneInfo(settings.timezone)).date()
     weekday = today.weekday()
+    today_tpl = None
 
     async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
         db_user = await get_or_create_user(
             session, message.from_user.id, message.from_user.full_name or "Athlete"
         )
+        await fix_active_crew(session, db_user)
+        await session.commit()
         existing = await _active_session(session, db_user.id)
         if existing and existing.template_id:
             template = await load_template_with_exercises(session, existing.template_id)
@@ -439,22 +853,75 @@ async def start_workout(message: Message, state: FSMContext) -> None:
                 )
                 return
         if existing and not existing.template_id:
-            await state.set_state(WorkoutSG.pick_exercise)
-            await state.update_data(session_id=existing.id, template_id=None, free_session=True)
-            await message.answer(
-                "Свободная сессия активна. Добавь упражнение из архива или закончи.",
-                reply_markup=workout_exercise_kb([], set()),
+            is_build = (existing.notes or "") == "build-day"
+            await state.update_data(
+                session_id=existing.id,
+                template_id=None,
+                free_session=True,
+                build_day=is_build,
             )
-            # Offer archive add via separate buttons on a simple kb - patch below
-            items = await list_archive(session)
-            await message.answer(
-                "Выбери упражнение из архива:",
-                reply_markup=workout_archive_kb(items),
-            )
+            if existing.sets:
+                await _show_free_session_map(
+                    message,
+                    state,
+                    user_id=db_user.id,
+                    ws=existing,
+                    prefix="Продолжаем тренировку:",
+                    edit=False,
+                    archive_open=False,
+                )
+                return
             await state.set_state(WorkoutSG.pick_archive)
+            items = await _visible_archive(session, db_user)
+            weekday = today.weekday()
+            if is_build:
+                hint = (
+                    f"Сессия «{weekday_title(weekday)}» активна. "
+                    f"Добавь упражнение или закончи — сохранится #{weekday_hashtag(weekday)}."
+                )
+            else:
+                hint = "Свободная сессия активна. Добавь упражнение из архива или закончи."
+            await message.answer(
+                hint,
+                reply_markup=workout_archive_kb(items, back_cb="wo:mode:back"),
+            )
             return
 
-        today_tpl = await get_template_for_weekday(session, weekday)
+        today_tpl = await get_template_for_weekday(
+            session, weekday, crew_id=db_user.active_crew_id
+        )
+
+        if prefer_today and today_tpl:
+            ws = WorkoutSession(
+                user_id=db_user.id,
+                template_id=today_tpl.id,
+                session_date=today,
+                status=SessionStatus.active,
+                started_at=utc_now(),
+            )
+            session.add(ws)
+            await session.commit()
+            await session.refresh(ws)
+            await log_action(
+                db_user.id,
+                "workout.start",
+                detail=f"{today_tpl.name} (#{today_tpl.hashtag})",
+                entity_type="session",
+                entity_id=ws.id,
+            )
+            template = await load_template_with_exercises(session, today_tpl.id)
+            await _show_session_map(
+                message,
+                state,
+                user_id=db_user.id,
+                template=template,
+                ws=ws,
+                prefix=f"Старт: {today_tpl.name} (#{today_tpl.hashtag})",
+                edit=False,
+            )
+            return
+
+        has_templates = await _crew_has_templates(session, db_user.active_crew_id)
 
     await state.set_state(WorkoutSG.pick_mode)
     await state.update_data(session_date=today.isoformat())
@@ -465,12 +932,15 @@ async def start_workout(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         f"{hint}\nМеню внизу всегда доступно.",
-        reply_markup=main_menu(show_admin=can_open_admin(user)),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Как стартуем?",
-        reply_markup=workout_mode_kb(has_today=bool(today_tpl)),
+        reply_markup=workout_mode_kb(
+            has_today=bool(today_tpl), has_templates=has_templates
+        ),
     )
+
 
 
 @router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:today")
@@ -481,10 +951,16 @@ async def workout_mode_today(callback: CallbackQuery, state: FSMContext) -> None
     today = datetime.now(ZoneInfo(settings.timezone)).date()
     weekday = today.weekday()
     async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
-        template = await get_template_for_weekday(session, weekday)
+        await fix_active_crew(session, user)
+        await session.commit()
+        template = await get_template_for_weekday(
+            session, weekday, crew_id=user.active_crew_id
+        )
         if not template:
             await callback.answer("Сегодня нет дня в графике", show_alert=True)
             return
@@ -517,20 +993,178 @@ async def workout_mode_today(callback: CallbackQuery, state: FSMContext) -> None
     await callback.answer()
 
 
+@router.callback_query(F.data == "wo:mode:newday")
+@router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:newday")
+async def workout_mode_new_day(callback: CallbackQuery, state: FSMContext) -> None:
+    """Новый день: empty session → log from archive → template on finish."""
+    if callback.message is None or callback.from_user is None:
+        return
+    settings = get_settings()
+    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    weekday = today.weekday()
+    day_title = weekday_title(weekday)
+    tag = weekday_hashtag(weekday)
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        existing = await _active_session(session, user.id)
+        if existing and not existing.template_id:
+            ws = existing
+            if (ws.notes or "") != "build-day":
+                ws.notes = "build-day"
+                await session.commit()
+        else:
+            if existing and existing.template_id:
+                await callback.answer(
+                    "Сначала закончи или сбрось текущую тренировку",
+                    show_alert=True,
+                )
+                return
+            ws = WorkoutSession(
+                user_id=user.id,
+                template_id=None,
+                session_date=today,
+                status=SessionStatus.active,
+                notes="build-day",
+                started_at=utc_now(),
+            )
+            session.add(ws)
+            await session.commit()
+            await session.refresh(ws)
+            await log_action(
+                user.id,
+                "workout.start",
+                detail=f"новый день → {day_title}",
+                entity_type="session",
+                entity_id=ws.id,
+            )
+        items = await _visible_archive(session, user)
+        ws_id = ws.id
+    await state.set_state(WorkoutSG.pick_archive)
+    await state.update_data(
+        session_id=ws_id,
+        template_id=None,
+        free_session=True,
+        build_day=True,
+    )
+    await callback.message.edit_text(
+        f"{ui.BTN_MODE_NEW_DAY}\n"
+        f"Добавляй упражнения по ходу — в конце сохранится день "
+        f"«{day_title}» (#{tag}).\n"
+        "Быстрее всего: сразу пришли фото тренажёра.\n\n"
+        "Выбери упражнение:",
+        reply_markup=workout_archive_kb(items, back_cb="wo:mode:back"),
+    )
+    await callback.answer()
+
+
 @router.callback_query(F.data == "wo:mode:free")
 @router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:free")
 async def workout_mode_free(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None:
+    """Свободная: лог из архива без создания дня в программе (планка в выходной и т.п.)."""
+    if callback.message is None or callback.from_user is None:
+        return
+    settings = get_settings()
+    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        existing = await _active_session(session, user.id)
+        if existing and not existing.template_id:
+            ws = existing
+            # Don't upgrade a free session into build-day when opening free mode
+            if (ws.notes or "") == "build-day":
+                await callback.answer(
+                    "Уже идёт регулярная тренировка — закончи или сбрось, "
+                    "либо продолжай добавлять упражнения",
+                    show_alert=True,
+                )
+                items = await _visible_archive(session, user)
+                await state.set_state(WorkoutSG.pick_archive)
+                await state.update_data(
+                    session_id=ws.id,
+                    template_id=None,
+                    free_session=True,
+                    build_day=True,
+                )
+                await callback.message.edit_text(
+                    f"Продолжаем «{ui.BTN_MODE_NEW_DAY}». Добавь упражнение или закончи:",
+                    reply_markup=workout_archive_kb(items, back_cb="wo:mode:back"),
+                )
+                return
+        else:
+            if existing and existing.template_id:
+                await callback.answer(
+                    "Сначала закончи или сбрось текущую тренировку",
+                    show_alert=True,
+                )
+                return
+            ws = WorkoutSession(
+                user_id=user.id,
+                template_id=None,
+                session_date=today,
+                status=SessionStatus.active,
+                notes="free-archive",
+                started_at=utc_now(),
+            )
+            session.add(ws)
+            await session.commit()
+            await session.refresh(ws)
+            await log_action(
+                user.id,
+                "workout.start",
+                detail="свободная",
+                entity_type="session",
+                entity_id=ws.id,
+            )
+        items = await _visible_archive(session, user)
+        ws_id = ws.id
+    await state.set_state(WorkoutSG.pick_archive)
+    await state.update_data(
+        session_id=ws_id,
+        template_id=None,
+        free_session=True,
+        build_day=False,
+    )
+    await callback.message.edit_text(
+        f"{ui.BTN_MODE_FREE}\n"
+        "Просто лог — в программу не сохранится.\n"
+        "Быстрее всего: сразу пришли фото тренажёра.\n\n"
+        "Выбери упражнение:",
+        reply_markup=workout_archive_kb(items, back_cb="wo:mode:back"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "wo:mode:other")
+@router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:other")
+async def workout_mode_other(callback: CallbackQuery, state: FSMContext) -> None:
+    """Train from an existing crew day (no auto-create on finish)."""
+    if callback.message is None or callback.from_user is None:
         return
     async with SessionLocal() as session:
-        templates = list(
-            (
-                await session.execute(select(WorkoutTemplate).order_by(WorkoutTemplate.name))
-            ).scalars().all()
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
+        await fix_active_crew(session, user)
+        await session.commit()
+        templates = await _list_crew_templates(session, user.active_crew_id)
     await state.set_state(WorkoutSG.pick_template)
+    await state.update_data(build_day=False)
     await callback.message.edit_text(
-        f"{ui.BTN_MODE_FREE} — выбери шаблон или упражнение из архива:",
+        f"{ui.BTN_MODE_OTHER} — выбери день программы или упражнение из архива:",
         reply_markup=workout_templates_kb(templates),
     )
     await callback.answer()
@@ -538,15 +1172,45 @@ async def workout_mode_free(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:back")
 @router.callback_query(WorkoutSG.pick_template, F.data == "wo:mode:back")
+@router.callback_query(WorkoutSG.pick_archive, F.data == "wo:mode:back")
 async def workout_mode_back(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None:
+    if callback.message is None or callback.from_user is None:
         return
     settings = get_settings()
     today = datetime.now(ZoneInfo(settings.timezone)).date()
     weekday = today.weekday()
     async with SessionLocal() as session:
-        today_tpl = await get_template_for_weekday(session, weekday)
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        await session.commit()
+        today_tpl = await get_template_for_weekday(
+            session, weekday, crew_id=user.active_crew_id
+        )
+        has_templates = await _crew_has_templates(session, user.active_crew_id)
+        # Drop empty build-day session if user backs out with no sets
+        data = await state.get_data()
+        sid = data.get("session_id")
+        if sid and data.get("build_day"):
+            result = await session.execute(
+                select(WorkoutSession)
+                .where(WorkoutSession.id == sid)
+                .options(selectinload(WorkoutSession.sets))
+            )
+            ws = result.scalar_one_or_none()
+            if (
+                ws
+                and ws.status == SessionStatus.active
+                and not ws.template_id
+                and not ws.sets
+            ):
+                ws.status = SessionStatus.skipped
+                await session.commit()
     await state.set_state(WorkoutSG.pick_mode)
+    await state.update_data(session_id=None, build_day=False, free_session=False)
     hint = (
         f"{ui.BTN_TODAY} по графику: {today_tpl.name}."
         if today_tpl
@@ -554,7 +1218,9 @@ async def workout_mode_back(callback: CallbackQuery, state: FSMContext) -> None:
     )
     await callback.message.edit_text(
         f"{hint}\nКак стартуем?",
-        reply_markup=workout_mode_kb(has_today=bool(today_tpl)),
+        reply_markup=workout_mode_kb(
+            has_today=bool(today_tpl), has_templates=has_templates
+        ),
     )
     await callback.answer()
 
@@ -567,12 +1233,18 @@ async def workout_pick_template(callback: CallbackQuery, state: FSMContext) -> N
     settings = get_settings()
     today = datetime.now(ZoneInfo(settings.timezone)).date()
     async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
+        await fix_active_crew(session, user)
         template = await load_template_with_exercises(session, template_id)
-        if not template:
-            await callback.answer("Шаблон не найден", show_alert=True)
+        if not template or (
+            user.active_crew_id is None
+            or getattr(template, "crew_id", None) != user.active_crew_id
+        ):
+            await callback.answer("Шаблон не из твоей тусовки", show_alert=True)
             return
         ws = WorkoutSession(
             user_id=user.id,
@@ -607,21 +1279,86 @@ async def workout_pick_template(callback: CallbackQuery, state: FSMContext) -> N
 @router.callback_query(WorkoutSG.pick_template, F.data == "wo:arch")
 @router.callback_query(F.data.startswith("wo:archp:"))
 async def workout_arch_list(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None:
+    if callback.message is None or callback.from_user is None:
         return
     page = 0
     if callback.data and callback.data.startswith("wo:archp:"):
         page = int(callback.data.split(":")[-1])
+    data = await state.get_data()
+    back = "wo:mode:back" if data.get("build_day") else "wo:mode:other"
     async with SessionLocal() as session:
-        items = await list_archive(session)
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        items = await _visible_archive(session, user)
     await state.set_state(WorkoutSG.pick_archive)
     await callback.message.edit_text(
         "Упражнение из архива:",
-        reply_markup=workout_archive_kb(items, page=page),
+        reply_markup=workout_archive_kb(items, page=page, back_cb=back),
     )
     await callback.answer()
 
 
+@router.callback_query(F.data == "wo:freemap")
+@router.callback_query(F.data.startswith("wo:freearch:"))
+async def free_session_map_nav(callback: CallbackQuery, state: FSMContext) -> None:
+    """Toggle/paginate collapsible archive on free-session card."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    sid = data.get("session_id")
+    if not sid:
+        await callback.answer("Нет активной тренировки", show_alert=True)
+        return
+    archive_open = bool(data.get("free_arch_open"))
+    archive_page = int(data.get("free_arch_page") or 0)
+    raw = callback.data or "wo:freemap"
+    if raw.startswith("wo:freearch:"):
+        token = raw.split(":")[-1]
+        if token == "close":
+            archive_open = False
+        else:
+            archive_open = True
+            try:
+                archive_page = int(token)
+            except ValueError:
+                archive_page = 0
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        result = await session.execute(
+            select(WorkoutSession)
+            .where(WorkoutSession.id == sid)
+            .options(selectinload(WorkoutSession.sets))
+        )
+        ws = result.scalar_one_or_none()
+        if not ws or ws.status != SessionStatus.active:
+            await callback.answer("Сессия не найдена", show_alert=True)
+            return
+        if not (ws.sets or []):
+            items = await _visible_archive(session, user)
+            back = "wo:mode:back" if data.get("build_day") else "wo:mode:other"
+            await state.set_state(WorkoutSG.pick_archive)
+            await callback.message.edit_text(
+                "Свободная сессия — упражнение из архива:",
+                reply_markup=workout_archive_kb(items, back_cb=back),
+            )
+            await callback.answer()
+            return
+        await _show_free_session_map(
+            callback.message,
+            state,
+            user_id=user.id,
+            ws=ws,
+            archive_open=archive_open,
+            archive_page=archive_page,
+        )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.pick_archive, F.data.startswith("wo:freex:"))
+@router.callback_query(F.data.startswith("wo:freex:"))
 @router.callback_query(WorkoutSG.pick_archive, F.data.startswith("wo:archpick:"))
 async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None or callback.data is None:
@@ -640,14 +1377,24 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
         data = await state.get_data()
         sid = data.get("session_id")
         if sid:
-            ws = await session.get(WorkoutSession, sid)
+            result = await session.execute(
+                select(WorkoutSession)
+                .where(WorkoutSession.id == sid)
+                .options(selectinload(WorkoutSession.sets))
+            )
+            ws = result.scalar_one_or_none()
+            if ws is None:
+                await callback.answer("Сессия потеряна, начни заново", show_alert=True)
+                return
         else:
+            data_pre = await state.get_data()
+            notes = "build-day" if data_pre.get("build_day") else "free-archive"
             ws = WorkoutSession(
                 user_id=user.id,
                 template_id=None,
                 session_date=today,
                 status=SessionStatus.active,
-                notes="free-archive",
+                notes=notes,
                 started_at=utc_now(),
             )
             session.add(ws)
@@ -667,11 +1414,22 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
             "target_reps_max": item.target_reps_max,
             "weight_step": item.weight_step,
             "machine_name": None,
+            "bodyweight": bool(getattr(item, "bodyweight", False)),
         }
         machine_name = await _resolve_machine(
             session, name=item.name, exercise=item
         )
         free["machine_name"] = machine_name
+        next_set = 1
+        now_line = ""
+        existing_nums = [
+            s.set_number
+            for s in _sets_for_exercise(ws, exercise_name=item.name)
+            if (s.set_number or 0) > 0
+        ]
+        if existing_nums:
+            next_set = max(existing_nums) + 1
+        now_line = _current_session_log_line(ws, exercise_name=item.name)
         await state.update_data(
             session_id=ws.id,
             template_id=ws.template_id,
@@ -680,7 +1438,7 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
             free_session=True,
             draft_reps=None,
             logged=[],
-            current_set=1,
+            current_set=next_set,
             drop_index=0,
             last_action_at=touch_action_iso(),
             machine_name=machine_name,
@@ -698,18 +1456,32 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
         exercise_name=exercise_name,
         suggested=suggested,
         working=working,
-        set_number=1,
+        set_number=next_set,
         drop_index=0,
     )
-    await state.set_state(WorkoutSG.weight)
     data = await state.get_data()
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        if is_bodyweight(exercise):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(exercise, data, None)
+            target = f"{free['target_sets']}×{free['target_reps_min']}-{free['target_reps_max']}"
+            await callback.message.edit_text(
+                f"{_ex_title(exercise_name, data)}\n{ui.label_target(target)}{loaded['hint']}"
+                f"{now_line}{rest_line(data)}\n\n{_bw_load_line(data)}\n"
+                "Сколько повторений? (или напиши число)",
+                reply_markup=kb,
+            )
+            await callback.answer()
+            return
         kb = await _weight_kb_from_data(exercise, None, data)
+    await state.set_state(WorkoutSG.weight)
     target = f"{free['target_sets']}×{free['target_reps_min']}-{free['target_reps_max']}"
     await callback.message.edit_text(
         f"{_ex_title(exercise_name, data)}\n{ui.label_target(target)}{loaded['hint']}"
-        f"{rest_line(data)}\n\n{_set_prompt(data)}\nВыбери вес или напиши число:",
+        f"{now_line}{rest_line(data)}\n\n{_set_prompt(data)}\nВыбери вес или напиши число:",
         reply_markup=kb,
     )
     await callback.answer()
@@ -720,11 +1492,22 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     exercise_id = int(callback.data.split(":")[-1])
+    await _open_template_exercise_card(callback, state, exercise_id)
+
+
+async def _open_template_exercise_card(
+    callback: CallbackQuery,
+    state: FSMContext,
+    exercise_id: int,
+) -> None:
+    """Open weight/reps card for a template exercise (also used by replace Back)."""
+    if callback.from_user is None or callback.message is None:
+        return
 
     async with SessionLocal() as session:
         exercise = await session.get(TemplateExercise, exercise_id)
         if not exercise:
-            await callback.answer("Упражнение удалено")
+            await callback.answer("Упражнение удалено", show_alert=True)
             return
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
@@ -732,14 +1515,24 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
         ex_state = await _get_state(session, user.id, exercise_id)
         suggested = None
         working = None
-        note = None
         if ex_state:
             suggested = ex_state.suggested_weight or ex_state.working_weight
             working = ex_state.working_weight
-            note = ex_state.note
+            # Scrub legacy sticky notes — notes are session-scoped via ExerciseNoteLog
+            if ex_state.note:
+                ex_state.note = None
+                await session.commit()
         data_now = await state.get_data()
         next_set = 1
+        now_line = ""
+        has_slot_sets = False
         sid = data_now.get("session_id")
+        note = await _session_exercise_note(
+            session,
+            user_id=user.id,
+            exercise_id=exercise_id,
+            session_id=sid,
+        )
         if sid:
             result = await session.execute(
                 select(WorkoutSession)
@@ -748,6 +1541,13 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
             )
             ws = result.scalar_one_or_none()
             if ws:
+                repl = get_session_replacements(ws).get(str(exercise_id))
+                if repl and repl.get("name"):
+                    await callback.answer(
+                        f"Уже заменено на {repl['name']}",
+                        show_alert=True,
+                    )
+                    return
                 existing_nums = [
                     s.set_number
                     for s in ws.sets
@@ -755,6 +1555,12 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
                 ]
                 if existing_nums:
                     next_set = max(existing_nums) + 1
+                    has_slot_sets = True
+                now_line = _current_session_log_line(
+                    ws,
+                    exercise_id=exercise_id,
+                    exercise_name=exercise.name,
+                )
         user_id = user.id
         exercise_name = exercise.name
         machine_name = await _resolve_machine(
@@ -768,6 +1574,11 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(
         exercise_id=exercise_id,
         free_exercise=None,
+        replace_slot_id=None,
+        replace_slot_name=None,
+        replace_archive_id=None,
+        replace_source_id=None,
+        replace_source_name=None,
         draft_reps=None,
         logged=[],
         current_set=next_set,
@@ -793,8 +1604,8 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
         set_number=next_set,
         drop_index=0,
     )
-    await state.set_state(WorkoutSG.weight)
     data = await state.get_data()
+    show_repl = _can_show_replace(data, has_slot_sets=has_slot_sets)
 
     async with SessionLocal() as session:
         exercise = await session.get(TemplateExercise, exercise_id)
@@ -802,9 +1613,22 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
         ex_state = await _get_state(session, user.id, exercise_id)
-        kb = await _weight_kb_from_data(exercise, ex_state, data)
+        last_reps = ex_state.last_reps if ex_state else None
+        if is_bodyweight(exercise):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(
+                exercise, data, last_reps, show_replace=show_repl
+            )
+        else:
+            await state.set_state(WorkoutSG.weight)
+            data = await state.get_data()
+            kb = await _weight_kb_from_data(
+                exercise, ex_state, data, show_replace=show_repl
+            )
 
-    extra = ""
+    extra = now_line
     pr_line = format_pr_line(pr)
     if pr_line:
         extra += f"\n{ui.label_pr(pr_line)}"
@@ -812,11 +1636,1047 @@ async def pick_exercise(callback: CallbackQuery, state: FSMContext) -> None:
         extra += f"\n{ui.ICO_NOTE} Заметка: {note}"
     if plan_html:
         extra += f"\n\n{plan_html}"
+    if is_bodyweight(exercise):
+        await callback.message.edit_text(
+            f"{_ex_title(exercise.name, data, exercise)}\n{ui.label_target(target)}"
+            f"{loaded['hint']}{extra}{rest_line(data)}\n\n{_bw_load_line(data)}\n"
+            "Сколько повторений? (или напиши число)",
+            reply_markup=kb,
+        )
+    else:
+        await callback.message.edit_text(
+            f"{_ex_title(exercise.name, data, exercise)}\n{ui.label_target(target)}"
+            f"{loaded['hint']}{extra}{rest_line(data)}\n\n{_set_prompt(data)}\n"
+            "Выбери вес или напиши число:",
+            reply_markup=kb,
+        )
+    await callback.answer()
+
+
+async def _open_replace_list(
+    callback: CallbackQuery, state: FSMContext, *, page: int = 0
+) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    mode = _card_mode(data)
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        template_exercises = []
+        tid = data.get("template_id")
+        if tid:
+            tpl = await load_template_with_exercises(session, int(tid))
+            if tpl:
+                template_exercises = list(tpl.exercises)
+
+        if _is_free_card_mode(mode):
+            from app.services.exercise_replace import ReplaceCandidate, muscle_diff
+            from app.data.muscle_groups import parse_muscle_groups
+
+            exclude = {name_key(ex.name) for ex in template_exercises}
+            items = await list_archive_visible(
+                session,
+                viewer_user_id=user.id,
+                crew_id=user.active_crew_id,
+                prefer_personal=True,
+            )
+            candidates = []
+            for item in items:
+                if name_key(item.name) in exclude:
+                    continue
+                cand_m = parse_muscle_groups(item.muscle_groups)
+                diff = muscle_diff([], cand_m)
+                candidates.append(
+                    ReplaceCandidate(
+                        archive=item,
+                        source_muscles=[],
+                        cand_muscles=cand_m,
+                        shared=diff.shared,
+                        missing=diff.missing,
+                        extra=diff.extra,
+                        primary_match=False,
+                        shared_count=0,
+                        jaccard=0.0,
+                        has_muscles=bool(cand_m),
+                        is_mine=item.owner_user_id == user.id,
+                    )
+                )
+            candidates.sort(key=lambda c: c.score_key)
+            title = (
+                f"➕ {ui.b('Добавить на сегодня')}\n"
+                f"<i>мои + архив · только эта тренировка</i>"
+            )
+        else:
+            exercise_id = data.get("exercise_id") or data.get("replace_source_id")
+            if not exercise_id:
+                await callback.answer("Нет упражнения для замены", show_alert=True)
+                return
+            if data.get("logged"):
+                await callback.answer("Сначала отмени записанные подходы", show_alert=True)
+                return
+            source = await session.get(TemplateExercise, int(exercise_id))
+            if not source:
+                await callback.answer("Упражнение удалено", show_alert=True)
+                return
+            candidates = await list_replace_candidates(
+                session,
+                source=source,
+                template_exercises=template_exercises,
+                viewer_user_id=user.id,
+                crew_id=user.active_crew_id,
+            )
+            await state.update_data(
+                replace_source_id=int(exercise_id),
+                replace_source_name=source.name,
+            )
+            title = (
+                f"🔄 {ui.b('Замена на эту тренировку')}\n"
+                f"<i>вместо {ui.esc(source.name)} · только сегодня</i>\n\n"
+                "Сверху — лучшее совпадение по мышцам:"
+            )
+
+    await state.set_state(WorkoutSG.pick_replace)
     await callback.message.edit_text(
-        f"{_ex_title(exercise.name, data, exercise)}\n{ui.label_target(target)}{loaded['hint']}{extra}"
+        title,
+        reply_markup=workout_replace_kb(candidates, page=page, mode=mode),
+    )
+    await callback.answer()
+
+async def _replace_source(
+    callback: CallbackQuery, state: FSMContext
+) -> tuple[int, str] | None:
+    """Validated (source_exercise_id, source_name) for the slot being replaced."""
+    data = await state.get_data()
+    exercise_id = data.get("exercise_id") or data.get("replace_source_id")
+    if not exercise_id:
+        await callback.answer("Нет упражнения для замены", show_alert=True)
+        return None
+    if data.get("logged"):
+        await callback.answer("Сначала отмени записанные подходы", show_alert=True)
+        return None
+    async with SessionLocal() as session:
+        source = await session.get(TemplateExercise, int(exercise_id))
+        if not source:
+            await callback.answer("Упражнение удалено", show_alert=True)
+            return None
+        source_name = source.name
+    await state.update_data(
+        replace_source_id=int(exercise_id), replace_source_name=source_name
+    )
+    return int(exercise_id), source_name
+
+
+@router.callback_query(F.data == "wo:repl")
+async def replace_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    src = await _replace_source(callback, state)
+    if src is None:
+        return
+    await state.update_data(card_mode="repl")
+    await state.set_state(WorkoutSG.pick_replace)
+    await safe_edit_text(
+        callback.message,
+        f"🔄 {ui.b('Замена на эту тренировку')}\n"
+        f"<i>вместо {ui.esc(src[1])}</i>\n\n"
+        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        f"<i>Новое попадёт в «Мои упражнения», в программе слот "
+        f"меняется только сегодня.</i>",
+        reply_markup=workout_replace_menu_kb(mode="repl"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "wo:addtoday")
+async def add_today_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    if not data.get("session_id"):
+        await callback.answer("Сначала начни тренировку", show_alert=True)
+        return
+    await state.update_data(
+        card_mode="add_today",
+        replace_source_id=None,
+        replace_source_name=None,
+        replace_slot_id=None,
+        replace_slot_name=None,
+        replace_archive_id=None,
+    )
+    await state.set_state(WorkoutSG.pick_replace)
+    await safe_edit_text(
+        callback.message,
+        f"➕ {ui.b('Добавить на сегодня')}\n\n"
+        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        f"<i>Только эта тренировка · карточка останется в «Мои упражнения».</i>",
+        reply_markup=workout_replace_menu_kb(mode="add_today"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "wo:archmenu")
+async def arch_menu_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """First screen of «Мои упражнения» create flow (not the pool list)."""
+    if callback.message is None:
+        return
+    await state.update_data(
+        card_mode="arch",
+        replace_source_id=None,
+        replace_source_name=None,
+        replace_slot_id=None,
+        replace_slot_name=None,
+        replace_archive_id=None,
+    )
+    await state.set_state(WorkoutSG.pick_replace)
+    await safe_edit_text(
+        callback.message,
+        f"📷 {ui.b('Новое в «Мои упражнения»')}\n\n"
+        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        f"<i>Карточка сохранится · сразу можно логировать.</i>",
+        reply_markup=workout_replace_menu_kb(mode="arch"),
+    )
+    await callback.answer()
+
+@router.callback_query(F.data == "wo:repllist")
+async def replace_list(callback: CallbackQuery, state: FSMContext) -> None:
+    await _open_replace_list(callback, state, page=0)
+
+
+@router.callback_query(WorkoutSG.pick_replace, F.data.startswith("wo:replp:"))
+async def replace_page(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None:
+        return
+    page = int(callback.data.split(":")[-1])
+    await _open_replace_list(callback, state, page=page)
+
+
+@router.callback_query(F.data.startswith("wo:replpick:"))
+@router.callback_query(F.data.startswith("wo:addpick:"))
+async def replace_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.data is None or callback.from_user is None:
+        return
+    arch_id = int(callback.data.split(":")[-1])
+    data = await state.get_data()
+    mode = _card_mode(data)
+    if _is_free_card_mode(mode):
+        await _apply_replacement(callback, state, arch_id)
+        return
+    source_id = data.get("replace_source_id") or data.get("exercise_id")
+    if not source_id:
+        await callback.answer("Нет исходного упражнения", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        source = await session.get(TemplateExercise, int(source_id))
+        item = await session.get(ExerciseArchive, arch_id)
+        if not source or not item:
+            await callback.answer("Не найдено", show_alert=True)
+            return
+        template_exercises = []
+        tid = data.get("template_id")
+        if tid:
+            tpl = await load_template_with_exercises(session, int(tid))
+            if tpl:
+                template_exercises = list(tpl.exercises)
+        candidates = await list_replace_candidates(
+            session,
+            source=source,
+            template_exercises=template_exercises,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+        )
+        cand = next((c for c in candidates if c.archive.id == arch_id), None)
+        if cand is None:
+            cand = build_candidate(source, item, viewer_user_id=user.id)
+        text = preview_text(source_name=source.name, candidate=cand)
+    await state.set_state(WorkoutSG.confirm_replace)
+    await callback.message.edit_text(
+        text,
+        reply_markup=workout_replace_confirm_kb(arch_id),
+    )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.confirm_replace, F.data.startswith("wo:replok:"))
+async def replace_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    await _apply_replacement(callback, state, int(callback.data.split(":")[-1]))
+
+
+async def _apply_replacement(
+    callback: CallbackQuery, state: FSMContext, arch_id: int
+) -> None:
+    """Open archive item as today's free card; if replace-mode, also bind to a slot."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    mode = _card_mode(data)
+    source_id = data.get("replace_source_id") or data.get("exercise_id")
+    source_name = data.get("replace_source_name") or "упражнение"
+    if not _is_free_card_mode(mode) and not source_id:
+        await callback.answer("Нет исходного упражнения", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        item = await session.get(ExerciseArchive, arch_id)
+        if not item:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        free = {
+            "name": item.name,
+            "target_sets": item.target_sets,
+            "target_reps_min": item.target_reps_min,
+            "target_reps_max": item.target_reps_max,
+            "weight_step": item.weight_step,
+            "machine_name": None,
+            "bodyweight": bool(getattr(item, "bodyweight", False)),
+        }
+        machine_name = await _resolve_machine(
+            session, name=item.name, exercise=item
+        )
+        free["machine_name"] = machine_name
+        user_id = user.id
+        exercise_name = item.name
+
+    patch = {
+        "exercise_id": None,
+        "free_exercise": free,
+        "replace_archive_id": arch_id,
+        "repl_field": None,
+        "draft_reps": None,
+        "draft_weight": None,
+        "logged": [],
+        "current_set": 1,
+        "drop_index": 0,
+        "last_action_at": touch_action_iso(),
+        "machine_name": machine_name,
+        "live_suggest": None,
+        "week_plan": None,
+        "week_plan_html": None,
+        "ai_plan_kg": None,
+        "ai_plan_reps": None,
+        "ai_plan_rpe": None,
+    }
+    # Keep draft + match list so Back from weight/reps returns to «Найдено».
+    if not (data.get("repl_had_matches") and data.get("repl_match_list")):
+        patch["repl_draft"] = None
+    else:
+        patch["repl_return_matches"] = True
+    if _is_free_card_mode(mode):
+        patch.update(
+            replace_slot_id=None,
+            replace_slot_name=None,
+            replace_source_id=None,
+            replace_source_name=None,
+        )
+        ok_msg = "В «Мои» · начинаем" if mode == "arch" else "Добавлено на сегодня"
+    else:
+        patch.update(
+            replace_slot_id=int(source_id),
+            replace_slot_name=source_name,
+        )
+        ok_msg = "Заменено на эту тренировку"
+    await state.update_data(**patch)
+    loaded = await _load_presets_into_state(
+        state,
+        user_id=user_id,
+        exercise_id=None,
+        exercise_name=exercise_name,
+        suggested=None,
+        working=None,
+        set_number=1,
+        drop_index=0,
+    )
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+        if is_bodyweight(exercise):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(exercise, data, None, show_replace=False)
+            target = f"{free['target_sets']}×{free['target_reps_min']}-{free['target_reps_max']}"
+            await callback.message.edit_text(
+                f"{_ex_title(exercise_name, data)}\n{ui.label_target(target)}{loaded['hint']}"
+                f"{rest_line(data)}\n\n{_bw_load_line(data)}\n"
+                "Сколько повторений? (или напиши число)",
+                reply_markup=kb,
+            )
+            await callback.answer(ok_msg)
+            return
+        kb = await _weight_kb_from_data(exercise, None, data, show_replace=False)
+    await state.set_state(WorkoutSG.weight)
+    target = f"{free['target_sets']}×{free['target_reps_min']}-{free['target_reps_max']}"
+    await callback.message.edit_text(
+        f"{_ex_title(exercise_name, data)}\n{ui.label_target(target)}{loaded['hint']}"
         f"{rest_line(data)}\n\n{_set_prompt(data)}\nВыбери вес или напиши число:",
         reply_markup=kb,
     )
+    await callback.answer(ok_msg)
+
+@router.callback_query(F.data == "wo:replback")
+async def replace_back(callback: CallbackQuery, state: FSMContext) -> None:
+    """Return to the original exercise card without applying a replacement."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    source_id = data.get("replace_source_id") or data.get("exercise_id")
+    if not source_id:
+        await callback.answer("Нет упражнения", show_alert=True)
+        return
+    await _open_template_exercise_card(callback, state, int(source_id))
+
+
+def _repl_draft(data: dict):
+    from app.services.machine_card import MachineCardDraft
+
+    return MachineCardDraft.from_fsm(data.get("repl_draft"))
+
+
+def _card_mode(data: dict) -> str:
+    mode = data.get("card_mode") or "repl"
+    if mode in {"add_today", "arch", "repl"}:
+        return str(mode)
+    return "repl"
+
+
+def _is_free_card_mode(mode: str) -> bool:
+    """Modes that open a free exercise log (no template slot replace)."""
+    return mode in {"add_today", "arch"}
+
+
+def _repl_draft_text(
+    source_name: str,
+    draft,
+    *,
+    mode: str = "repl",
+    foot_override: str | None = None,
+) -> str:
+    from app.data.muscle_groups import format_muscles_ru
+
+    load = "свой вес" if draft.bodyweight else "внешний вес"
+    muscles = format_muscles_ru(draft.muscle_groups) or "—"
+    machine = (draft.machine_name or "").strip() or "—"
+    target = (
+        f"{draft.target_sets}×{draft.target_reps_min}-{draft.target_reps_max}"
+        f" · шаг {draft.weight_step:g} кг"
+    )
+    body = (
+        f"{ui.b(draft.name)}\n"
+        f"<code>{ui.esc(machine)}</code>\n"
+        f"💪 {ui.esc(muscles)}\n"
+        f"⚖️ {ui.esc(load)} · {ui.ICO_TARGET} {ui.b(target)}"
+    )
+    if draft.confidence is not None:
+        body += f"\n<i>ИИ {draft.confidence:.0%}</i>"
+    if not draft.muscle_groups:
+        body += "\n⚠ мышцы не указаны — нажми «Мышцы»"
+    if mode == "arch":
+        head = f"📷 {ui.b('Новое в «Мои упражнения»')}"
+        mid = ""
+        foot = "Сохраним карточку и сразу начнём лог."
+    elif mode == "add_today":
+        head = f"➕ {ui.b('Добавить на сегодня')}"
+        foot = (
+            f"🧰 Карточка сохранится в {ui.b('Мои упражнения')} — "
+            f"в программе навсегда ничего не меняется, только сегодня."
+        )
+        mid = ""
+    else:
+        head = f"🔄 {ui.b('Замена на эту тренировку')}"
+        mid = f"\n<i>вместо {ui.esc(source_name)}</i>"
+        foot = (
+            f"🧰 Карточка сохранится в {ui.b('Мои упражнения')} — "
+            f"в программе навсегда ничего не меняется, только сегодня."
+        )
+    if foot_override is not None:
+        foot = foot_override
+    return f"{head}{mid}\n\n{ui.card(body)}\n\n{foot}"
+
+
+async def _repl_matches(
+    callback_or_message,
+    *,
+    name: str,
+    machine_name: str | None,
+    muscles: list[str] | None = None,
+) -> list[tuple[int, str]]:
+    """Soft-match visible archive + recent sightings (same movement, even other rack)."""
+    from app.services.crew import fix_active_crew
+    from app.services.machine_card import find_card_duplicates
+
+    tg_user = callback_or_message.from_user
+    async with SessionLocal() as session:
+        user = await get_or_create_user(session, tg_user.id, tg_user.full_name or "Athlete")
+        await fix_active_crew(session, user)
+        dups = await find_card_duplicates(
+            session,
+            name=name,
+            machine_name=machine_name,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+            muscles=muscles,
+        )
+        return dups.take_existing_candidates()
+
+
+async def _show_repl_draft(target, state: FSMContext, *, edit: bool) -> None:
+    data = await state.get_data()
+    draft = _repl_draft(data)
+    if draft is None:
+        return
+    mode = _card_mode(data)
+    await state.set_state(WorkoutSG.replace_draft)
+    text = _repl_draft_text(
+        data.get("replace_source_name") or "упражнение", draft, mode=mode
+    )
+    kb = workout_replace_draft_kb(bodyweight=draft.bodyweight, mode=mode)
+    if edit:
+        await safe_edit_text(target, text, reply_markup=kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _offer_matches_or_draft(target, state: FSMContext, *, edit: bool, who) -> None:
+    """If the same movement already exists, offer it before creating a new card."""
+    data = await state.get_data()
+    draft = _repl_draft(data)
+    if draft is None:
+        return
+    mode = _card_mode(data)
+    matches = await _repl_matches(
+        who,
+        name=draft.name,
+        machine_name=draft.machine_name,
+        muscles=draft.muscle_groups,
+    )
+    if not matches:
+        await state.update_data(repl_had_matches=False, repl_match_list=None)
+        await _show_repl_draft(target, state, edit=edit)
+        return
+    await state.set_state(WorkoutSG.replace_draft)
+    await state.update_data(
+        repl_had_matches=True,
+        repl_match_list=[[int(i), str(lab)] for i, lab in matches],
+    )
+    await _render_matches_screen(target, state, matches=matches, edit=edit)
+
+
+async def _render_matches_screen(
+    target,
+    state: FSMContext,
+    *,
+    matches: list[tuple[int, str]],
+    edit: bool,
+) -> None:
+    data = await state.get_data()
+    draft = _repl_draft(data)
+    if draft is None:
+        return
+    mode = _card_mode(data)
+    await state.set_state(WorkoutSG.replace_draft)
+    text = (
+        _repl_draft_text(
+            data.get("replace_source_name") or "упражнение",
+            draft,
+            mode=mode,
+            foot_override="✅ <b>Найдено!</b> Вот:",
+        )
+    )
+    kb = workout_replace_matches_kb(matches, has_draft=True, mode=mode)
+    if edit:
+        await safe_edit_text(target, text, reply_markup=kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "wo:replphoto")
+@router.callback_query(F.data == "wo:archphoto")
+async def replace_photo_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    if callback.data == "wo:archphoto":
+        await state.update_data(card_mode="arch")
+        mode = "arch"
+    else:
+        mode = _card_mode(data)
+    if mode == "arch":
+        hint = "<i>в «Мои упражнения» и сразу в лог</i>"
+        # From free-session map with logged sets → back to that card
+        if data.get("free_session") and data.get("session_id"):
+            back = "wo:freemap"
+        else:
+            back = "wo:archmenu"
+    elif mode == "add_today":
+        hint = "<i>только на сегодня</i>"
+        back = "wo:addtoday"
+    else:
+        src = await _replace_source(callback, state)
+        if src is None:
+            return
+        hint = f"<i>вместо {ui.esc(src[1])} · только на сегодня</i>"
+        back = "wo:repl"
+    await state.set_state(WorkoutSG.replace_photo_wait)
+    await safe_edit_text(
+        callback.message,
+        f"📷 Пришли <b>фото тренажёра</b>\n{hint}",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back)]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(WorkoutSG.pick_archive, F.photo)
+async def arch_photo_direct(message: Message, state: FSMContext) -> None:
+    """Fast path: user sends a photo while the pool is open."""
+    if message.from_user is None or not message.photo:
+        return
+    await state.update_data(card_mode="arch")
+    await state.set_state(WorkoutSG.replace_photo_wait)
+    await _recognize_replace_photo(message, state)
+
+
+@router.message(WorkoutSG.replace_photo_wait, F.photo)
+async def replace_photo_receive(message: Message, state: FSMContext) -> None:
+    if message.from_user is None or not message.photo:
+        return
+    await _recognize_replace_photo(message, state)
+
+
+async def _recognize_replace_photo(message: Message, state: FSMContext) -> None:
+    from io import BytesIO
+
+    from app.services.archive import list_archive_visible
+    from app.services.crew import fix_active_crew
+    from app.services.machine_card import recognize_machine_photo, register_sighting
+
+    buf = BytesIO()
+    await message.bot.download(message.photo[-1], destination=buf)
+    image_bytes = buf.getvalue()
+    if not image_bytes:
+        await message.answer("Не удалось скачать фото. Пришли ещё раз.")
+        return
+
+    data = await state.get_data()
+    mode = _card_mode(data)
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, message.from_user.id, message.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        visible = await list_archive_visible(
+            session,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+            prefer_personal=True,
+        )
+        known = [{"name": a.name, "machine_name": a.machine_name} for a in visible[:40]]
+        uid, ulabel, crew_id = user.id, user.display_name, user.active_crew_id
+
+    wait = await message.answer("Смотрю фото…")
+    draft, err = await recognize_machine_photo(
+        image_bytes=image_bytes,
+        image_mime="image/jpeg",
+        user_id=uid,
+        user_label=ulabel,
+        known_cards=known,
+    )
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    if err or not draft:
+        await message.answer(
+            (err or "Не разобрал фото.")
+            + " Пришли другое фото или выбери из списка.",
+            reply_markup=workout_replace_menu_kb(mode=mode),
+        )
+        await state.set_state(WorkoutSG.pick_replace)
+        return
+    async with SessionLocal() as session:
+        await register_sighting(
+            session, draft=draft, user_id=uid, crew_id=crew_id
+        )
+        await session.commit()
+    await state.update_data(repl_draft=draft.to_fsm(), card_mode=mode)
+    await _offer_matches_or_draft(message, state, edit=False, who=message)
+
+
+@router.message(WorkoutSG.replace_photo_wait)
+async def replace_photo_need_photo(message: Message) -> None:
+    await message.answer("Нужно именно фото тренажёра. Или «Назад» в сообщении выше.")
+
+
+@router.callback_query(F.data == "wo:replnew")
+async def replace_new(callback: CallbackQuery, state: FSMContext) -> None:
+    """Own exercise from scratch: ask for the name first."""
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    mode = _card_mode(data)
+    seed = {
+        "name": "?",
+        "machine_name": None,
+        "muscle_groups": [],
+        "bodyweight": False,
+        "target_sets": 3,
+        "target_reps_min": 8,
+        "target_reps_max": 12,
+        "weight_step": 2.5,
+    }
+    # Back → matches if we came from duplicates screen; else mode menu.
+    back = "wo:rd:matches"
+    if not _is_free_card_mode(mode):
+        src = await _replace_source(callback, state)
+        if src is None:
+            return
+        async with SessionLocal() as session:
+            source = await session.get(TemplateExercise, src[0])
+            from app.data.muscle_groups import parse_muscle_groups
+
+            if source:
+                seed = {
+                    "name": "?",
+                    "machine_name": None,
+                    "muscle_groups": parse_muscle_groups(source.muscle_groups),
+                    "bodyweight": bool(source.bodyweight),
+                    "target_sets": source.target_sets,
+                    "target_reps_min": source.target_reps_min,
+                    "target_reps_max": source.target_reps_max,
+                    "weight_step": source.weight_step,
+                }
+        mid = f"<i>вместо {ui.esc(src[1])} · только на сегодня</i>"
+    elif mode == "arch":
+        mid = "<i>в «Мои упражнения» и сразу в лог</i>"
+    else:
+        mid = "<i>только на сегодня</i>"
+    await state.update_data(repl_draft=seed, repl_field="name", card_mode=mode)
+    await state.set_state(WorkoutSG.replace_edit_field)
+    await safe_edit_text(
+        callback.message,
+        f"➕ {ui.b('Новое упражнение')}\n{mid}\n\n"
+        "Напиши название — потом поправишь тренажёр/мышцы/цель.\n"
+        f"Карточка останется в {ui.b('Мои упражнения')}.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=ui.BTN_BACK, callback_data=back)]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "wo:rd:save")
+async def replace_draft_save(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    from app.services.archive import upsert_archive_for_actor
+    from app.services.crew import fix_active_crew
+    from app.services.machine_card import bind_sighting_archive, resolve_existing_on_save
+
+    data = await state.get_data()
+    draft = _repl_draft(data)
+    if draft is None or draft.name == "?":
+        await callback.answer("Сначала задай название", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        existing_id = await resolve_existing_on_save(
+            session,
+            draft=draft,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+        )
+        if existing_id is not None:
+            arch_id = existing_id
+            await bind_sighting_archive(
+                session,
+                user_id=user.id,
+                name=draft.name,
+                archive_id=arch_id,
+                crew_id=user.active_crew_id,
+            )
+        else:
+            item = await upsert_archive_for_actor(
+                session,
+                draft.name,
+                actor_user_id=user.id,
+                is_superadmin=bool(user.is_admin),
+                target_sets=draft.target_sets,
+                target_reps_min=draft.target_reps_min,
+                target_reps_max=draft.target_reps_max,
+                weight_step=draft.weight_step,
+                machine_name=draft.machine_name,
+                muscle_groups=draft.muscle_groups_json(),
+                bodyweight=draft.bodyweight,
+                overwrite_targets=True,
+                overwrite_machine=True,
+                overwrite_muscle_groups=True,
+                overwrite_bodyweight=True,
+            )
+            await session.flush()
+            arch_id = item.id
+            await bind_sighting_archive(
+                session,
+                user_id=user.id,
+                name=draft.name,
+                archive_id=arch_id,
+                crew_id=user.active_crew_id,
+            )
+        await session.commit()
+    await _apply_replacement(callback, state, arch_id)
+
+
+@router.callback_query(F.data == "wo:rd:show")
+async def replace_draft_show(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    if _repl_draft(await state.get_data()) is None:
+        await callback.answer("Черновик потерян, начни замену заново", show_alert=True)
+        return
+    await _show_repl_draft(callback.message, state, edit=True)
+    await callback.answer()
+
+
+def _matches_from_stored(data: dict) -> list[tuple[int, str]]:
+    matches: list[tuple[int, str]] = []
+    for row in data.get("repl_match_list") or []:
+        try:
+            matches.append((int(row[0]), str(row[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return matches
+
+
+async def _try_back_to_matches(
+    callback: CallbackQuery, state: FSMContext, data: dict
+) -> bool:
+    """If user took a match («Взять…») then Back with empty log → restore «Найдено»."""
+    if callback.message is None:
+        return False
+    if not data.get("repl_return_matches"):
+        return False
+    matches = _matches_from_stored(data)
+    if not matches or _repl_draft(data) is None:
+        return False
+    await state.update_data(
+        free_exercise=None,
+        replace_archive_id=None,
+        exercise_id=None,
+        draft_reps=None,
+        draft_weight=None,
+        logged=[],
+        current_set=1,
+        drop_index=0,
+        repl_return_matches=False,
+        repl_had_matches=True,
+        repl_match_list=[[int(i), str(lab)] for i, lab in matches],
+    )
+    await _render_matches_screen(
+        callback.message, state, matches=matches, edit=True
+    )
+    await callback.answer()
+    return True
+
+
+@router.callback_query(F.data == "wo:rd:matches")
+async def replace_back_to_matches(callback: CallbackQuery, state: FSMContext) -> None:
+    """Back from draft/create → экран «Взять существующее», не меню."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    mode = _card_mode(data)
+    matches = _matches_from_stored(data)
+    if not matches and _repl_draft(data) is not None:
+        draft = _repl_draft(data)
+        assert draft is not None
+        matches = await _repl_matches(
+            callback,
+            name=draft.name,
+            machine_name=draft.machine_name,
+            muscles=draft.muscle_groups,
+        )
+    if matches and _repl_draft(data) is not None:
+        await state.update_data(
+            repl_had_matches=True,
+            repl_match_list=[[int(i), str(lab)] for i, lab in matches],
+        )
+        await _render_matches_screen(
+            callback.message, state, matches=matches, edit=True
+        )
+        await callback.answer()
+        return
+    # Не было экрана дублей — меню режима
+    if mode == "arch":
+        await arch_menu_start(callback, state)
+        return
+    if mode == "add_today":
+        await add_today_start(callback, state)
+        return
+    await replace_start(callback, state)
+
+
+_REPL_FIELD_PROMPTS = {
+    "name": "Новое название:",
+    "mach": "Тренажёр (бренд/тип), или «-» чтобы очистить:",
+    "tgt": "Цель: подходы повторы_мин повторы_макс [шаг_кг]\nПример: 3 8 12 2.5",
+}
+
+
+@router.callback_query(F.data.in_({"wo:rd:name", "wo:rd:mach", "wo:rd:tgt"}))
+async def replace_draft_edit_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.data is None:
+        return
+    if _repl_draft(await state.get_data()) is None:
+        await callback.answer("Черновик потерян, начни замену заново", show_alert=True)
+        return
+    field = callback.data.split(":")[-1]
+    await state.update_data(repl_field=field)
+    await state.set_state(WorkoutSG.replace_edit_field)
+    await callback.message.answer(_REPL_FIELD_PROMPTS[field])
+    await callback.answer()
+
+
+def _parse_repl_targets(text: str) -> tuple[int, int, int, float] | None:
+    parts = text.replace(",", ".").split()
+    try:
+        sets = int(parts[0])
+        rmin = int(parts[1])
+        rmax = int(parts[2]) if len(parts) > 2 else rmin
+        step = float(parts[3]) if len(parts) > 3 else 2.5
+    except (ValueError, IndexError):
+        return None
+    if sets < 1 or rmin < 1 or rmax < rmin or step < 0:
+        return None
+    return sets, rmin, rmax, step
+
+
+@router.message(WorkoutSG.replace_edit_field)
+async def replace_draft_edit_save(message: Message, state: FSMContext) -> None:
+    raw = " ".join((message.text or "").split())
+    data = await state.get_data()
+    field = data.get("repl_field")
+    draft = dict(data.get("repl_draft") or {})
+    if not draft or field not in _REPL_FIELD_PROMPTS:
+        await message.answer("Черновик потерян, начни замену заново.")
+        return
+    if field == "name":
+        if len(raw) < 2:
+            await message.answer("Название хотя бы из 2 символов.")
+            return
+        draft["name"] = raw[:128]
+    elif field == "mach":
+        draft["machine_name"] = None if raw.lower() in {"-", "—", "нет", ""} else raw[:128]
+    else:
+        parsed = _parse_repl_targets(raw)
+        if not parsed:
+            await message.answer("Формат: 3 8 12 2.5")
+            return
+        (
+            draft["target_sets"],
+            draft["target_reps_min"],
+            draft["target_reps_max"],
+            draft["weight_step"],
+        ) = parsed
+    await state.update_data(repl_draft=draft, repl_field=None)
+    if field in {"name", "mach"}:
+        await _offer_matches_or_draft(message, state, edit=False, who=message)
+    else:
+        await _show_repl_draft(message, state, edit=False)
+
+
+@router.callback_query(F.data == "wo:rd:bw")
+async def replace_draft_toggle_bw(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    draft = dict(data.get("repl_draft") or {})
+    if not draft:
+        await callback.answer("Черновик потерян", show_alert=True)
+        return
+    draft["bodyweight"] = not bool(draft.get("bodyweight"))
+    await state.update_data(repl_draft=draft)
+    await _show_repl_draft(callback.message, state, edit=True)
+    await callback.answer("Свой вес" if draft["bodyweight"] else "Внешний вес")
+
+
+async def _render_repl_muscles(message: Message, state: FSMContext, zone_idx: int) -> None:
+    from app.data.muscle_groups import format_muscles_ru
+
+    data = await state.get_data()
+    keys = list((data.get("repl_draft") or {}).get("muscle_groups") or [])
+    await safe_edit_text(
+        message,
+        f"💪 Мышцы: {format_muscles_ru(keys)}\n"
+        "<i>Первая отмеченная = основная.</i>",
+        reply_markup=muscle_groups_kb(
+            selected=keys,
+            zone_idx=zone_idx,
+            callback_prefix="wo:rd:m",
+            back_cb="wo:rd:show",
+        ),
+    )
+
+
+@router.callback_query(F.data == "wo:rd:mus")
+async def replace_draft_muscles(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    await _render_repl_muscles(callback.message, state, 0)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("wo:rd:m:"))
+async def replace_draft_muscles_action(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.data is None:
+        return
+    from app.data.muscle_groups import MUSCLE_KEYS, MUSCLE_ZONES
+
+    parts = callback.data.split(":")
+    action = parts[3]
+    if action == "done":
+        await _show_repl_draft(callback.message, state, edit=True)
+        await callback.answer()
+        return
+    data = await state.get_data()
+    draft = dict(data.get("repl_draft") or {})
+    if not draft:
+        await callback.answer("Черновик потерян", show_alert=True)
+        return
+    arg = int(parts[4])
+    if action == "z":
+        await _render_repl_muscles(callback.message, state, arg)
+        await callback.answer()
+        return
+    key = MUSCLE_KEYS[arg]
+    keys = list(draft.get("muscle_groups") or [])
+    if key in keys:
+        keys.remove(key)
+    else:
+        keys.append(key)
+    draft["muscle_groups"] = keys
+    await state.update_data(repl_draft=draft)
+    zone_idx = next(
+        (i for i, (_, zk) in enumerate(MUSCLE_ZONES) if key in zk),
+        0,
+    )
+    await _render_repl_muscles(callback.message, state, zone_idx)
     await callback.answer()
 
 
@@ -826,7 +2686,8 @@ async def note_start(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.set_state(WorkoutSG.note)
     await callback.message.answer(
-        "Короткая заметка к упражнению (хват, боль, нюанс).\n"
+        "Заметка только на эту тренировку и это упражнение "
+        "(хват, боль, нюанс — не навсегда).\n"
         "Пришли текст или «-» чтобы очистить."
     )
     await callback.answer()
@@ -851,11 +2712,7 @@ async def note_save(message: Message, state: FSMContext) -> None:
             ex = await session.get(TemplateExercise, exercise_id)
             if ex:
                 exercise_name = ex.name
-            ex_state = await _get_state(session, user.id, exercise_id)
-            if ex_state is None:
-                ex_state = UserExerciseState(user_id=user.id, exercise_id=exercise_id)
-                session.add(ex_state)
-            ex_state.note = note_val
+            # Do not write UserExerciseState.note — sticky across days; log is enough
         await log_exercise_note(
             session,
             user_id=user.id,
@@ -964,6 +2821,7 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
         machine_name = await _resolve_machine(
             session, name=name, exercise=exercise, data=data
         )
+        pair_key = getattr(exercise, "superset_pair_key", None)
         target = (
             f"{exercise.target_sets}×{exercise.target_reps_min}-{exercise.target_reps_max}"
         )
@@ -1013,6 +2871,13 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
     }
     if machine_name:
         live["machine_name"] = machine_name
+    if pair_key:
+        live["superset_pair_key"] = pair_key
+    if is_bodyweight(exercise):
+        live["bodyweight"] = True
+        live["bw"] = True
+        # Keep draft at 0 so AI / FSM stay in reps-only mode
+        live["draft_weight"] = 0
     # Prefer FSM blob; else load from DB so live_set sees card advice (anti-dup)
     week_plan = data.get("week_plan")
     if not week_plan and isinstance(ex_id, int):
@@ -1049,6 +2914,94 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
             fsm_state=state,
         )
     )
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:aslast")
+async def as_last_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    parts = data.get("last_parts") or []
+    pattern = data.get("last_pattern_text") or ""
+    if not parts:
+        await callback.answer("Нет прошлого лога", show_alert=True)
+        return
+    date_s = data.get("last_pattern_date") or ""
+    await callback.message.edit_text(
+        f"{ui.ICO_LAST} Повторить как {date_s or 'в прошлый раз'}?\n\n"
+        f"{ui.b(pattern or format_logged_parts(parts))}\n\n"
+        "Запишу все подходы сразу — останется выбрать сложность.",
+        reply_markup=as_last_confirm_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:aslast:back")
+async def as_last_back(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        ex_state = None
+        if data.get("exercise_id"):
+            ex_state = await _get_state(session, user.id, data["exercise_id"])
+        kb = await _weight_kb_from_data(exercise, ex_state, data)
+        name = exercise.name if exercise else "Упражнение"
+        target = (
+            f"{exercise.target_sets}×{exercise.target_reps_min}-{exercise.target_reps_max}"
+            if exercise
+            else ""
+        )
+    hint = ""
+    if data.get("last_pattern_text"):
+        hint = (
+            f"\n{ui.ICO_LAST} Прошлый раз"
+            f" ({data.get('last_pattern_date') or ''}): {data['last_pattern_text']}"
+        )
+    await callback.message.edit_text(
+        f"{_ex_title(name, data)}\n{ui.label_target(target)}{hint}"
+        f"{rest_line(data)}\n\n{_set_prompt(data)}\nВыбери вес или напиши число:",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:aslast:ok")
+async def as_last_ok(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    parts = list(data.get("last_parts") or [])
+    if not parts:
+        await callback.answer("Нет прошлого лога", show_alert=True)
+        return
+    logged = [
+        {
+            "set_number": int(p.get("set_number") or (i + 1)),
+            "drop_index": int(p.get("drop_index") or 0),
+            "weight": float(p.get("weight") or 0),
+            "reps": int(p.get("reps") or 0),
+            "rpe": None,
+        }
+        for i, p in enumerate(parts)
+    ]
+    await state.update_data(
+        logged=logged,
+        current_set=_unique_set_count(logged),
+        drop_index=0,
+        last_action_at=touch_action_iso(),
+    )
+    await state.set_state(WorkoutSG.difficulty)
+    await callback.message.edit_text(
+        f"{ui.ICO_LAST} Как в прошлый раз:\n{format_logged_parts(logged)}\n\n"
+        "Как в целом прошло упражнение?",
+        reply_markup=difficulty_kb(),
+    )
+    await callback.answer()
 
 
 @router.callback_query(WorkoutSG.weight, F.data.startswith("wo:w:"))
@@ -1263,7 +3216,11 @@ async def _append_reps_and_continue(
 
     if log_level == LogLevel.detailed:
         await state.set_state(WorkoutSG.set_rpe)
-        text = f"RPE этого подхода (1–10):\n{format_logged_parts(logged)}"
+        text = (
+            f"RPE этого подхода (1–10):\n"
+            f"<i>1 — почти без усилия · 10 — отказ</i>\n"
+            f"{format_logged_parts(logged)}"
+        )
         if edit:
             await target.edit_text(text, reply_markup=rpe_kb())
         else:
@@ -1281,12 +3238,21 @@ async def _show_after_set(target: Message, state: FSMContext, *, edit: bool = Fa
         exercise = await resolve_exercise(session, data)
         target_sets = exercise.target_sets if exercise else 3
         name = exercise.name if exercise else "Упражнение"
+        grip_label, grip_cb = await _resolve_grip_switch(session, data)
 
+    pair_hint = ""
+    if grip_label and grip_cb:
+        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
     text = (
         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
-        f"{rest_line(data)}\n\nЧто дальше?"
+        f"{rest_line(data)}{pair_hint}\n\nЧто дальше?"
     )
-    kb = await _after_set_kb(target_sets, _unique_set_count(logged))
+    kb = await _after_set_kb(
+        target_sets,
+        _unique_set_count(logged),
+        grip_switch_label=grip_label,
+        grip_switch_cb=grip_cb,
+    )
     if edit:
         await target.edit_text(text, reply_markup=kb)
     else:
@@ -1310,11 +3276,28 @@ async def pick_set_rpe(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+@router.callback_query(WorkoutSG.after_set, F.data.startswith("wo:grip:"))
+async def switch_superset_grip(callback: CallbackQuery, state: FSMContext) -> None:
+    """Flush current logged sets and jump to the paired exercise."""
+    if callback.data is None or callback.message is None or callback.from_user is None:
+        return
+    partner_id = int(callback.data.split(":")[-1])
+    await _flush_logged_and_open_partner(callback, state, partner_id)
+
+
 @router.callback_query(WorkoutSG.after_set, F.data == "wo:more")
 async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
         return
     data = await state.get_data()
+    # Old keyboards may still show «Ещё подход» on a pair — redirect to partner
+    async with SessionLocal() as session:
+        _label, grip_cb = await _resolve_grip_switch(session, data)
+    if grip_cb:
+        partner_id = int(grip_cb.rsplit(":", 1)[-1])
+        await _flush_logged_and_open_partner(callback, state, partner_id)
+        return
+
     logged = data.get("logged") or []
     max_logged = max((int(p["set_number"]) for p in logged), default=0)
     cur = int(data.get("current_set") or 0)
@@ -1366,7 +3349,6 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
         set_number=next_no,
         drop_index=0,
     )
-    await state.set_state(WorkoutSG.weight)
     data = await state.get_data()
 
     async with SessionLocal() as session:
@@ -1377,16 +3359,266 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
         ex_state = None
         if data.get("exercise_id"):
             ex_state = await _get_state(session, user.id, data["exercise_id"])
-        kb = await _weight_kb_from_data(exercise, ex_state, data)
+        last_reps = ex_state.last_reps if ex_state else None
+        if is_bodyweight(exercise):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(exercise, data, last_reps)
+        else:
+            await state.set_state(WorkoutSG.weight)
+            data = await state.get_data()
+            kb = await _weight_kb_from_data(exercise, ex_state, data)
 
     plan_bit = f"\n\n{plan_html}" if plan_html else ""
-    await callback.message.edit_text(
-        f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{plan_bit}\n\n{_set_prompt(data)}"
-        f"{rest_line(data)}\nВыбери вес или напиши число:",
-        reply_markup=kb,
-    )
+    if is_bodyweight(exercise):
+        await callback.message.edit_text(
+            f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{plan_bit}\n\n"
+            f"{_bw_load_line(data)}{rest_line(data)}\n"
+            "Сколько повторений? (или напиши число)",
+            reply_markup=kb,
+        )
+    else:
+        await callback.message.edit_text(
+            f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{plan_bit}\n\n"
+            f"{_set_prompt(data)}{rest_line(data)}\nВыбери вес или напиши число:",
+            reply_markup=kb,
+        )
     await callback.answer()
 
+
+async def _flush_logged_and_open_partner(
+    callback: CallbackQuery,
+    state: FSMContext,
+    partner_id: int,
+) -> None:
+    """Flush FSM logged sets (Difficulty.normal) and open the grip partner card."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    logged = list(data.get("logged") or [])
+    if not logged:
+        await callback.answer("Сначала запиши хотя бы один подход", show_alert=True)
+        return
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        exercise = await resolve_exercise(session, data)
+        ws = await session.get(WorkoutSession, data.get("session_id"))
+        partner = await session.get(TemplateExercise, partner_id)
+        if not ws or not isinstance(exercise, TemplateExercise) or not partner:
+            await callback.answer("Сессия потеряна", show_alert=True)
+            return
+        from app.services.forearm_superset_migrate import find_superset_partner
+
+        expected = await find_superset_partner(session, exercise)
+        if not expected or expected.id != partner.id:
+            await callback.answer("Пара суперсета не найдена", show_alert=True)
+            return
+
+        difficulty = Difficulty.normal
+        ex_id = exercise.id
+        for part in logged:
+            r = int(part["reps"])
+            w = float(part["weight"])
+            session.add(
+                SessionSet(
+                    session_id=ws.id,
+                    exercise_id=ex_id,
+                    exercise_name=exercise.name,
+                    reps=r,
+                    weight=w,
+                    sets_count=1,
+                    difficulty=difficulty,
+                    volume=max(r, 1) * w,
+                    set_number=int(part["set_number"]),
+                    drop_index=int(part["drop_index"]),
+                    rpe_1_10=part.get("rpe"),
+                    planned_kg=part.get("planned_kg"),
+                    planned_reps=part.get("planned_reps"),
+                    planned_rpe=part.get("planned_rpe"),
+                    plan_source=part.get("plan_source"),
+                )
+            )
+
+        mains = [p for p in logged if int(p["drop_index"]) == 0]
+        work = mains[-1] if mains else logged[-1]
+        weight = float(work["weight"])
+        reps = int(work["reps"])
+        sets_count = _unique_set_count(logged)
+        if ex_id:
+            db_rows = (
+                await session.execute(
+                    select(SessionSet.set_number).where(
+                        SessionSet.session_id == ws.id,
+                        SessionSet.exercise_id == ex_id,
+                        SessionSet.set_number > 0,
+                    )
+                )
+            ).all()
+            db_nums = {int(r[0]) for r in db_rows}
+            fsm_nums = {int(p["set_number"]) for p in logged}
+            sets_count = len(db_nums | fsm_nums) or sets_count
+            ex_state = await _get_state(session, user.id, ex_id)
+            if ex_state is None:
+                ex_state = UserExerciseState(user_id=user.id, exercise_id=ex_id)
+                session.add(ex_state)
+            suggested, _note = suggest_next_weight(
+                phase=user.phase,
+                exercise=exercise,
+                weight=weight,
+                reps=reps,
+                sets_count=sets_count,
+                difficulty=difficulty,
+                state=ex_state,
+            )
+            ex_state.working_weight = weight
+            ex_state.suggested_weight = suggested
+            ex_state.last_reps = reps if reps > 0 else None
+            ex_state.last_sets = sets_count
+            ex_state.last_difficulty = difficulty
+            ex_state.note = None
+
+        await session.commit()
+
+        from_name = exercise.name
+        await log_action(
+            user.id,
+            "workout.sets",
+            detail=(
+                f"{from_name} → {partner.name}: "
+                f"{format_logged_parts(logged)} (суперсет)"
+            )[:500],
+            entity_type="session",
+            entity_id=ws.id,
+        )
+
+        ex_state_p = await _get_state(session, user.id, partner.id)
+        suggested_p = None
+        working_p = None
+        if ex_state_p:
+            suggested_p = ex_state_p.suggested_weight or ex_state_p.working_weight
+            working_p = ex_state_p.working_weight
+        num_rows = (
+            await session.execute(
+                select(SessionSet.set_number).where(
+                    SessionSet.session_id == ws.id,
+                    SessionSet.exercise_id == partner.id,
+                    SessionSet.set_number > 0,
+                )
+            )
+        ).all()
+        existing_nums = [int(r[0]) for r in num_rows]
+        next_set = max(existing_nums) + 1 if existing_nums else 1
+        machine_name = await _resolve_machine(
+            session, name=partner.name, exercise=partner
+        )
+        target = (
+            f"{partner.target_sets}×{partner.target_reps_min}-{partner.target_reps_max}"
+        )
+        pr = await exercise_personal_records(
+            session,
+            user.id,
+            exercise_id=partner.id,
+            exercise_name=partner.name,
+        )
+        partner_name = partner.name
+        user_id = user.id
+        # After commit ws.sets is expired — query partner log explicitly
+        partner_set_rows = list(
+            (
+                await session.execute(
+                    select(SessionSet)
+                    .where(
+                        SessionSet.session_id == ws.id,
+                        SessionSet.exercise_id == partner.id,
+                    )
+                    .order_by(
+                        SessionSet.set_number.asc(),
+                        SessionSet.drop_index.asc(),
+                        SessionSet.id.asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        partner_log = format_session_exercise(partner_set_rows)
+        now_line = f"\n{ui.label_now(partner_log)}" if partner_log else ""
+
+    await state.update_data(
+        exercise_id=partner_id,
+        free_exercise=None,
+        draft_reps=None,
+        logged=[],
+        current_set=next_set,
+        drop_index=0,
+        last_action_at=touch_action_iso(),
+        machine_name=machine_name,
+        live_suggest=None,
+    )
+    loaded = await _load_presets_into_state(
+        state,
+        user_id=user_id,
+        exercise_id=partner_id,
+        exercise_name=partner_name,
+        suggested=suggested_p,
+        working=working_p,
+        set_number=next_set,
+        drop_index=0,
+    )
+    plan_html = await _apply_week_plan_to_state(
+        state,
+        user_id=user_id,
+        exercise_id=partner_id,
+        set_number=next_set,
+        drop_index=0,
+    )
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        partner = await session.get(TemplateExercise, partner_id)
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        ex_state_p = await _get_state(session, user.id, partner_id)
+        last_reps = ex_state_p.last_reps if ex_state_p else None
+        if is_bodyweight(partner):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(partner, data, last_reps)
+        else:
+            await state.set_state(WorkoutSG.weight)
+            data = await state.get_data()
+            kb = await _weight_kb_from_data(partner, None, data)
+
+    flush_note = f"{ui.ICO_DONE} {ui.b(from_name)}: {format_logged_parts(logged)}"
+    extra = now_line
+    pr_line = format_pr_line(pr)
+    if pr_line:
+        extra += f"\n{ui.label_pr(pr_line)}"
+    if plan_html:
+        extra += f"\n\n{plan_html}"
+    if is_bodyweight(partner):
+        await callback.message.edit_text(
+            f"{flush_note}\n\n"
+            f"{_ex_title(partner_name, data)}\n{ui.label_target(target)}"
+            f"{loaded.get('hint') or ''}{extra}"
+            f"{rest_line(data)}\n\n{_bw_load_line(data)}\n"
+            "Сколько повторений? (или напиши число)",
+            reply_markup=kb,
+        )
+    else:
+        await callback.message.edit_text(
+            f"{flush_note}\n\n"
+            f"{_ex_title(partner_name, data)}\n{ui.label_target(target)}"
+            f"{loaded.get('hint') or ''}{extra}"
+            f"{rest_line(data)}\n\n{_set_prompt(data)}\nВыбери вес или напиши число:",
+            reply_markup=kb,
+        )
+    await callback.answer("Следующий хват")
 
 @router.callback_query(WorkoutSG.after_set, F.data == "wo:drop")
 async def drop_set(callback: CallbackQuery, state: FSMContext) -> None:
@@ -1446,7 +3678,6 @@ async def drop_set(callback: CallbackQuery, state: FSMContext) -> None:
         fallback_reps=fallback_reps,
         prefer_session=True,
     )
-    await state.set_state(WorkoutSG.weight)
     data = await state.get_data()
 
     async with SessionLocal() as session:
@@ -1457,13 +3688,28 @@ async def drop_set(callback: CallbackQuery, state: FSMContext) -> None:
         ex_state = None
         if data.get("exercise_id"):
             ex_state = await _get_state(session, user.id, data["exercise_id"])
-        kb = await _weight_kb_from_data(exercise, ex_state, data)
-
-    await callback.message.edit_text(
-        f"{_ex_title(name, data)}\n{format_logged_parts(logged)}\n\n{_set_prompt(data)}"
-        f"{rest_line(data)}\nДроп — выбери вес или напиши число:",
-        reply_markup=kb,
-    )
+        last_reps = ex_state.last_reps if ex_state else None
+        if is_bodyweight(exercise):
+            await state.update_data(draft_weight=0.0)
+            await state.set_state(WorkoutSG.reps)
+            data = await state.get_data()
+            kb = await _reps_kb_from_data(exercise, data, last_reps)
+            await callback.message.edit_text(
+                f"{_ex_title(name, data)}\n{format_logged_parts(logged)}\n\n"
+                f"{_bw_load_line(data)}{rest_line(data)}\n"
+                "Дроп — сколько повторений? (или напиши число)",
+                reply_markup=kb,
+            )
+        else:
+            await state.set_state(WorkoutSG.weight)
+            data = await state.get_data()
+            kb = await _weight_kb_from_data(exercise, ex_state, data)
+            await callback.message.edit_text(
+                f"{_ex_title(name, data)}\n{format_logged_parts(logged)}\n\n"
+                f"{_set_prompt(data)}{rest_line(data)}\n"
+                "Дроп — выбери вес или напиши число:",
+                reply_markup=kb,
+            )
     await callback.answer()
 
 
@@ -1485,7 +3731,6 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
         last_action_at=touch_action_iso(),
     )
     if not logged:
-        await state.set_state(WorkoutSG.weight)
         async with SessionLocal() as session:
             exercise = await resolve_exercise(session, data)
             user = await get_or_create_user(
@@ -1494,12 +3739,27 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
             ex_state = None
             if data.get("exercise_id"):
                 ex_state = await _get_state(session, user.id, data["exercise_id"])
+            last_reps = ex_state.last_reps if ex_state else None
             data = await state.get_data()
-            kb = await _weight_kb_from_data(exercise, ex_state, data, float(last["weight"]))
-        await callback.message.edit_text(
-            f"{_ex_title(exercise.name, data, exercise)}\n{_set_prompt(data)}{rest_line(data)}\nВыбери вес или напиши число:",
-            reply_markup=kb,
-        )
+            if is_bodyweight(exercise):
+                await state.update_data(draft_weight=0.0)
+                await state.set_state(WorkoutSG.reps)
+                data = await state.get_data()
+                kb = await _reps_kb_from_data(exercise, data, last_reps)
+                await callback.message.edit_text(
+                    _reps_screen_text(exercise, data),
+                    reply_markup=kb,
+                )
+            else:
+                await state.set_state(WorkoutSG.weight)
+                kb = await _weight_kb_from_data(
+                    exercise, ex_state, data, float(last["weight"])
+                )
+                await callback.message.edit_text(
+                    f"{_ex_title(exercise.name, data, exercise)}\n"
+                    f"{_set_prompt(data)}{rest_line(data)}\nВыбери вес или напиши число:",
+                    reply_markup=kb,
+                )
         await callback.answer("Отменил")
         return
 
@@ -1508,10 +3768,20 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
         exercise = await resolve_exercise(session, data)
         target_sets = exercise.target_sets if exercise else 3
         name = exercise.name if exercise else "Упражнение"
+        grip_label, grip_cb = await _resolve_grip_switch(session, data)
     data = await state.get_data()
+    pair_hint = ""
+    if grip_label and grip_cb:
+        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
     await callback.message.edit_text(
-        f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{rest_line(data)}\n\nЧто дальше?",
-        reply_markup=await _after_set_kb(target_sets, _unique_set_count(logged)),
+        f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
+        f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
+        reply_markup=await _after_set_kb(
+            target_sets,
+            _unique_set_count(logged),
+            grip_switch_label=grip_label,
+            grip_switch_cb=grip_cb,
+        ),
     )
     await callback.answer("Отменил")
 
@@ -1598,7 +3868,15 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
                     plan_source=part.get("plan_source"),
                 )
             )
-        await upsert_archive(session, exercise.name, overwrite_targets=False)
+
+        slot_id = data.get("replace_slot_id")
+        if slot_id and not ex_id:
+            set_session_replacement(
+                ws,
+                original_exercise_id=int(slot_id),
+                name=exercise.name,
+                archive_id=data.get("replace_archive_id"),
+            )
 
         suggested = weight
         note = "без автопрогрессии"
@@ -1625,6 +3903,8 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
             ex_state.last_reps = reps if reps > 0 else None
             ex_state.last_sets = sets_count
             ex_state.last_difficulty = difficulty
+            # Session note lives in ExerciseNoteLog; never keep sticky state.note
+            ex_state.note = None
 
         await session.commit()
 
@@ -1647,7 +3927,26 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
             parts=logged,
             target_reps=target_reps,
         )
-        level_text = format_level_feedback(level_res)
+        std = await get_standard(session, exercise.name)
+        before_parts = await best_parts_before_session(
+            session,
+            user.id,
+            exercise.name,
+            exclude_session_id=ws.id,
+        )
+        before_res = None
+        if before_parts:
+            before_res = evaluate_level(
+                exercise_name=exercise.name,
+                std=std,
+                parts=before_parts,
+                body_weight=user.body_weight,
+                sex=user.sex,
+                target_reps=target_reps,
+            )
+        level_text = format_level_delta_block(
+            before_res, level_res, std=std, sex=user.sex
+        )
 
         result = await session.execute(
             select(WorkoutSession)
@@ -1665,10 +3964,29 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
             f"Следующий вес: {suggested:g} кг ({note})\n\n"
             f"{level_text}"
         )
+        # Instant PR cue for this exercise
+        try:
+            max_w = max((float(p.get("weight") or 0) for p in logged), default=0.0)
+            if max_w > 0 and before_parts:
+                prev_max = max((float(p.get("weight") or 0) for p in before_parts), default=0.0)
+                if max_w > prev_max + 1e-6:
+                    summary = (
+                        f"{ui.ICO_PR} PR · {exercise.name}: {max_w:g} кг "
+                        f"(было {prev_max:g})\n\n{summary}"
+                    )
+            elif max_w > 0 and not before_parts:
+                summary = f"{ui.ICO_PR} PR · {exercise.name}: {max_w:g} кг (первый)\n\n{summary}"
+        except Exception:
+            pass
 
         await state.update_data(
             exercise_id=None,
             free_exercise=None,
+            replace_slot_id=None,
+            replace_slot_name=None,
+            replace_archive_id=None,
+            replace_source_id=None,
+            replace_source_name=None,
             draft_weight=None,
             draft_reps=None,
             logged=[],
@@ -1693,14 +4011,16 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
                 prefix=summary,
             )
         else:
-            items = await list_archive(session)
-            await state.set_state(WorkoutSG.pick_archive)
             await state.update_data(session_id=ws.id, free_session=True)
-            await callback.message.edit_text(
-                summary + "\n\nДобавь ещё из архива или закончи тренировку.",
-                reply_markup=workout_archive_kb(items),
+            await _show_free_session_map(
+                callback.message,
+                state,
+                user_id=user.id,
+                ws=ws,
+                prefix=summary,
+                archive_open=False,
+                archive_page=0,
             )
-            # Also need finish on archive screen - add finish to archive kb when in session
     await callback.answer("Сохранено")
 
 
@@ -1733,25 +4053,14 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
             if data.get("exercise_id"):
                 ex_state = await _get_state(session, user.id, data["exercise_id"])
             last_reps = ex_state.last_reps if ex_state else None
+        data = await state.get_data()
         await callback.message.edit_text(
-            f"{_ex_title(exercise.name, data, exercise)}\n{_set_prompt(data)}\n"
-            f"Вес: {float(data.get('draft_weight') or 20):g} кг"
-            f"{rest_line(data)}\nСколько повторений? (или напиши число)",
+            _reps_screen_text(exercise, data),
             reply_markup=await _reps_kb_from_data(exercise, data, last_reps),
         )
     elif current == WorkoutSG.difficulty.state:
-        await state.set_state(WorkoutSG.after_set)
-        async with SessionLocal() as session:
-            exercise = await resolve_exercise(session, data)
-            target_sets = exercise.target_sets if exercise else 3
-            name = exercise.name if exercise else "Упражнение"
-        logged = data.get("logged") or []
-        await callback.message.edit_text(
-            f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{rest_line(data)}\n\nЧто дальше?",
-            reply_markup=await _after_set_kb(target_sets, _unique_set_count(logged)),
-        )
+        await _show_after_set(callback.message, state, edit=True)
     elif current in {WorkoutSG.reps.state, WorkoutSG.custom_reps.state}:
-        await state.set_state(WorkoutSG.weight)
         async with SessionLocal() as session:
             exercise = await resolve_exercise(session, data)
             user = await get_or_create_user(
@@ -1760,14 +4069,48 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
             ex_state = None
             if data.get("exercise_id"):
                 ex_state = await _get_state(session, user.id, data["exercise_id"])
-            kb = await _weight_kb_from_data(
-                exercise, ex_state, data, float(data.get("draft_weight") or 20)
-            )
-        await callback.message.edit_text(
-            f"{_ex_title(exercise.name, data, exercise)}\n{_set_prompt(data)}{rest_line(data)}\nВыбери вес или напиши число:",
-            reply_markup=kb,
-        )
-    elif current in {WorkoutSG.weight.state, WorkoutSG.custom_weight.state, WorkoutSG.after_set.state}:
+            if is_bodyweight(exercise):
+                # BW has no weight screen — back goes to map / after_set
+                logged = data.get("logged") or []
+                if logged:
+                    await state.set_state(WorkoutSG.after_set)
+                    target_sets = exercise.target_sets if exercise else 3
+                    name = exercise.name if exercise else "Упражнение"
+                    grip_label, grip_cb = await _resolve_grip_switch(session, data)
+                    pair_hint = ""
+                    if grip_label and grip_cb:
+                        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+                    await callback.message.edit_text(
+                        f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
+                        f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
+                        reply_markup=await _after_set_kb(
+                            target_sets,
+                            _unique_set_count(logged),
+                            grip_switch_label=grip_label,
+                            grip_switch_cb=grip_cb,
+                        ),
+                    )
+                    await callback.answer()
+                    return
+                # Fall through to session map below by treating as weight back
+                current = WorkoutSG.weight.state
+            else:
+                await state.set_state(WorkoutSG.weight)
+                kb = await _weight_kb_from_data(
+                    exercise, ex_state, data, float(data.get("draft_weight") or 20)
+                )
+                await callback.message.edit_text(
+                    f"{_ex_title(exercise.name, data, exercise)}\n"
+                    f"{_set_prompt(data)}{rest_line(data)}\nВыбери вес или напиши число:",
+                    reply_markup=kb,
+                )
+                await callback.answer()
+                return
+        # BW with empty log: fall through to session map
+        current = WorkoutSG.weight.state
+        data = await state.get_data()
+
+    if current in {WorkoutSG.weight.state, WorkoutSG.custom_weight.state, WorkoutSG.after_set.state}:
         logged = data.get("logged") or []
         if logged and current != WorkoutSG.after_set.state:
             await state.set_state(WorkoutSG.after_set)
@@ -1775,11 +4118,24 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                 exercise = await resolve_exercise(session, data)
                 target_sets = exercise.target_sets if exercise else 3
                 name = exercise.name if exercise else "Упражнение"
+                grip_label, grip_cb = await _resolve_grip_switch(session, data)
+            pair_hint = ""
+            if grip_label and grip_cb:
+                pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
             await callback.message.edit_text(
-                f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{rest_line(data)}\n\nЧто дальше?",
-                reply_markup=await _after_set_kb(target_sets, _unique_set_count(logged)),
+                f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
+                f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
+                reply_markup=await _after_set_kb(
+                    target_sets,
+                    _unique_set_count(logged),
+                    grip_switch_label=grip_label,
+                    grip_switch_cb=grip_cb,
+                ),
             )
             await callback.answer()
+            return
+        # Empty log on weight screen: if came from «Найдено» matches — back there
+        if await _try_back_to_matches(callback, state, data):
             return
         async with SessionLocal() as session:
             user = await get_or_create_user(
@@ -1800,12 +4156,21 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                     template=template,
                     ws=ws,
                 )
+            elif ws and (ws.sets or []):
+                await _show_free_session_map(
+                    callback.message,
+                    state,
+                    user_id=user.id,
+                    ws=ws,
+                    archive_open=False,
+                )
             else:
-                items = await list_archive(session)
+                items = await _visible_archive(session, user)
                 await state.set_state(WorkoutSG.pick_archive)
+                back = "wo:mode:back" if data.get("build_day") else "wo:mode:other"
                 await callback.message.edit_text(
                     "Свободная сессия — упражнение из архива:",
-                    reply_markup=workout_archive_kb(items),
+                    reply_markup=workout_archive_kb(items, back_cb=back),
                 )
     await callback.answer()
 
@@ -1930,6 +4295,47 @@ async def _finalize_finished_session(callback: CallbackQuery, state: FSMContext)
             ws.pain_1_5 = int(data["checkin_pain"])
         await session.commit()
         text = await build_personal_retrospective(session, ws)
+        build_day_notice: str | None = None
+        # Ensure PR block even if retrospective path skipped (reload sets)
+        try:
+            from app.services.pr_alerts import detect_session_prs, format_pr_block
+
+            pr_lines = await detect_session_prs(
+                session, user_id=user.id, current=ws
+            )
+            pr_block = format_pr_block(pr_lines)
+            if pr_block and pr_block not in text:
+                text = f"{text}\n\n{pr_block}"
+        except Exception:
+            pass
+
+        is_build_day = (ws.notes == "build-day") or bool(data.get("build_day"))
+        if is_build_day and (ws.sets or []):
+            try:
+                settings = get_settings()
+                weekday = datetime.now(ZoneInfo(settings.timezone)).weekday()
+                # Reload sets for ordered names
+                result2 = await session.execute(
+                    select(WorkoutSession)
+                    .where(WorkoutSession.id == ws.id)
+                    .options(selectinload(WorkoutSession.sets))
+                )
+                ws_fresh = result2.scalar_one()
+                build_result = await create_day_template_from_session(
+                    session,
+                    user=user,
+                    ws=ws_fresh,
+                    weekday=weekday,
+                )
+                await session.commit()
+                build_day_notice = format_build_day_notice(build_result)
+            except Exception:
+                import logging
+
+                logging.getLogger("gymflex.workout").exception(
+                    "build-day template create failed session=%s", ws.id
+                )
+
         show_admin = can_open_admin(user)
         db_user_id = user.id
         finished_session_id = ws.id
@@ -1947,9 +4353,15 @@ async def _finalize_finished_session(callback: CallbackQuery, state: FSMContext)
     )
     await state.clear()
     await callback.message.edit_text(text)
+    done_tail = (
+        f"{ui.ICO_DONE} Готово. Сводка уйдёт в общий чат вечером.\n"
+        f"Разбор сессии — в {ui.BTN_PROFILE} → ИИ или напиши вопрос тренеру."
+    )
+    if build_day_notice:
+        done_tail = f"{build_day_notice}\n\n{done_tail}"
     await callback.message.answer(
-        f"{ui.ICO_DONE} Готово. Сводка уйдёт в общий чат вечером.",
-        reply_markup=main_menu(show_admin=show_admin),
+        done_tail,
+        reply_markup=main_menu(user=user),
     )
     # Optional LLM session feedback — only if there is something to review
     try:
@@ -1978,25 +4390,44 @@ async def workout_back_to_map(callback: CallbackQuery, state: FSMContext) -> Non
     data = await state.get_data()
     session_id = data.get("session_id")
     template_id = data.get("template_id")
-    if not session_id or not template_id:
+    if not session_id:
         await callback.answer("Нет активной тренировки", show_alert=True)
         return
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
-        ws = await session.get(WorkoutSession, session_id)
-        template = await load_template_with_exercises(session, template_id)
-        if not ws or not template or ws.status != SessionStatus.active:
+        result = await session.execute(
+            select(WorkoutSession)
+            .where(WorkoutSession.id == session_id)
+            .options(selectinload(WorkoutSession.sets))
+        )
+        ws = result.scalar_one_or_none()
+        if not ws or ws.status != SessionStatus.active:
             await callback.answer("Сессия не найдена", show_alert=True)
             return
-        await _show_session_map(
-            callback.message,
-            state,
-            user_id=user.id,
-            template=template,
-            ws=ws,
-        )
+        if template_id:
+            template = await load_template_with_exercises(session, template_id)
+            if not template:
+                await callback.answer("Сессия не найдена", show_alert=True)
+                return
+            await _show_session_map(
+                callback.message,
+                state,
+                user_id=user.id,
+                template=template,
+                ws=ws,
+            )
+        elif ws.sets:
+            await _show_free_session_map(
+                callback.message,
+                state,
+                user_id=user.id,
+                ws=ws,
+            )
+        else:
+            await callback.answer("Нет активной тренировки", show_alert=True)
+            return
     await callback.answer()
 
 
@@ -2009,10 +4440,15 @@ async def reset_workout_ask(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("Нет активной тренировки", show_alert=True)
         return
     await callback.message.edit_text(
-        f"{ui.BTN_RESET_WORKOUT}\n\n"
-        "Удалятся все подходы этой сессии. Прогресс станет 0.\n"
-        "Шаблон и сама сессия останутся — можно логировать заново.\n"
-        "Автовеса пересчитаются из оставшихся завершённых тренировок.",
+        ui.confirm_screen(
+            title=ui.BTN_RESET_WORKOUT,
+            lines=[
+                "Удалятся все подходы этой сессии.",
+                "Прогресс станет 0.",
+                "Шаблон и сессия останутся — можно логировать заново.",
+                "Автовеса пересчитаются из завершённых тренировок.",
+            ],
+        ),
         reply_markup=workout_reset_confirm_kb(),
     )
     await callback.answer()
@@ -2058,6 +4494,7 @@ async def reset_workout_ok(callback: CallbackQuery, state: FSMContext) -> None:
         notes_del = await session.execute(
             delete(ExerciseNoteLog).where(ExerciseNoteLog.session_id == session_id)
         )
+        ws.replacements_json = None
         await session.flush()
         await rebuild_user_exercise_states(session, user.id, ex_ids)
         await session.commit()
@@ -2100,7 +4537,7 @@ async def reset_workout_ok(callback: CallbackQuery, state: FSMContext) -> None:
                 await callback.answer("Сброшено")
                 return
 
-        items = await list_archive(session)
+        items = await _visible_archive(session, user)
         await state.set_state(WorkoutSG.pick_archive)
         await callback.message.edit_text(
             f"Тренировка сброшена (подходов: {deleted_sets}).\n"
@@ -2160,6 +4597,6 @@ async def cancel_workout(callback: CallbackQuery, state: FSMContext) -> None:
         show_admin = can_open_admin(user)
     await state.clear()
     await callback.message.edit_text(f"{ui.BTN_CANCEL} Тренировка отменена.")
-    await callback.message.answer("Меню:", reply_markup=main_menu(show_admin=show_admin))
+    await callback.message.answer("Меню:", reply_markup=main_menu(user=user))
     await callback.answer()
 

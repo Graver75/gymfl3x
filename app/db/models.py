@@ -44,10 +44,21 @@ class SessionStatus(str, enum.Enum):
     skipped = "skipped"
 
 
+class TennisMatchStatus(str, enum.Enum):
+    active = "active"
+    finished = "finished"
+    cancelled = "cancelled"
+
+
 class LogLevel(str, enum.Enum):
     minimal = "minimal"
     standard = "standard"
     detailed = "detailed"
+
+
+class CrewKind(str, enum.Enum):
+    group = "group"
+    solo = "solo"
 
 
 class User(Base):
@@ -81,6 +92,9 @@ class User(Base):
     ai_session_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     ai_week_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     ai_dest: Mapped[str] = mapped_column(String(16), default="both")  # dm | group | both
+    active_crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     exercise_states: Mapped[list[UserExerciseState]] = relationship(back_populates="user")
@@ -88,6 +102,62 @@ class User(Base):
     body_weight_logs: Mapped[list[BodyWeightLog]] = relationship(back_populates="user")
     note_logs: Mapped[list[ExerciseNoteLog]] = relationship(back_populates="user")
     nn_dialog_messages: Mapped[list["NnDialogMessage"]] = relationship(back_populates="user")
+    nn_coach_memories: Mapped[list["NnCoachMemory"]] = relationship(back_populates="user")
+    active_crew: Mapped["Crew | None"] = relationship(foreign_keys=[active_crew_id])
+
+
+class Crew(Base):
+    """One crew per GroupChat (kind=group) or one per solo athlete."""
+
+    __tablename__ = "crews"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), default="Тусовка")
+    kind: Mapped[CrewKind] = mapped_column(
+        Enum(CrewKind), default=CrewKind.group, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    members: Mapped[list["CrewMember"]] = relationship(
+        back_populates="crew", cascade="all, delete-orphan"
+    )
+    chats: Mapped[list["CrewChat"]] = relationship(
+        back_populates="crew", cascade="all, delete-orphan"
+    )
+
+
+class CrewChat(Base):
+    __tablename__ = "crew_chats"
+    __table_args__ = (UniqueConstraint("group_chat_id", name="uq_crew_chat_group"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), index=True
+    )
+    group_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("group_chat.id", ondelete="CASCADE"), index=True
+    )
+
+    crew: Mapped[Crew] = relationship(back_populates="chats")
+    group_chat: Mapped["GroupChat"] = relationship()
+
+
+class CrewMember(Base):
+    __tablename__ = "crew_members"
+    __table_args__ = (UniqueConstraint("crew_id", "user_id", name="uq_crew_member"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+
+    crew: Mapped[Crew] = relationship(back_populates="members")
+    user: Mapped[User] = relationship()
 
 
 class GroupChat(Base):
@@ -97,6 +167,11 @@ class GroupChat(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, unique=True)
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reminder_hour: Mapped[int] = mapped_column(Integer, default=8)
+    # Opt-in: morning group reminder is OFF by default
+    morning_reminder_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Opt-in: midday DM nudge to athletes who have not logged yet
+    missing_nudge_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    missing_nudge_hour: Mapped[int] = mapped_column(Integer, default=16)
     recap_hour: Mapped[int] = mapped_column(Integer, default=22)
     week_digest_hour: Mapped[int] = mapped_column(Integer, default=20)
     week_digest_weekday: Mapped[int] = mapped_column(Integer, default=6)  # 0=Mon .. 6=Sun
@@ -108,6 +183,9 @@ class WorkoutTemplate(Base):
     __tablename__ = "templates"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     name: Mapped[str] = mapped_column(String(128))
     hashtag: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -118,6 +196,7 @@ class WorkoutTemplate(Base):
         cascade="all, delete-orphan",
     )
     schedule_days: Mapped[list[ScheduleDay]] = relationship(back_populates="template")
+    crew: Mapped[Crew | None] = relationship()
 
 
 class TemplateExercise(Base):
@@ -128,6 +207,12 @@ class TemplateExercise(Base):
     name: Mapped[str] = mapped_column(String(128))
     # Equipment / machine label for AI cues (e.g. «Hammer Strength», «канат»)
     machine_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # JSON list of muscle group keys (first = primary); see app.data.muscle_groups
+    muscle_groups: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Shared key with partner in same template = one superset (A→B→rest)
+    superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # True = no external load; log reps only with weight=0
+    bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
     position: Mapped[int] = mapped_column(Integer, default=0)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
@@ -140,13 +225,46 @@ class TemplateExercise(Base):
 
 class ScheduleDay(Base):
     __tablename__ = "schedule"
-    __table_args__ = (UniqueConstraint("weekday", name="uq_schedule_weekday"),)
+    __table_args__ = (
+        UniqueConstraint("crew_id", "weekday", name="uq_schedule_crew_weekday"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     weekday: Mapped[int] = mapped_column(Integer)  # 0=Mon .. 6=Sun
     template_id: Mapped[int] = mapped_column(ForeignKey("templates.id", ondelete="CASCADE"))
 
     template: Mapped[WorkoutTemplate] = relationship(back_populates="schedule_days")
+    crew: Mapped[Crew | None] = relationship()
+
+
+class ProgramChangeLog(Base):
+    """Structural edits to a crew's program (exercises / schedule / templates)."""
+
+    __tablename__ = "program_change_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    exercise_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    template_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    weekday: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    exercise_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    template_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    actor: Mapped[User | None] = relationship()
+    crew: Mapped[Crew | None] = relationship()
 
 
 class UserExerciseState(Base):
@@ -186,6 +304,8 @@ class WorkoutSession(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Session-only exercise swaps: {"<template_exercise_id>": {"name": "...", "archive_id": N}}
+    replacements_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     energy_1_5: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sleep_1_5: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pain_1_5: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -256,15 +376,29 @@ class ExerciseNoteLog(Base):
 
 
 class ExerciseArchive(Base):
-    """Named exercises that survive removal from templates."""
+    """Named exercises that survive removal from templates.
+
+    owner_user_id IS NULL → shared catalog (superadmin).
+    owner_user_id set → personal pool («Мои упражнения»).
+    """
 
     __tablename__ = "exercise_archive"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
-    name_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    # Unique among shared (owner NULL) and among each owner's personal — see migrate.
+    name_key: Mapped[str] = mapped_column(String(128), index=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     # Canonical equipment label — shared by all TemplateExercise copies of this name
     machine_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # JSON list of muscle group keys (first = primary)
+    muscle_groups: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Prototype for TemplateExercise.superset_pair_key when copying from archive
+    superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Prototype for TemplateExercise.bodyweight when copying from archive
+    bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
     target_reps_max: Mapped[int] = mapped_column(Integer, default=12)
@@ -373,6 +507,137 @@ class NnDialogMessage(Base):
     user: Mapped[User] = relationship(back_populates="nn_dialog_messages")
 
 
+class NnCoachMemory(Base):
+    """Long-term coach notes (ChatGPT-style memory), separate from dialog tail."""
+
+    __tablename__ = "nn_coach_memories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    user: Mapped[User] = relationship(back_populates="nn_coach_memories")
+
+
+class ArticleTopic(Base):
+    """One-shot AI article queued for a single schedule slot day."""
+
+    __tablename__ = "article_topics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    brief: Mapped[str] = mapped_column(Text, default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Legacy fields (global slot hour/weekdays live in app_settings now)
+    hour: Mapped[int] = mapped_column(Integer, default=17)
+    weekdays: Mapped[str] = mapped_column(String(32), default="1,3,5")
+    # Calendar date (local) when this topic should be posted — once
+    scheduled_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    last_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    chats: Mapped[list["ArticleTopicChat"]] = relationship(
+        back_populates="topic", cascade="all, delete-orphan"
+    )
+    users: Mapped[list["ArticleTopicUser"]] = relationship(
+        back_populates="topic", cascade="all, delete-orphan"
+    )
+
+
+class ArticleTopicChat(Base):
+    """Which GroupChat rows receive a given article topic."""
+
+    __tablename__ = "article_topic_chats"
+    __table_args__ = (
+        UniqueConstraint("topic_id", "group_chat_id", name="uq_article_topic_chat"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    topic_id: Mapped[int] = mapped_column(
+        ForeignKey("article_topics.id", ondelete="CASCADE"), index=True
+    )
+    group_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("group_chat.id", ondelete="CASCADE"), index=True
+    )
+
+    topic: Mapped[ArticleTopic] = relationship(back_populates="chats")
+    group_chat: Mapped["GroupChat"] = relationship()
+
+
+class ArticleTopicUser(Base):
+    """Which users receive a topic in their personal Telegram DM."""
+
+    __tablename__ = "article_topic_users"
+    __table_args__ = (
+        UniqueConstraint("topic_id", "user_id", name="uq_article_topic_user"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    topic_id: Mapped[int] = mapped_column(
+        ForeignKey("article_topics.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+
+    topic: Mapped[ArticleTopic] = relationship(back_populates="users")
+    user: Mapped["User"] = relationship()
+
+
+class CoachSoftAsk(Base):
+    """One-shot soft CTA woven into personal coach replies (admin-managed)."""
+
+    __tablename__ = "coach_soft_asks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    instruction: Mapped[str] = mapped_column(Text)
+    # all | log_minimal | log_not_detailed
+    audience: Mapped[str] = mapped_column(String(32), default="all")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    seen: Mapped[list["CoachSoftAskSeen"]] = relationship(
+        back_populates="ask", cascade="all, delete-orphan"
+    )
+
+
+class CoachSoftAskSeen(Base):
+    """User already received this soft-ask once — do not inject again."""
+
+    __tablename__ = "coach_soft_ask_seen"
+    __table_args__ = (
+        UniqueConstraint("ask_id", "user_id", name="uq_soft_ask_seen_user"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ask_id: Mapped[int] = mapped_column(
+        ForeignKey("coach_soft_asks.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reply_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    ask: Mapped[CoachSoftAsk] = relationship(back_populates="seen")
+    user: Mapped[User] = relationship()
+
+
 class CoachUsageLog(Base):
     """Local LLM call accounting for admin quota display."""
 
@@ -420,6 +685,35 @@ class UserActionLog(Base):
     user: Mapped[User] = relationship()
 
 
+class MachinePhotoSighting(Base):
+    """Short-lived crew memory of recent photo recognitions (concurrent dedupe)."""
+
+    __tablename__ = "machine_photo_sightings"
+    __table_args__ = (
+        Index("ix_machine_photo_sightings_crew_created", "crew_id", "created_at"),
+        Index("ix_machine_photo_sightings_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    name_key: Mapped[str] = mapped_column(String(128), index=True)
+    machine_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    muscle_primary: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    draft_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    archive_id: Mapped[int | None] = mapped_column(
+        ForeignKey("exercise_archive.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
 class AppSetting(Base):
     """Simple key/value settings (e.g. active coach LLM provider)."""
 
@@ -427,3 +721,74 @@ class AppSetting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
+
+
+class TennisMatch(Base):
+    """1v1 tennis match among onboarded users (final score only)."""
+
+    __tablename__ = "tennis_matches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[TennisMatchStatus] = mapped_column(
+        Enum(TennisMatchStatus),
+        default=TennisMatchStatus.active,
+        index=True,
+    )
+    player_a_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    player_b_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    score_a: Mapped[int] = mapped_column(Integer, default=0)
+    score_b: Mapped[int] = mapped_column(Integer, default=0)
+    winner_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    finished_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    cancelled_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    player_a: Mapped[User] = relationship(foreign_keys=[player_a_id])
+    player_b: Mapped[User] = relationship(foreign_keys=[player_b_id])
+    winner: Mapped[User | None] = relationship(foreign_keys=[winner_id])
+    created_by: Mapped[User | None] = relationship(foreign_keys=[created_by_id])
+    finished_by: Mapped[User | None] = relationship(foreign_keys=[finished_by_id])
+    cancelled_by: Mapped[User | None] = relationship(foreign_keys=[cancelled_by_id])
+
+
+class ChatTailMessage(Base):
+    """Recent private Telegram bubbles (bot + user) for spontaneous coach context."""
+
+    __tablename__ = "chat_tail_messages"
+    __table_args__ = (
+        Index("ix_chat_tail_tg_id", "telegram_id", "id"),
+        Index("ix_chat_tail_tg_msg", "telegram_id", "tg_message_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    role: Mapped[str] = mapped_column(String(8))  # user | bot
+    content: Mapped[str] = mapped_column(Text)
+    tg_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

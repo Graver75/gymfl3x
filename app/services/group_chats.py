@@ -201,26 +201,27 @@ async def refresh_chats(bot: Bot, session: AsyncSession) -> list[ChatProbe]:
 def format_chats_report(probes: list[ChatProbe]) -> str:
     lines = [
         "💬 <b>Чаты бота</b>",
-        "Группы (куда добавляли) и люди (кто писал боту).",
-        "Нажми кнопку ниже — написать в чат. 🚫 = сейчас писать нельзя.",
+        "<i>Группы и люди, кто писал боту. 🚫 = писать нельзя.</i>",
         "",
     ]
     if not probes:
-        lines.append("Пока пусто. Добавь бота в группу или пусть кто-то напишет /start.")
+        lines.append(
+            "<i>Пока пусто. Добавь бота в группу или пусть кто-то напишет /start.</i>"
+        )
         return "\n".join(lines)
 
     groups = [p for p in probes if p.kind == "group"]
     people = [p for p in probes if p.kind == "private"]
 
-    lines.append(f"<b>Группы ({len(groups)})</b>")
+    lines.append(f"<b>Группы</b> · {len(groups)}")
     if not groups:
-        lines.append("— нет —")
+        lines.append("<i>— нет —</i>")
     for p in groups:
         lines.extend(_format_probe_lines(p))
     lines.append("")
-    lines.append(f"<b>Люди ({len(people)})</b>")
+    lines.append(f"<b>Люди</b> · {len(people)}")
     if not people:
-        lines.append("— нет —")
+        lines.append("<i>— нет —</i>")
     for p in people:
         lines.extend(_format_probe_lines(p))
     return "\n".join(lines).rstrip()

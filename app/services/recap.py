@@ -2,21 +2,33 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import SessionStatus, WorkoutSession, WorkoutTemplate
+from app.db.models import SessionSet, SessionStatus, WorkoutSession, WorkoutTemplate
 from app.services.progression import DIFFICULTY_LABELS, format_session_exercise
 from app import ui_copy as ui
 
-# Places 1–3 by total session volume (kg·reps)
+# Places 1–3 by score
 _PODIUM = ("🥇", "🥈", "🥉")
 
 
 def _session_volume(ws: WorkoutSession) -> float:
     return float(sum(float(s.volume or 0) for s in ws.sets))
+
+
+def _exercise_score(rows: list[SessionSet]) -> tuple[float, float, int]:
+    """Rank key for one exercise: volume, then max weight, then total reps.
+
+    Bodyweight (kg=0 → vol=0) still separates by reps.
+    """
+    vol = float(sum(float(s.volume or 0) for s in rows))
+    max_w = max((float(s.weight or 0) for s in rows), default=0.0)
+    total_reps = sum(int(s.reps or 0) for s in rows)
+    return (vol, max_w, total_reps)
 
 
 def _rank_sessions(sessions: list[WorkoutSession]) -> list[tuple[str, WorkoutSession, float]]:
@@ -30,16 +42,34 @@ def _rank_sessions(sessions: list[WorkoutSession]) -> list[tuple[str, WorkoutSes
     return out
 
 
-async def build_group_recap(session: AsyncSession, template: WorkoutTemplate, day: date) -> str:
-    """Build chat recap ranked by workout volume (podium 1–2–3).
+def _rank_exercise_lines(
+    by_code: dict[str, tuple[str, tuple[float, float, int]]],
+) -> list[str]:
+    """by_code: code -> (line_without_medal, score). Return lines with per-exercise medals."""
+    ranked = sorted(
+        by_code.items(),
+        key=lambda kv: (-kv[1][1][0], -kv[1][1][1], -kv[1][1][2], kv[0]),
+    )
+    lines: list[str] = []
+    for i, (code, (body, _score)) in enumerate(ranked):
+        medal = _PODIUM[i] if i < len(_PODIUM) else ""
+        if medal:
+            lines.append(f"{medal} {body}")
+        else:
+            lines.append(f"• {body}")
+    return lines
 
-    📝 #hashtag
-    Подиум по объёму:
-    🥇 И — 760
-    …
-    Упражнение
-    🥇 И 12×20 hard
-    """
+
+async def build_group_recap(
+    session: AsyncSession,
+    template: WorkoutTemplate,
+    day: date,
+    *,
+    crew_id: int | None = None,
+) -> str:
+    """Build chat recap: overall podium by session volume; per-exercise medals by that lift."""
+    from app.services.crew import crew_member_user_ids
+
     result = await session.execute(
         select(WorkoutSession)
         .where(
@@ -53,33 +83,36 @@ async def build_group_recap(session: AsyncSession, template: WorkoutTemplate, da
         )
     )
     sessions = list(result.scalars().all())
+    if crew_id is not None:
+        allowed = await crew_member_user_ids(session, crew_id)
+        sessions = [ws for ws in sessions if ws.user_id in allowed]
     if not sessions:
         return f"{ui.ICO_RECAP} #{template.hashtag}\nПока никто не залогировал тренировку."
 
     ranked = _rank_sessions(sessions)
-    # code -> medal for line prefixes
-    medal_by_code = {
-        ws.user.short_code: medal for medal, ws, _ in ranked if medal
-    }
-    rank_order = [ws.user.short_code for _, ws, _ in ranked]
 
-    by_exercise: dict[str, dict[str, str]] = defaultdict(dict)
+    # exercise_name -> code -> (display body without medal, score)
+    by_exercise: dict[str, dict[str, tuple[str, tuple[float, float, int]]]] = defaultdict(
+        dict
+    )
     order: list[str] = []
+
+    # Preserve template exercise order when possible, else first-seen
+    for ex in template.exercises or []:
+        if ex.name not in order:
+            order.append(ex.name)
 
     for _medal, ws, _vol in ranked:
         code = ws.user.short_code
-        grouped: dict[str, list] = defaultdict(list)
+        grouped: dict[str, list[SessionSet]] = defaultdict(list)
         for sset in ws.sets:
             grouped[sset.exercise_name].append(sset)
         for name, rows in grouped.items():
-            if name not in by_exercise:
+            if name not in order:
                 order.append(name)
             diff = DIFFICULTY_LABELS[rows[-1].difficulty]
-            prefix = medal_by_code.get(code, "")
-            mark = f"{prefix} " if prefix else ""
-            by_exercise[name][code] = (
-                f"{mark}{code} {format_session_exercise(rows)} {diff}"
-            )
+            body = f"{code} {format_session_exercise(rows)} {diff}"
+            by_exercise[name][code] = (body, _exercise_score(rows))
 
     lines = [f"{ui.ICO_RECAP} #{template.hashtag}", "Подиум по объёму:"]
     for medal, ws, vol in ranked:
@@ -91,10 +124,11 @@ async def build_group_recap(session: AsyncSession, template: WorkoutTemplate, da
     lines.append("")
 
     for name in order:
+        athletes = by_exercise.get(name) or {}
+        if not athletes:
+            continue
         lines.append(name)
-        for code in rank_order:
-            if code in by_exercise[name]:
-                lines.append(by_exercise[name][code])
+        lines.extend(_rank_exercise_lines(athletes))
         lines.append("")
     return "\n".join(lines).rstrip()
 
@@ -142,6 +176,28 @@ async def build_personal_retrospective(
         f"Объём: {cur_volume:g} кг·повт",
     ]
 
+    # Streak + PR
+    try:
+        from app.services.streaks import attendance_streak, streak_line
+        from app.services.pr_alerts import detect_session_prs, format_pr_block
+
+        crew_id = getattr(current.user, "active_crew_id", None) if current.user else None
+        streak = await attendance_streak(
+            session, user_id=current.user_id, crew_id=crew_id
+        )
+        s_line = streak_line(streak)
+        if s_line:
+            lines.append(s_line)
+        pr_lines = await detect_session_prs(
+            session, user_id=current.user_id, current=current
+        )
+        pr_block = format_pr_block(pr_lines)
+        if pr_block:
+            lines.append("")
+            lines.append(pr_block)
+    except Exception:
+        pass
+
     if previous:
         grouped_prev: dict[str, list] = defaultdict(list)
         for s in previous.sets:
@@ -162,7 +218,9 @@ async def build_personal_retrospective(
             cur_w = max(s.weight for s in rows)
             if old_rows:
                 old_w = max(s.weight for s in old_rows)
-                if cur_w > old_w or sum(s.volume for s in rows) > sum(s.volume for s in old_rows):
+                if cur_w > old_w or sum(s.volume for s in rows) > sum(
+                    s.volume for s in old_rows
+                ):
                     progressed.append(
                         f"• {name}: {format_session_exercise(old_rows)} -> {format_session_exercise(rows)}"
                     )
@@ -182,3 +240,85 @@ async def build_personal_retrospective(
     lines.append("")
     lines.append("На следующий раз бот подставит предложенные веса.")
     return "\n".join(lines)
+
+
+async def progress_vs_prev_same_template(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    template_id: int,
+    current: WorkoutSession,
+) -> dict[str, Any] | None:
+    """Compact vs-previous snapshot for session_group AI (derivative / progress)."""
+    prev = (
+        await session.execute(
+            select(WorkoutSession)
+            .where(
+                WorkoutSession.user_id == user_id,
+                WorkoutSession.template_id == template_id,
+                WorkoutSession.status == SessionStatus.finished,
+                WorkoutSession.id != current.id,
+            )
+            .options(selectinload(WorkoutSession.sets))
+            .order_by(WorkoutSession.session_date.desc(), WorkoutSession.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if prev is None:
+        return {"prev": None, "session_vol_delta": None, "session_vol_pct": None, "lifts": []}
+
+    cur_vol = _session_volume(current)
+    prev_vol = _session_volume(prev)
+    delta = cur_vol - prev_vol
+    pct = round((delta / prev_vol) * 100, 1) if prev_vol else None
+
+    cur_by: dict[str, list[SessionSet]] = defaultdict(list)
+    prev_by: dict[str, list[SessionSet]] = defaultdict(list)
+    for s in current.sets:
+        cur_by[s.exercise_name].append(s)
+    for s in prev.sets:
+        prev_by[s.exercise_name].append(s)
+
+    lifts: list[dict[str, Any]] = []
+    for name, rows in cur_by.items():
+        old = prev_by.get(name)
+        cur_s = _exercise_score(rows)
+        if not old:
+            lifts.append(
+                {
+                    "name": name,
+                    "cur_vol": round(cur_s[0], 1),
+                    "prev_vol": None,
+                    "delta_pct": None,
+                    "new": True,
+                }
+            )
+            continue
+        old_s = _exercise_score(old)
+        d = cur_s[0] - old_s[0]
+        dp = round((d / old_s[0]) * 100, 1) if old_s[0] else None
+        lifts.append(
+            {
+                "name": name,
+                "cur_vol": round(cur_s[0], 1),
+                "prev_vol": round(old_s[0], 1),
+                "delta_vol": round(d, 1),
+                "delta_pct": dp,
+                "cur_max_kg": cur_s[1],
+                "prev_max_kg": old_s[1],
+            }
+        )
+    lifts.sort(
+        key=lambda x: (
+            -(x.get("delta_pct") if x.get("delta_pct") is not None else -9999),
+            x.get("name") or "",
+        )
+    )
+    return {
+        "prev_date": prev.session_date.isoformat() if prev.session_date else None,
+        "session_vol_cur": round(cur_vol, 1),
+        "session_vol_prev": round(prev_vol, 1),
+        "session_vol_delta": round(delta, 1),
+        "session_vol_pct": pct,
+        "lifts": lifts[:12],
+    }

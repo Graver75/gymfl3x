@@ -18,6 +18,7 @@ logger = logging.getLogger("gymflex.llm_providers")
 
 SETTING_PROVIDER = "coach_provider"
 SETTING_ENABLED = "coach_enabled"
+SETTING_TOKENN_API_KEY = "tokenn_api_key_override"
 
 # Preset ids used in admin UI and DB
 PROVIDER_GEMINI = "gemini"
@@ -32,6 +33,10 @@ PROVIDER_LABELS = {
     PROVIDER_TOKENN: "Tokenn",
 }
 
+# Process cache: after load, None = use .env; str = DB override
+_tokenn_key_cache_loaded = False
+_tokenn_key_override: str | None = None
+
 
 @dataclass(frozen=True)
 class ProviderSpec:
@@ -41,6 +46,71 @@ class ProviderSpec:
     api_key: str
     model: str
     base_url: str = ""
+
+
+def mask_api_key(key: str | None) -> str:
+    raw = (key or "").strip()
+    if not raw:
+        return "—"
+    if len(raw) <= 14:
+        return raw[:3] + "…" + raw[-2:]
+    return f"{raw[:10]}…{raw[-6:]}"
+
+
+def effective_tokenn_api_key(settings: Settings | None = None) -> str:
+    """DB override (if cached/set) else TOKENN_API_KEY from env."""
+    s = settings or get_settings()
+    env_key = (s.tokenn_api_key or "").strip()
+    if _tokenn_key_cache_loaded and _tokenn_key_override:
+        return _tokenn_key_override
+    return env_key
+
+
+def tokenn_key_source() -> str:
+    """'db' if override active, else 'env'."""
+    if _tokenn_key_cache_loaded and _tokenn_key_override:
+        return "db"
+    return "env"
+
+
+async def reload_tokenn_api_key_cache(session: AsyncSession | None = None) -> str:
+    """Load override from AppSetting into process cache. Returns effective key."""
+    global _tokenn_key_cache_loaded, _tokenn_key_override
+
+    async def _load(s: AsyncSession) -> str | None:
+        row = await s.get(AppSetting, SETTING_TOKENN_API_KEY)
+        if row and (row.value or "").strip():
+            return row.value.strip()
+        return None
+
+    if session is not None:
+        override = await _load(session)
+    else:
+        async with SessionLocal() as s:
+            override = await _load(s)
+    _tokenn_key_override = override
+    _tokenn_key_cache_loaded = True
+    return effective_tokenn_api_key()
+
+
+async def set_tokenn_api_key(session: AsyncSession, api_key: str | None) -> str:
+    """Set or clear Tokenn key override. Empty/None clears to .env."""
+    global _tokenn_key_cache_loaded, _tokenn_key_override
+    value = (api_key or "").strip()
+    row = await session.get(AppSetting, SETTING_TOKENN_API_KEY)
+    if not value:
+        if row is not None:
+            row.value = ""
+        _tokenn_key_override = None
+    else:
+        if row is None:
+            session.add(AppSetting(key=SETTING_TOKENN_API_KEY, value=value))
+        else:
+            row.value = value
+        _tokenn_key_override = value
+    await session.commit()
+    _tokenn_key_cache_loaded = True
+    return effective_tokenn_api_key()
 
 
 def _specs_from_settings(settings: Settings | None = None) -> dict[str, ProviderSpec]:
@@ -57,7 +127,7 @@ def _specs_from_settings(settings: Settings | None = None) -> dict[str, Provider
             id=PROVIDER_TOKENN,
             label="Tokenn",
             kind="openai",
-            api_key=(s.tokenn_api_key or "").strip(),
+            api_key=effective_tokenn_api_key(s),
             model=(s.tokenn_model or "gemini-3.7-flash").strip(),
             base_url=(s.tokenn_base_url or "https://api.tokenn.pro/v1").rstrip("/"),
         ),
@@ -196,8 +266,13 @@ async def generate_with_provider(
     history: list[dict[str, str]] | None = None,
     max_tokens: int | None = None,
     model: str | None = None,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
 ) -> tuple[str, GeminiResult]:
-    """Returns (provider_id_used, result). Never raises."""
+    """Returns (provider_id_used, result). Never raises.
+
+    Optional image_bytes enables multimodal (Gemini inline_data / OpenAI image_url).
+    """
     settings = get_settings()
     pid = provider_id or await get_active_provider_id()
     spec = get_provider_spec(pid)
@@ -206,7 +281,7 @@ async def generate_with_provider(
 
     tokens = int(max_tokens) if max_tokens else 1024
     timeout = settings.nn_timeout_sec
-    if tokens > 2000:
+    if tokens > 2000 or image_bytes:
         timeout = max(timeout, 120.0)
     model_id = (model or "").strip() or spec.model
     if spec.kind == "gemini":
@@ -216,6 +291,8 @@ async def generate_with_provider(
             history=history,
             max_output_tokens=tokens,
             model=model_id,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
         )
         return pid, result
 
@@ -228,6 +305,8 @@ async def generate_with_provider(
         history=history,
         timeout=timeout,
         max_tokens=tokens,
+        image_bytes=image_bytes,
+        image_mime=image_mime,
     )
     return pid, result
 
@@ -254,6 +333,10 @@ async def providers_status_snapshot() -> list[dict[str, Any]]:
                 "online": online,
                 "active": spec.id == active,
                 "base_url": spec.base_url or None,
+                "key_mask": mask_api_key(spec.api_key) if configured else None,
+                "key_source": (
+                    tokenn_key_source() if spec.id == PROVIDER_TOKENN else "env"
+                ),
             }
         )
     return out

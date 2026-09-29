@@ -21,11 +21,11 @@ logger = logging.getLogger("gymflex.broadcast_admin")
 SETTING_TEST_DM = "broadcast_test_dm_telegram_id"
 
 FORCE_KINDS = {
-    "rem": "Утреннее напоминание",
     "rec": "Вечерняя сводка (факты)",
     "rai": "Вечерняя сводка + ИИ",
     "wg": "Неделя (общий чат / батч)",
     "wdm": "Неделя (мой личный разбор)",
+    "art": "Статья в чат",
 }
 
 
@@ -110,10 +110,16 @@ async def send_with_divert(
     return chat_id
 
 
-async def build_morning_text(bot: Bot, session: AsyncSession, day: date) -> tuple[str, InlineKeyboardMarkup | None]:
+async def build_morning_text(
+    bot: Bot,
+    session: AsyncSession,
+    day: date,
+    *,
+    crew_id: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None]:
     from app.services.reminders import WEEKDAY_NAMES, get_template_for_weekday
 
-    template = await get_template_for_weekday(session, day.weekday())
+    template = await get_template_for_weekday(session, day.weekday(), crew_id=crew_id)
     if not template:
         return "Сегодня нет дня в графике — напоминание пустое.", None
     exercise_lines = "\n".join(
@@ -134,17 +140,26 @@ async def build_morning_text(bot: Bot, session: AsyncSession, day: date) -> tupl
     return text, kb
 
 
-async def build_evening_fact(session: AsyncSession, day: date) -> tuple[str, Any]:
+async def build_evening_fact(
+    session: AsyncSession,
+    day: date,
+    *,
+    crew_id: int | None = None,
+) -> tuple[str, Any]:
     from app.services.history import format_missing_today
     from app.services.recap import build_group_recap
     from app.services.reminders import get_template_for_weekday
 
-    template = await get_template_for_weekday(session, day.weekday())
+    template = await get_template_for_weekday(session, day.weekday(), crew_id=crew_id)
     if not template:
         return "Сегодня нет дня в графике — сводка пустая.", None
-    text = await build_group_recap(session, template, day)
-    missing = await format_missing_today(session, day, template.id)
-    if "Все онборждённые" not in missing:
+    text = await build_group_recap(
+        session, template, day, crew_id=crew_id
+    )
+    missing = await format_missing_today(
+        session, day, template.id, crew_id=crew_id
+    )
+    if "Все онборждённые" not in missing and "уже залогировали" not in missing:
         text = f"{missing}\n\n{text}"
     return text, template
 
@@ -169,18 +184,31 @@ async def force_broadcast(
     today = datetime.now(tz).date()
 
     async with SessionLocal() as session:
-        if kind == "rem":
-            text, kb = await build_morning_text(bot, session, today)
-            await bot.send_message(target_chat_id, text, reply_markup=kb)
-            return f"Отправлено: {FORCE_KINDS[kind]} → {target_label}"
+        from app.db.models import GroupChat as GC
+        from app.services.crew import (
+            crew_for_group_chat,
+            crew_member_user_ids,
+            ensure_crew_for_group,
+        )
+
+        crew_id = None
+        group_row = (
+            await session.execute(select(GC).where(GC.chat_id == target_chat_id))
+        ).scalar_one_or_none()
+        if group_row is not None:
+            crew = await crew_for_group_chat(session, group_row)
+            if crew is None:
+                crew = await ensure_crew_for_group(session, group_row)
+                await session.commit()
+            crew_id = crew.id
 
         if kind == "rec":
-            text, _ = await build_evening_fact(session, today)
+            text, _ = await build_evening_fact(session, today, crew_id=crew_id)
             await bot.send_message(target_chat_id, text)
             return f"Отправлено: {FORCE_KINDS[kind]} → {target_label}"
 
         if kind == "rai":
-            text, template = await build_evening_fact(session, today)
+            text, template = await build_evening_fact(session, today, crew_id=crew_id)
             if template is None:
                 await bot.send_message(target_chat_id, text)
                 return f"Отправлено (без ИИ, нет шаблона): → {target_label}"
@@ -191,6 +219,11 @@ async def force_broadcast(
 
             ai_block = None
             if await get_nn_status() == NnStatus.online:
+                if crew_id is None:
+                    return (
+                        f"Для {FORCE_KINDS[kind]} нужен чат группы (тусовка). "
+                        "Без crew не мешаем JSON всех атлетов."
+                    )
                 users = list(
                     (
                         await session.execute(
@@ -198,6 +231,8 @@ async def force_broadcast(
                         )
                     ).scalars().all()
                 )
+                allowed = await crew_member_user_ids(session, crew_id)
+                users = [u for u in users if u.id in allowed]
                 athletes = [u for u in users if wants_session_group(u)]
                 if athletes:
                     payload = await build_session_group_payload(
@@ -242,6 +277,14 @@ async def force_broadcast(
                     )
                 ).scalars().all()
             )
+            if crew_id is not None:
+                allowed = await crew_member_user_ids(session, crew_id)
+                users = [u for u in users if u.id in allowed]
+            else:
+                return (
+                    f"Для {FORCE_KINDS[kind]} нужен чат группы (тусовка). "
+                    "Без crew не мешаем JSON всех атлетов."
+                )
             athletes = [u for u in users if wants_week_group(u)] or users
             if not athletes:
                 return "Нет атлетов для недельного батча"

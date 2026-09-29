@@ -36,6 +36,9 @@ ACTION_LABELS: dict[str, str] = {
     "onboarding.done": "Онбординг завершён",
     "coach.live": "Совет по подходу",
     "coach.digest": "Разбор ИИ",
+    "coach.chat": "Чат с тренером",
+    "nudge.missing": "Напоминание: не залогировал",
+    "morning.sent": "Утреннее напоминание",
 }
 
 

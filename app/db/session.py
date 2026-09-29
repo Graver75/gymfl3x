@@ -55,6 +55,18 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE template_exercises ADD COLUMN machine_name VARCHAR(128)")
         )
+    if te_cols and "superset_pair_key" not in te_cols:
+        await conn.execute(
+            text("ALTER TABLE template_exercises ADD COLUMN superset_pair_key VARCHAR(64)")
+        )
+    if te_cols and "bodyweight" not in te_cols:
+        await conn.execute(
+            text("ALTER TABLE template_exercises ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if te_cols and "muscle_groups" not in te_cols:
+        await conn.execute(
+            text("ALTER TABLE template_exercises ADD COLUMN muscle_groups TEXT")
+        )
 
     result = await conn.execute(text("PRAGMA table_info(exercise_archive)"))
     arch_cols = {row[1] for row in result}
@@ -62,6 +74,56 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE exercise_archive ADD COLUMN machine_name VARCHAR(128)")
         )
+    if arch_cols and "superset_pair_key" not in arch_cols:
+        await conn.execute(
+            text("ALTER TABLE exercise_archive ADD COLUMN superset_pair_key VARCHAR(64)")
+        )
+    if arch_cols and "bodyweight" not in arch_cols:
+        await conn.execute(
+            text("ALTER TABLE exercise_archive ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if arch_cols and "muscle_groups" not in arch_cols:
+        await conn.execute(
+            text("ALTER TABLE exercise_archive ADD COLUMN muscle_groups TEXT")
+        )
+    if arch_cols and "owner_user_id" not in arch_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE exercise_archive ADD COLUMN owner_user_id "
+                "INTEGER REFERENCES users(id) ON DELETE CASCADE"
+            )
+        )
+    # Shared name unique + personal (owner, name) unique. Drop old unique on name_key.
+    idx_rows = (
+        await conn.execute(text("PRAGMA index_list(exercise_archive)"))
+    ).fetchall()
+    for row in idx_rows:
+        # row: seq, name, unique, origin, partial
+        name = row[1]
+        unique = row[2]
+        if unique and name and "name_key" in name.lower():
+            await conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+    # Also drop sqlite auto unique index from UNIQUE column constraint if present
+    await conn.execute(text("DROP INDEX IF EXISTS ix_exercise_archive_name_key"))
+    await conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_archive_shared_name "
+            "ON exercise_archive(name_key) WHERE owner_user_id IS NULL"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_archive_personal_name "
+            "ON exercise_archive(owner_user_id, name_key) "
+            "WHERE owner_user_id IS NOT NULL"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_exercise_archive_owner "
+            "ON exercise_archive(owner_user_id)"
+        )
+    )
 
     result = await conn.execute(text("PRAGMA table_info(user_exercise_state)"))
     cols = {row[1] for row in result}
@@ -137,6 +199,27 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE group_chat ADD COLUMN week_digest_weekday INTEGER DEFAULT 6")
         )
+    if gcols and "morning_reminder_enabled" not in gcols:
+        await conn.execute(
+            text(
+                "ALTER TABLE group_chat ADD COLUMN morning_reminder_enabled "
+                "BOOLEAN DEFAULT 0"
+            )
+        )
+    if gcols and "missing_nudge_enabled" not in gcols:
+        await conn.execute(
+            text(
+                "ALTER TABLE group_chat ADD COLUMN missing_nudge_enabled "
+                "BOOLEAN DEFAULT 1"
+            )
+        )
+    if gcols and "missing_nudge_hour" not in gcols:
+        await conn.execute(
+            text(
+                "ALTER TABLE group_chat ADD COLUMN missing_nudge_hour "
+                "INTEGER DEFAULT 16"
+            )
+        )
 
     result = await conn.execute(text("PRAGMA table_info(sessions)"))
     cols = {row[1] for row in result}
@@ -146,6 +229,8 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE sessions ADD COLUMN sleep_1_5 INTEGER"))
     if "pain_1_5" not in cols:
         await conn.execute(text("ALTER TABLE sessions ADD COLUMN pain_1_5 INTEGER"))
+    if "replacements_json" not in cols:
+        await conn.execute(text("ALTER TABLE sessions ADD COLUMN replacements_json TEXT"))
 
     result = await conn.execute(text("PRAGMA table_info(session_sets)"))
     cols = {row[1] for row in result}
@@ -201,6 +286,194 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE coach_usage_logs ADD COLUMN response_text TEXT")
         )
+
+    await _migrate_crews(conn)
+
+
+async def _migrate_crews(conn) -> None:
+    """Create crew tables, backfill default crew, add crew_id columns."""
+    # Tables created via metadata.create_all; ensure columns on existing tables.
+    result = await conn.execute(text("PRAGMA table_info(users)"))
+    user_cols = {row[1] for row in result}
+    if user_cols and "active_crew_id" not in user_cols:
+        await conn.execute(
+            text("ALTER TABLE users ADD COLUMN active_crew_id INTEGER REFERENCES crews(id)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(templates)"))
+    tpl_cols = {row[1] for row in result}
+    if tpl_cols and "crew_id" not in tpl_cols:
+        await conn.execute(
+            text("ALTER TABLE templates ADD COLUMN crew_id INTEGER REFERENCES crews(id)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(program_change_logs)"))
+    pcl_cols = {row[1] for row in result}
+    if pcl_cols and "crew_id" not in pcl_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE program_change_logs ADD COLUMN crew_id "
+                "INTEGER REFERENCES crews(id)"
+            )
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(tennis_matches)"))
+    tm_cols = {row[1] for row in result}
+    if tm_cols and "crew_id" not in tm_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE tennis_matches ADD COLUMN crew_id "
+                "INTEGER REFERENCES crews(id)"
+            )
+        )
+
+    # Rebuild schedule if still on old unique(weekday) without crew_id
+    result = await conn.execute(text("PRAGMA table_info(schedule)"))
+    sched_cols = {row[1] for row in result}
+    if sched_cols and "crew_id" not in sched_cols:
+        await conn.execute(
+            text(
+                """
+                CREATE TABLE schedule_crew_mig (
+                    id INTEGER PRIMARY KEY,
+                    crew_id INTEGER REFERENCES crews(id),
+                    weekday INTEGER NOT NULL,
+                    template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+                    UNIQUE (crew_id, weekday)
+                )
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO schedule_crew_mig (id, crew_id, weekday, template_id) "
+                "SELECT id, NULL, weekday, template_id FROM schedule"
+            )
+        )
+        await conn.execute(text("DROP TABLE schedule"))
+        await conn.execute(text("ALTER TABLE schedule_crew_mig RENAME TO schedule"))
+
+    # Repair orphan changelog rows left without crew_id (e.g. older code paths)
+    result = await conn.execute(text("PRAGMA table_info(program_change_logs)"))
+    pcl_cols = {row[1] for row in result.fetchall()}
+    if "crew_id" in pcl_cols:
+        await conn.execute(
+            text(
+                """
+                UPDATE program_change_logs
+                SET crew_id = (
+                    SELECT t.crew_id FROM templates t
+                    WHERE t.id = program_change_logs.template_id
+                )
+                WHERE crew_id IS NULL
+                  AND template_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM templates t
+                    WHERE t.id = program_change_logs.template_id
+                      AND t.crew_id IS NOT NULL
+                  )
+                """
+            )
+        )
+
+    # Article queue: one-shot scheduled_on date
+    art_tbl = await conn.execute(
+        text(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='article_topics'"
+        )
+    )
+    if art_tbl.fetchone() is not None:
+        art_cols = {
+            row[1]
+            for row in (
+                await conn.execute(text("PRAGMA table_info(article_topics)"))
+            ).fetchall()
+        }
+        if "scheduled_on" not in art_cols:
+            await conn.execute(
+                text("ALTER TABLE article_topics ADD COLUMN scheduled_on DATE")
+            )
+
+    # One-shot seed default crew + assign existing rows
+    flag = await conn.execute(
+        text("SELECT value FROM app_settings WHERE key = 'crew_default_v1'")
+    )
+    if flag.fetchone() is not None:
+        return
+
+    # Ensure crews table exists (create_all should have done it)
+    crews_exist = await conn.execute(
+        text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='crews'"
+        )
+    )
+    if crews_exist.fetchone() is None:
+        return
+
+    existing = await conn.execute(text("SELECT id FROM crews LIMIT 1"))
+    row = existing.fetchone()
+    if row is None:
+        await conn.execute(
+            text(
+                "INSERT INTO crews (name, kind) VALUES ('Основная', 'group')"
+            )
+        )
+        crew_id = (await conn.execute(text("SELECT last_insert_rowid()"))).scalar()
+    else:
+        crew_id = row[0]
+
+    await conn.execute(
+        text("UPDATE templates SET crew_id = :cid WHERE crew_id IS NULL"),
+        {"cid": crew_id},
+    )
+    await conn.execute(
+        text("UPDATE schedule SET crew_id = :cid WHERE crew_id IS NULL"),
+        {"cid": crew_id},
+    )
+    await conn.execute(
+        text("UPDATE users SET active_crew_id = :cid WHERE active_crew_id IS NULL"),
+        {"cid": crew_id},
+    )
+    await conn.execute(
+        text(
+            "UPDATE program_change_logs SET crew_id = :cid WHERE crew_id IS NULL"
+        ),
+        {"cid": crew_id},
+    )
+    await conn.execute(
+        text("UPDATE tennis_matches SET crew_id = :cid WHERE crew_id IS NULL"),
+        {"cid": crew_id},
+    )
+
+    # Membership for all users
+    users = (await conn.execute(text("SELECT id FROM users"))).fetchall()
+    for (uid,) in users:
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO crew_members (crew_id, user_id) "
+                "VALUES (:cid, :uid)"
+            ),
+            {"cid": crew_id, "uid": uid},
+        )
+
+    # Link existing group chats to default crew
+    groups = (await conn.execute(text("SELECT id FROM group_chat"))).fetchall()
+    for (gid,) in groups:
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO crew_chats (crew_id, group_chat_id) "
+                "VALUES (:cid, :gid)"
+            ),
+            {"cid": crew_id, "gid": gid},
+        )
+
+    await conn.execute(
+        text(
+            "INSERT OR REPLACE INTO app_settings (key, value) "
+            "VALUES ('crew_default_v1', '1')"
+        )
+    )
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

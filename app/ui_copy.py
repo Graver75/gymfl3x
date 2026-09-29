@@ -17,11 +17,34 @@ def b(text: object) -> str:
     return f"<b>{esc(text)}</b>"
 
 
+def card(inner_html: str) -> str:
+    """Telegram blockquote card (colored strip in modern clients)."""
+    return f"<blockquote>{inner_html}</blockquote>"
+
+
+def confirm_screen(
+    *,
+    title: str,
+    lines: list[str] | None = None,
+    footer: str | None = None,
+) -> str:
+    """Title + optional blockquote body + footer for confirm dialogs."""
+    parts = [f"{b(title)}"]
+    body = "\n".join(x for x in (lines or []) if x)
+    if body:
+        parts.append("")
+        parts.append(card(body))
+    if footer:
+        parts.append("")
+        parts.append(footer)
+    return "\n".join(parts)
+
+
 def coach_html(text: object) -> str:
     """Escape LLM text for Telegram HTML; turn common Markdown into tags.
 
-    Models often emit **bold** / *italic* despite «без Markdown» in prompts.
-    Bot default parse_mode is HTML, so raw ** shows literally without this.
+    Bot default parse_mode is HTML. Models may emit **bold** / lists / #headers;
+    convert those so Telegram renders them instead of showing raw markers.
     """
     t = esc(text)
     # **bold** / __bold__
@@ -32,8 +55,51 @@ def coach_html(text: object) -> str:
     t = re.sub(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)", r"<i>\1</i>", t, flags=re.DOTALL)
     # Leading markdown headers → bold line
     t = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", t)
+    # Bullet / numbered lists → • / 1.
+    t = re.sub(r"(?m)^\s*[-*•]\s+", "• ", t)
+    t = re.sub(r"(?m)^\s*(\d+)[.)]\s+", r"\1. ", t)
     return t
 
+
+def article_html(text: object) -> str:
+    """Like coach_html, but force readable spacing for long chat posts."""
+    t = coach_html(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    lines = [ln.strip() for ln in t.split("\n")]
+    out: list[str] = []
+
+    def _is_bullet(s: str) -> bool:
+        return s.startswith("• ") or bool(re.match(r"^\d+\.\s", s))
+
+    def _is_heading(s: str) -> bool:
+        return s.startswith("<b>") and s.endswith("</b>") and len(s) < 120
+
+    for line in lines:
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        # blank line before bullets / new headings (except at start)
+        if out and out[-1] != "" and (_is_bullet(line) or _is_heading(line)):
+            out.append("")
+        out.append(line)
+        # blank line after each bullet / heading
+        if _is_bullet(line) or _is_heading(line):
+            out.append("")
+
+    while out and out[-1] == "":
+        out.pop()
+    # collapse accidental 3+ blank lines
+    compact: list[str] = []
+    blank_run = 0
+    for ln in out:
+        if ln == "":
+            blank_run += 1
+            if blank_run <= 1:
+                compact.append("")
+        else:
+            blank_run = 0
+            compact.append(ln)
+    return "\n".join(compact)
 
 def pre(text: object, *, limit: int | None = None) -> str:
     """Monospace block for raw JSON / payloads (Telegram HTML ≈ markdown ```)."""
@@ -59,7 +125,9 @@ BTN_HISTORY = "📜 История"
 BTN_PROGRAM = "📋 Программа"
 BTN_PROFILE = "👤 Профиль"
 BTN_COACH = "🧠 ИИ-разбор"
+BTN_TENNIS = "🎾 Теннис"
 BTN_ADMIN = "⚙️ Админка"
+BTN_SETTINGS = "⚙️ Настройки"
 
 # Common actions
 BTN_BACK = "⬅️ Назад"
@@ -69,12 +137,45 @@ BTN_ENTER_WEIGHT = "⌨️ Ввести вес"
 BTN_ENTER_REPS = "⌨️ Ввести число"
 BTN_FINISH_WORKOUT = "🏁 Закончить тренировку"
 BTN_MORE_SET = "➕ Ещё подход"
+BTN_AS_LAST = "📌 Как в прошлый раз"
+BTN_AS_LAST_OK = "✅ Да, как в прошлый раз"
 BTN_DROP_SET = "↘️ Дроп-сет"
 BTN_EX_DONE = "✅ Готово по упражнению"
 BTN_UNDO_SET = "↩️ Отменить последний подход"
+BTN_REPLACE_EX = "🔄 Заменить"
+BTN_REPLACE_CONFIRM = "✅ Выбрать замену"
+BTN_REPLACE_PHOTO = "📷 Фото тренажёра"
+BTN_REPLACE_POOL = "📚 Мои и архив"
+BTN_REPLACE_NEW = "➕ Создать своё"
+BTN_REPLACE_SAVE = "✅ В мои · заменить сегодня"
+BTN_ADD_TODAY = "➕ Добавить на сегодня"
+BTN_ADD_TODAY_SAVE = "✅ В мои · добавить сегодня"
+BTN_FREE_ADD = "➕ Добавить упражнение"
+BTN_ARCH_OPEN = "📚 Архив ▸"
+BTN_ARCH_CLOSE = "📚 Скрыть архив ▾"
+BTN_ARCH_PHOTO = "📷 Фото тренажёра"
+BTN_ARCH_SAVE = "✅ В мои · начать"
+
+
+def grip_switch_label(partner_name: str, *, next_round: bool = False) -> str:
+    short = partner_name.strip()
+    # Reserve space for « · круг» suffix on the return-to-A button
+    limit = 32 if next_round else 40
+    if len(short) > limit:
+        short = short[: limit - 1] + "…"
+    if next_round:
+        return f"→ {short} · круг"
+    return f"→ {short}"
+
 BTN_RESET_WORKOUT = "🔄 Сбросить тренировку"
 BTN_RESET_WORKOUT_OK = "🗑️ Да, сбросить подходы"
 BTN_PROFILE_PROGRESS = "🏅 Мой прогресс"
+BTN_PROFILE_RANKS = "🏆 Рейтинг"
+BTN_RANKS_OVERALL = "🏆 ×BW"
+BTN_RANKS_ABS = "🏋️ Абсолют"
+BTN_RANKS_BY_EX = "📌 Упражнения"
+BTN_RANKS_TITLES = "🎖️ Звания"
+BTN_RANKS_ATTEND = "📅 Посещаемость"
 BTN_PROFILE_RESET = "🧹 Обнулить мои данные"
 BTN_PROFILE_RESET_OK = "🗑️ Да, обнулить всё"
 BTN_PROFILE_EDIT_NAME = "✏️ Имя"
@@ -102,12 +203,13 @@ BTN_EASY = "😌 Легко"
 BTN_NORMAL = "😐 Норм"
 BTN_HARD = "😤 Тяжело"
 BTN_FAILURE = "💀 Отказ"
-BTN_REP_FAIL = "🚫 Отказ"
 BTN_NOTE = "📝 Заметка"
 
 # Workout start
 BTN_MODE_TODAY = "📅 По графику сегодня"
+BTN_MODE_NEW_DAY = "➕ Регулярная тренировка"
 BTN_MODE_FREE = "✨ Свободная тренировка"
+BTN_MODE_OTHER = "📋 Другой день"
 BTN_FROM_ARCHIVE = "📦 Из архива упражнений"
 
 # History
@@ -127,28 +229,42 @@ BTN_HIST_DELETE_CONFIRM = "🗑️ Да, удалить"
 BTN_ADM_TEMPLATES = "📋 Шаблоны дней"
 BTN_ADM_CURRENT = "💪 Текущие упражнения"
 BTN_ADM_ARCHIVE = "📦 Архив упражнений"
+BTN_ADM_MY_EX = "🧰 Мои упражнения"
 BTN_ADM_SCHEDULE = "📅 График недели"
 BTN_ADM_HOURS = "⏰ Часы напоминаний"
+BTN_ADM_RETENTION = "📊 Удержание (Retention)"
 BTN_ADM_ATHLETES_HIST = "📜 История атлетов"
 BTN_ADM_MISSING = "👀 Кто не залогировал"
 BTN_ADM_USERS = "👥 Пользователи"
+BTN_ADM_CREWS = "🏠 Тусовки"
+BTN_ADM_CREWS_SYNC = "🔄 Пересчитать тусовки"
+BTN_ADM_RANKS_GLOBAL = "🏆 Общий рейтинг"
 BTN_ADM_CHATS = "💬 Чаты бота"
 BTN_ADM_LEVELS = "🏅 Уровни силы"
-BTN_ADM_SNAPSHOT = "🧠 Снимок для NN"
+BTN_ADM_SNAPSHOT = "🧠 Выгрузка для NN"
+BTN_ADM_SNAPSHOT_DL = "📎 Скачать JSON"
+BTN_ADM_BACKUPS = "💾 Бэкапы"
 BTN_ADM_NN_LOAD = "📊 Нагрузка NN"
+BTN_ADM_NN_DYN = "📈 Динамика"
 BTN_ADM_NN_LOGS = "📋 Запросы ИИ"
 BTN_ADM_NN_PROMPTS = "📜 Промпты ИИ"
 BTN_ADM_NN_PROMPT_DATA = "📦 Полные данные"
+BTN_ADM_NN_DIALOG_HIST = "🗣 История диалога"
+BTN_ADM_NN_SOFT_ASK = "🎯 Мягкие запросы"
 BTN_ADM_ACTION_LOGS = "🧾 Лог действий"
 BTN_ADM_BCAST = "📣 Рассылки (тест/форс)"
+BTN_ADM_ARTICLES = "📰 Статьи в чаты"
+BTN_ADM_TASKS = "🗓 Задачи"
 BTN_ADM_HIDDEN_AI = "🤫 Скрытые ИИ"
 
 # Coach / NN
 BTN_COACH_WEEK = "📊 Разбор недели"
 BTN_COACH_MONTH = "📅 Разбор месяца"
 BTN_COACH_EXERCISE = "💪 Совет по упражнению"
+BTN_COACH_CHAT = "💬 Спросить тренера"
 BTN_COACH_SET = "🧠 Совет ИИ"
 BTN_PROGRAM_AI = "Совет ИИ"
+BTN_PROGRAM_CHANGES = "Изменения"
 
 # Program review alarm 1–5
 PROGRAM_ALARM_EMOJI = {
@@ -164,8 +280,23 @@ BTN_COACH_CLEAR_OK = "🗑️ Да, очистить диалог"
 BTN_COACH_REFRESH = "🔄 Обновить статус"
 ICO_NN = "🧠"
 
+BTN_TN_NEW = "➕ Новая игра"
+BTN_TN_HISTORY = "📜 История матчей"
+BTN_TN_STATS = "📊 Статистика"
+BTN_TN_SCORE = "✍️ Внести счёт"
+BTN_TN_LEAVE = "🚪 Снять себя с матча"
+BTN_TN_CUSTOM_SCORE = "⌨️ Другое число"
+BTN_TN_EDIT_SCORE = "✏️ Изменить счёт"
+BTN_TN_ADMIN_CANCEL = "🚫 Отменить матч"
+BTN_TN_DELETE = "🗑️ Удалить матч"
+BTN_TN_DELETE_OK = "✅ Да, удалить"
+
 # Profile AI digests
 BTN_PROFILE_AI = "🤖 Рассылки ИИ"
+BTN_PROFILE_AI_MEMORY = "🧠 Память тренера"
+BTN_PROFILE_AI_MEM_ADD = "➕ Добавить заметку"
+BTN_PROFILE_AI_MEM_CLEAR = "🗑️ Очистить память"
+BTN_PROFILE_AI_MEM_CLEAR_OK = "✅ Да, очистить память"
 AI_DEST_LABELS = {
     "dm": "личка с ботом",
     "group": "общий чат",
@@ -179,8 +310,10 @@ ICO_PR = "🏆"
 ICO_REST = "⏱"
 ICO_SET = "📦"
 ICO_LAST = "📌"
+ICO_NOW = "📍"
 ICO_NOTE = "📝"
 ICO_DONE = "✅"
+ICO_PREV = "⬅️"
 ICO_NEXT = "➡️"
 ICO_MAP = "🗺️"
 ICO_HISTORY = "📜"
@@ -191,32 +324,44 @@ ICO_RECAP = "📝"
 
 
 def format_user_date(value: date | datetime | str | None) -> str:
-    """User-facing dates as dd.mm.YYYY."""
+    """User-facing dates as dd.mm.YYYY (Moscow calendar day for datetimes)."""
     if value is None:
         return "—"
     try:
         if isinstance(value, datetime):
-            value = value.date()
-        elif isinstance(value, str):
+            from app.services.timeutil import as_local
+
+            local = as_local(value)
+            if local is None:
+                return "—"
+            return local.strftime("%d.%m.%Y")
+        if isinstance(value, str):
             raw = value.strip()
             if not raw:
                 return "—"
             if raw.endswith("Z"):
                 raw = raw[:-1] + "+00:00"
-            if "T" in raw:
-                value = datetime.fromisoformat(raw).date()
-            else:
-                # Already dd.mm.YYYY?
-                if len(raw) == 10 and raw[2] == "." and raw[5] == ".":
-                    return raw
-                value = date.fromisoformat(raw)
+            # Already dd.mm.YYYY?
+            if len(raw) == 10 and raw[2] == "." and raw[5] == ".":
+                return raw
+            if "T" in raw or (len(raw) >= 19 and raw[4] == "-" and " " in raw[:19]):
+                # Datetime string → local calendar day
+                from app.services.timeutil import as_local
+
+                norm = raw.replace(" ", "T", 1) if "T" not in raw else raw
+                dt = datetime.fromisoformat(norm)
+                local = as_local(dt)
+                if local is None:
+                    return "—"
+                return local.strftime("%d.%m.%Y")
+            value = date.fromisoformat(raw)
         return value.strftime("%d.%m.%Y")
     except (TypeError, ValueError):
         return str(value)
 
 
 def format_user_datetime(value: datetime | str | None) -> str:
-    """User-facing date+time as dd.mm.YYYY HH:MM in app timezone."""
+    """User-facing date+time as dd.mm.YYYY HH:MM in app timezone (Moscow)."""
     if value is None:
         return "—"
     try:
@@ -226,6 +371,10 @@ def format_user_datetime(value: datetime | str | None) -> str:
                 return "—"
             if raw.endswith("Z"):
                 raw = raw[:-1] + "+00:00"
+            # Already formatted?
+            if len(raw) >= 16 and raw[2] == "." and raw[5] == ".":
+                return raw[:16]
+            raw = raw.replace(" ", "T", 1) if "T" not in raw and len(raw) >= 19 else raw
             value = datetime.fromisoformat(raw)
         from app.services.timeutil import as_local
 
@@ -239,6 +388,10 @@ def format_user_datetime(value: datetime | str | None) -> str:
 
 def label_target(text: str) -> str:
     return f"{ICO_TARGET} Цель: {text}"
+
+
+def label_now(text: str) -> str:
+    return f"{ICO_NOW} Сейчас: {text}"
 
 
 def label_pr(text: str) -> str:

@@ -11,6 +11,7 @@ from app.db.models import NnDialogMessage
 
 # Keep context small for CPU models
 MAX_HISTORY_MESSAGES = 12
+MAX_CHAT_HISTORY_MESSAGES = 16
 MAX_STORED_CONTENT = 8000
 
 
@@ -26,13 +27,12 @@ async def load_dialog_history(
     user_id: int,
     *,
     limit: int = MAX_HISTORY_MESSAGES,
+    kinds: frozenset[str] | set[str] | None = None,
 ) -> list[dict[str, str]]:
-    result = await session.execute(
-        select(NnDialogMessage)
-        .where(NnDialogMessage.user_id == user_id)
-        .order_by(NnDialogMessage.id.desc())
-        .limit(limit)
-    )
+    q = select(NnDialogMessage).where(NnDialogMessage.user_id == user_id)
+    if kinds:
+        q = q.where(NnDialogMessage.kind.in_(tuple(kinds)))
+    result = await session.execute(q.order_by(NnDialogMessage.id.desc()).limit(limit))
     rows = list(reversed(result.scalars().all()))
     return [{"role": r.role, "content": r.content} for r in rows]
 

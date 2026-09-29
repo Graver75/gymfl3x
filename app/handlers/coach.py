@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -11,6 +12,7 @@ from app.config import get_settings
 from app.db.session import SessionLocal
 from app.filters import PrivateChat
 from app.keyboards import (
+    coach_chat_kb,
     coach_clear_confirm_kb,
     coach_exercises_kb,
     coach_menu_kb,
@@ -26,10 +28,13 @@ from app.services.history import list_user_logged_exercises
 from app.services.nn_client import NnStatus, get_nn_status, status_label
 from app.services.nn_dialog import clear_dialog, dialog_turn_count
 from app.services.users import can_open_admin, get_or_create_user
+from app.states import CoachSG
 
 router = Router(name="coach")
 router.message.filter(PrivateChat())
 router.callback_query.filter(PrivateChat())
+
+CHAT_COOLDOWN_SEC = 8
 
 
 def _profile_on() -> bool:
@@ -49,33 +54,28 @@ async def _coach_home_text(status: NnStatus, *, turns: int = 0) -> str:
         if turns
         else "Ваш диалог пуст — только системный промпт."
     )
-    profile_note = ""
-    if not _profile_on():
-        profile_note = (
-            "\nЛичные разборы (неделя / месяц / упражнение) пока выключены "
-            "— экономия квоты Gemini.\n"
-            "Авторазбор после тренировки и «Совет ИИ» в подходе работают, "
-            "если нейросеть онлайн."
-        )
+    actions = (
+        f"· «{ui.BTN_COACH_CHAT}» — свободный вопрос по твоим тренировкам\n"
+    )
+    if _profile_on():
+        actions += "· неделя / месяц / упражнение — готовые разборы\n"
+    actions += f"· «{ui.BTN_COACH_PROMPT}» — что уходит в модель"
     if status == NnStatus.online:
         return (
             f"{ui.BTN_COACH}\n{line}\n{dialog_line}\n\n"
-            "Коуч на Gemini (удалённо). Веса и программу бот сам не меняет — только текст.\n"
-            f"«{ui.BTN_COACH_PROMPT}» — что уходит в модель заранее."
-            f"{profile_note}"
+            "Личный коуч на Gemini. Веса и программу бот сам не меняет — только текст.\n"
+            f"{actions}"
         )
     if status == NnStatus.disabled:
         return (
             f"{ui.BTN_COACH}\n{line}\n{dialog_line}\n\n"
             "Вызовы к нейросети отключены (админка или NN_ENABLED=false).\n"
             "Логирование тренировок работает как обычно."
-            f"{profile_note}"
         )
     return (
         f"{ui.BTN_COACH}\n{line}\n{dialog_line}\n\n"
         "Коуч офлайн: нет GEMINI_API_KEY, квота исчерпана или API недоступен.\n"
         "Логирование тренировок работает как обычно."
-        f"{profile_note}"
     )
 
 
@@ -103,7 +103,7 @@ async def coach_menu_msg(message: Message, state: FSMContext) -> None:
     status = await get_nn_status(force=True)
     await message.answer(
         await _coach_home_text(status, turns=turns),
-        reply_markup=main_menu(show_admin=can_open_admin(user)),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Разбор:",
@@ -113,11 +113,12 @@ async def coach_menu_msg(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "coach:menu")
 @router.callback_query(F.data == "coach:refresh")
-async def coach_menu_cb(callback: CallbackQuery) -> None:
+async def coach_menu_cb(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
         return
     from aiogram.exceptions import TelegramBadRequest
 
+    await state.clear()
     got = await _user_and_turns(
         callback.from_user.id, callback.from_user.full_name or "Athlete"
     )
@@ -133,6 +134,131 @@ async def coach_menu_cb(callback: CallbackQuery) -> None:
             await callback.answer(f"Статус: {status_label(status)} (без изменений)")
         else:
             raise
+
+
+@router.callback_query(F.data == "coach:chat")
+async def coach_chat_enter(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    status = await get_nn_status(force=True)
+    if status != NnStatus.online:
+        got = await _user_and_turns(
+            callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        turns = got[1] if got else 0
+        await callback.message.edit_text(
+            await _coach_home_text(status, turns=turns),
+            reply_markup=_menu_kb(online=False, turns=turns),
+        )
+        await callback.answer("Нейросеть недоступна", show_alert=True)
+        return
+    await state.set_state(CoachSG.chatting)
+    await state.update_data(chat_last_ts=0)
+    line = format_nn_status_line(status)
+    await callback.message.edit_text(
+        f"{ui.BTN_COACH_CHAT}\n{line}\n\n"
+        "Пиши свободно — один вопрос за раз.\n"
+        f"Постоянные факты о себе — в Профиль → «{ui.BTN_PROFILE_AI}» → "
+        f"«{ui.BTN_PROFILE_AI_MEMORY}».\n"
+        f"«{ui.BTN_BACK}» — выход из чата.",
+        reply_markup=coach_chat_kb(),
+    )
+    await callback.answer()
+
+
+async def dispatch_coach_chat(
+    message: Message,
+    state: FSMContext,
+    text: str,
+    *,
+    enter_chat_state: bool = False,
+) -> bool:
+    """Send free text to kind=chat dialog. Returns False if skipped (cooldown/offline/etc)."""
+    if message.from_user is None:
+        return False
+    text = (text or "").strip()
+    if not text:
+        return False
+
+    data = await state.get_data()
+    last_ts = float(data.get("chat_last_ts") or 0)
+    now = time.monotonic()
+    if last_ts and (now - last_ts) < CHAT_COOLDOWN_SEC:
+        wait = int(CHAT_COOLDOWN_SEC - (now - last_ts)) + 1
+        await message.answer(f"Подожди ещё {wait} с перед следующим вопросом.")
+        return False
+
+    status = await get_nn_status(force=True)
+    if status != NnStatus.online:
+        await message.answer(
+            f"{format_nn_status_line(status)}\nЧат недоступен — нейросеть офлайн."
+        )
+        return False
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.full_name or "Athlete",
+        )
+        if not user.onboarding_done:
+            await message.answer("Сначала /start — нужно пройти онбординг.")
+            if enter_chat_state:
+                await state.clear()
+            return False
+        user_id = user.id
+
+    if enter_chat_state:
+        await state.set_state(CoachSG.chatting)
+    await state.update_data(chat_last_ts=now)
+
+    recent_screen: list = []
+    try:
+        from app.services.chat_tail import recent_chat_tail
+
+        async with SessionLocal() as session:
+            recent_screen = await recent_chat_tail(
+                session, message.from_user.id, limit=2
+            )
+    except Exception:
+        recent_screen = []
+
+    waiting = await message.answer(f"{ui.ICO_NN} Думаю…")
+    asyncio.create_task(
+        run_coach_and_reply(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            user_id=user_id,
+            kind="chat",
+            question=text,
+            waiting_message=waiting,
+            recent_screen=recent_screen,
+        )
+    )
+    return True
+
+
+@router.message(CoachSG.chatting, F.text)
+async def coach_chat_message(message: Message, state: FSMContext) -> None:
+    if message.from_user is None or not (message.text or "").strip():
+        return
+    text = message.text.strip()
+    if text in {
+        ui.BTN_WORKOUT,
+        ui.BTN_TODAY,
+        ui.BTN_HISTORY,
+        ui.BTN_PROGRAM,
+        ui.BTN_PROFILE,
+        ui.BTN_COACH,
+        ui.BTN_TENNIS,
+        ui.BTN_ADMIN,
+        ui.BTN_SETTINGS,
+    }:
+        # ClearStateOnMenu already cleared FSM; ignore here if somehow still set
+        await state.clear()
+        return
+
+    await dispatch_coach_chat(message, state, text, enter_chat_state=False)
 
 
 @router.callback_query(F.data == "coach:prompt")
@@ -153,10 +279,15 @@ async def coach_clear_ask(callback: CallbackQuery) -> None:
     if callback.message is None:
         return
     await callback.message.edit_text(
-        f"{ui.ICO_NN} Очистить ваш диалог с нейросетью?\n\n"
-        "Удалится история реплик. Останется только системный промпт "
-        "(он подставляется заново при следующем запросе).\n"
-        "Чужие диалоги и тренировки не трогаются.",
+        ui.confirm_screen(
+            title=f"{ui.ICO_NN} Очистить диалог с нейросетью?",
+            lines=[
+                "Удалится история реплик.",
+                "Останется системный промпт",
+                "(подставится заново при следующем запросе).",
+            ],
+            footer="Чужие диалоги и тренировки не трогаются.",
+        ),
         reply_markup=coach_clear_confirm_kb(),
     )
     await callback.answer()

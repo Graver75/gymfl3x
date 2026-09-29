@@ -157,7 +157,7 @@ async def rebuild_user_exercise_states(
                     st.last_sets = None
                     st.last_difficulty = None
                     st.hard_streak = 0
-                    # keep note — independent of lift history
+                    st.note = None  # session-scoped via ExerciseNoteLog
             elif st is not None:
                 await session.delete(st)
             continue

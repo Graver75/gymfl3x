@@ -1,62 +1,84 @@
 """Default strength standards (BW ratios or reps). Admin edits live in SQLite.
 
-10 levels: 1 = very easy / child-like, 10 = super-athlete.
-Anchors from Strength Level bodyweight ratios (Beginner→Elite),
-then expanded: L1 below Beginner, L10 above Elite.
-Source: https://strengthlevel.com (lat pulldown, seated row, etc.)
+10 levels: 1 = humiliating floor, 10 = immortal ceiling.
+Shape: L2–L6 (Планктон…Зверь) stay close and reachable; L7+ (Чемпион…) harden sharply.
+Each exercise seeds from two anchors: l2 (group median entry) and top (level 10).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+STANDARDS_VERSION = 4
+SETTING_STANDARDS_VERSION = "strength_standards_version"
 
-def _expand10(beg: float, nov: float, mid: float, adv: float, elite: float) -> tuple[float, ...]:
-    """5 SL anchors → 10 strictly increasing thresholds."""
-    vals = (
-        round(beg * 0.55, 3),  # 1 child / very light
-        round(beg, 3),  # 2 beginner
-        round((beg + nov) / 2, 3),  # 3
-        round(nov, 3),  # 4 novice
-        round((nov + mid) / 2, 3),  # 5
-        round(mid, 3),  # 6 intermediate
-        round((mid + adv) / 2, 3),  # 7
-        round(adv, 3),  # 8 advanced
-        round((adv + elite) / 2, 3),  # 9
-        round(elite * 1.18, 3),  # 10 super-athlete
-    )
+# Relative step sizes for transitions 2→3 … 9→10; normalized to hit `top`.
+# Easy through Зверь (…→6), hard wall from Чемпион (6→7) upward.
+_STEP_WEIGHTS = (0.50, 0.55, 0.60, 0.70, 2.20, 2.40, 2.60, 2.80)
+_FEMALE_RATIO = 0.72
+_FEMALE_REPS = 0.85
+
+
+def _ladder(l2: float, top: float) -> tuple[float, ...]:
+    """Build 10 strictly increasing thresholds from entry (L2) and ceiling (L10)."""
+    l2 = float(l2)
+    top = float(top)
+    if top <= l2:
+        raise ValueError("top must be > l2")
+    l1 = round(l2 * 0.85, 3)
+    span = top - l2
+    wsum = sum(_STEP_WEIGHTS)
+    vals = [l1, round(l2, 3)]
+    acc = 0.0
+    for w in _STEP_WEIGHTS:
+        acc += w
+        vals.append(round(l2 + span * (acc / wsum), 3))
+    # Force exact top and enforce strict increase
+    vals[-1] = round(top, 3)
     out = [vals[0]]
     for v in vals[1:]:
         out.append(max(v, out[-1] + 0.01))
+    out[-1] = max(round(top, 3), out[-2] + 0.01)
     return tuple(round(x, 3) for x in out)
 
 
-# Strength Level lat pulldown: M 0.50/0.75/1.00/1.50/1.75, F 0.35/0.50/0.75/0.95/1.25
-LAT_M = _expand10(0.50, 0.75, 1.00, 1.50, 1.75)
-LAT_F = _expand10(0.35, 0.50, 0.75, 0.95, 1.25)
-ROW_M = _expand10(0.50, 0.75, 1.00, 1.50, 1.75)
-ROW_F = _expand10(0.35, 0.50, 0.75, 1.00, 1.30)
-CURL_LEG_M = _expand10(0.50, 0.75, 1.00, 1.50, 2.00)
-CURL_LEG_F = _expand10(0.30, 0.50, 0.75, 1.05, 1.40)
-BENCH_M = _expand10(0.50, 0.75, 1.15, 1.50, 1.85)
-BENCH_F = _expand10(0.25, 0.50, 0.75, 1.00, 1.25)
-OHP_M = _expand10(0.30, 0.45, 0.65, 0.90, 1.15)
-OHP_F = _expand10(0.18, 0.30, 0.45, 0.60, 0.80)
-ISO_M = _expand10(0.15, 0.25, 0.40, 0.55, 0.75)
-ISO_F = _expand10(0.10, 0.18, 0.28, 0.40, 0.55)
-RAISE_M = _expand10(0.08, 0.14, 0.22, 0.32, 0.45)
-RAISE_F = _expand10(0.06, 0.10, 0.16, 0.24, 0.35)
-LEGPRESS_M = _expand10(1.20, 2.00, 3.00, 4.20, 5.50)
-LEGPRESS_F = _expand10(0.80, 1.40, 2.20, 3.20, 4.20)
-CALF_M = _expand10(0.40, 0.70, 1.10, 1.50, 2.00)
-CALF_F = _expand10(0.30, 0.50, 0.80, 1.15, 1.55)
-CRUNCH_M = _expand10(5, 10, 18, 30, 50)
-CRUNCH_F = _expand10(5, 10, 18, 30, 50)
-LEGLIFT_M = _expand10(3, 6, 10, 16, 25)
-LEGLIFT_F = _expand10(2, 5, 8, 14, 22)
+def _pair_ratio(l2: float, top: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    male = _ladder(l2, top)
+    female = _ladder(round(l2 * _FEMALE_RATIO, 3), round(top * _FEMALE_RATIO, 3))
+    return male, female
 
-DEFAULT_ISOLATION_MALE = ISO_M
-DEFAULT_ISOLATION_FEMALE = ISO_F
+
+def _pair_reps(l2: float, top: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    male = _ladder(l2, top)
+    female = _ladder(round(l2 * _FEMALE_REPS, 3), round(top * _FEMALE_REPS, 3))
+    return male, female
+
+
+# --- Male anchors (l2 / top). Female derived. ---
+LAT_M, LAT_F = _pair_ratio(0.80, 1.90)
+LAT_NARROW_M, LAT_NARROW_F = _pair_ratio(0.76, 1.80)
+# Plate-loaded independent-arm pulldown: logged per arm, so ~half a cable stack.
+LAT_LEVER_M, LAT_LEVER_F = _pair_ratio(0.40, 1.05)
+ROW_M, ROW_F = _pair_ratio(0.62, 1.60)
+PULLOVER_M, PULLOVER_F = _pair_ratio(1.00, 2.60)
+CHEST_HS_M, CHEST_HS_F = _pair_ratio(0.24, 1.30)
+OHP_HS_M, OHP_HS_F = _pair_ratio(0.19, 1.00)
+PECK_M, PECK_F = _pair_ratio(0.30, 1.25)
+CURL_M, CURL_F = _pair_ratio(0.29, 1.00)
+HAMMER_CURL_M, HAMMER_CURL_F = _pair_ratio(0.12, 0.60)
+TRI_ROPE_M, TRI_ROPE_F = _pair_ratio(0.22, 0.95)
+TRI_BAR_M, TRI_BAR_F = _pair_ratio(0.28, 1.05)
+FOREARM_REV_M, FOREARM_REV_F = _pair_ratio(0.22, 0.95)
+FOREARM_M, FOREARM_F = _pair_ratio(0.14, 0.70)
+LEGPRESS_M, LEGPRESS_F = _pair_ratio(1.60, 5.50)
+CURL_LEG_M, CURL_LEG_F = _pair_ratio(0.40, 1.70)
+CALF_M, CALF_F = _pair_ratio(0.70, 3.00)
+RAISE_M, RAISE_F = _pair_ratio(0.09, 0.50)
+CRUNCH_M, CRUNCH_F = _pair_reps(14, 80)
+LEGLIFT_M, LEGLIFT_F = _pair_reps(14, 60)
+
+# Default for unknown isolation (sync_standards_from_catalog)
+DEFAULT_ISOLATION_MALE, DEFAULT_ISOLATION_FEMALE = _pair_ratio(0.18, 0.75)
 
 SEED: dict[str, dict[str, Any]] = {
     "верхняя тяга палка": {
@@ -68,8 +90,15 @@ SEED: dict[str, dict[str, Any]] = {
     "верхняя тяга узкий хват": {
         "name": "Верхняя тяга узкий хват",
         "mode": "ratio",
-        "male": tuple(round(x * 0.95, 3) for x in LAT_M),
-        "female": tuple(round(x * 0.95, 3) for x in LAT_F),
+        "male": LAT_NARROW_M,
+        "female": LAT_NARROW_F,
+    },
+    "верхняя тяга рычажная": {
+        "name": "Верхняя тяга рычажная",
+        "mode": "ratio",
+        "male": LAT_LEVER_M,
+        "female": LAT_LEVER_F,
+        "needs_review": True,
     },
     "тяга горизонтального блока": {
         "name": "Тяга горизонтального блока",
@@ -87,64 +116,70 @@ SEED: dict[str, dict[str, Any]] = {
     "hammer strength верхняя грудь": {
         "name": "Hammer Strength верхняя грудь",
         "mode": "ratio",
-        "male": BENCH_M,
-        "female": BENCH_F,
+        "male": CHEST_HS_M,
+        "female": CHEST_HS_F,
     },
     "hammer strength плечи": {
         "name": "Hammer Strength плечи",
         "mode": "ratio",
-        "male": OHP_M,
-        "female": OHP_F,
+        "male": OHP_HS_M,
+        "female": OHP_HS_F,
     },
     "хаммер": {
         "name": "Хаммер",
         "mode": "ratio",
-        "male": BENCH_M,
-        "female": BENCH_F,
+        "male": CHEST_HS_M,
+        "female": CHEST_HS_F,
         "needs_review": True,
     },
     "хаммер плечи": {
         "name": "Хаммер плечи",
         "mode": "ratio",
-        "male": OHP_M,
-        "female": OHP_F,
+        "male": OHP_HS_M,
+        "female": OHP_HS_F,
+    },
+    "хаммер пуловер": {
+        "name": "Хаммер пуловер",
+        "mode": "ratio",
+        "male": PULLOVER_M,
+        "female": PULLOVER_F,
     },
     "бабочка": {
         "name": "Бабочка",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": PECK_M,
+        "female": PECK_F,
     },
     "обабочка": {
         "name": "Обабочка",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": PECK_M,
+        "female": PECK_F,
         "needs_review": True,
     },
     "бицепс": {
         "name": "Бицепс",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": CURL_M,
+        "female": CURL_F,
     },
     "молоточки": {
         "name": "Молоточки",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": HAMMER_CURL_M,
+        "female": HAMMER_CURL_F,
     },
     "трицепс канат": {
         "name": "Трицепс канат",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": TRI_ROPE_M,
+        "female": TRI_ROPE_F,
     },
     "трицепс палка": {
         "name": "Трицепс палка",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": TRI_BAR_M,
+        "female": TRI_BAR_F,
     },
     "махи": {
         "name": "Махи",
@@ -186,14 +221,30 @@ SEED: dict[str, dict[str, Any]] = {
     "суперсет предплечья": {
         "name": "Суперсет предплечья",
         "mode": "ratio",
-        "male": ISO_M,
-        "female": ISO_F,
+        "male": FOREARM_REV_M,
+        "female": FOREARM_REV_F,
         "needs_review": True,
+    },
+    "предплечья обратный хват": {
+        "name": "Предплечья обратный хват",
+        "mode": "ratio",
+        "male": FOREARM_REV_M,
+        "female": FOREARM_REV_F,
+    },
+    "предплечья прямой хват": {
+        "name": "Предплечья прямой хват",
+        "mode": "ratio",
+        "male": FOREARM_M,
+        "female": FOREARM_F,
     },
 }
 
+# Alias keys resolve to canonical standards; duplicate rows are removed on reseed.
 ALIASES: dict[str, str] = {
     "обабочка": "бабочка",
     "крикры": "икры",
     "hammer strength плечи": "хаммер плечи",
 }
+
+# Rows that only exist as aliases — drop from DB on reseed
+ALIAS_ONLY_KEYS = frozenset(ALIASES.keys())

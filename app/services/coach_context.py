@@ -13,6 +13,7 @@ WINDOW_DAYS = {
     "session": 14,
     "week": 365,
     "week_plan": 365,
+    "chat": 365,
     "month": 45,
     "exercise": 45,
     "live_set": 45,
@@ -23,6 +24,7 @@ MAX_SESSIONS = {
     "session": 8,
     "week": 80,
     "week_plan": 80,
+    "chat": 80,
     "month": 18,
     "exercise": 14,
     "live_set": 14,
@@ -32,7 +34,7 @@ MAX_SESSIONS = {
 # Weekly kinds: last N sessions keep full by_ex; older ones are ultra-compact
 WEEKLY_RECENT_SESSIONS = 16
 WEEKLY_BW_POINTS = 52
-WEEKLY_KINDS = frozenset({"week", "week_group", "week_plan"})
+WEEKLY_KINDS = frozenset({"week", "week_group", "week_plan", "chat"})
 NOTE_MAX = 120
 
 
@@ -58,6 +60,11 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
     machine = row.get("machine_name")
     if machine:
         out["m"] = machine
+    pair = row.get("superset_pair_key")
+    if pair:
+        out["ss"] = pair
+    if row.get("bodyweight"):
+        out["bw"] = True
     if row.get("planned_kg") is not None:
         out["pkg"] = row.get("planned_kg")
     if row.get("planned_reps") is not None:
@@ -204,6 +211,8 @@ def _compact_session(
                 "diff": None,
                 "rpe": [],
                 "m": s.get("machine_name"),
+                "ss": s.get("superset_pair_key"),
+                "bw": bool(s.get("bodyweight")),
                 "set_keys": set(),
             },
         )
@@ -217,6 +226,10 @@ def _compact_session(
             slot["rpe"].append(s["rpe_1_10"])
         if s.get("machine_name") and not slot.get("m"):
             slot["m"] = s["machine_name"]
+        if s.get("superset_pair_key") and not slot.get("ss"):
+            slot["ss"] = s["superset_pair_key"]
+        if s.get("bodyweight"):
+            slot["bw"] = True
         slot["set_keys"].add(s.get("set_number"))
     out["by_ex"] = []
     for name, vals in by_ex.items():
@@ -233,6 +246,10 @@ def _compact_session(
         }
         if vals.get("m"):
             row["m"] = vals["m"]
+        if vals.get("ss"):
+            row["ss"] = vals["ss"]
+        if vals.get("bw"):
+            row["bw"] = True
         out["by_ex"].append(row)
     return out
 
@@ -248,7 +265,9 @@ def _avg_rpe(sessions: list[dict[str, Any]]) -> float | None:
     return round(sum(values) / len(values), 2)
 
 
-async def _week_schedule(session: AsyncSession) -> list[dict[str, Any]]:
+async def _week_schedule(
+    session: AsyncSession, *, crew_id: int | None = None
+) -> list[dict[str, Any]]:
     from app.services.reminders import get_template_for_weekday
 
     today = date.today()
@@ -256,7 +275,9 @@ async def _week_schedule(session: AsyncSession) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for offset in range(7):
         day = monday + timedelta(days=offset)
-        tpl = await get_template_for_weekday(session, day.weekday())
+        tpl = await get_template_for_weekday(
+            session, day.weekday(), crew_id=crew_id
+        )
         rows.append(
             {
                 "wd": day.weekday(),
@@ -409,6 +430,13 @@ async def build_coach_context(
                 "ex_id": st.get("exercise_id"),
                 "ex": st.get("exercise_name"),
                 **({"m": st["machine_name"]} if st.get("machine_name") else {}),
+                **(
+                    {"muscles": [x.get("k") for x in (st.get("muscles") or []) if x.get("k")]}
+                    if st.get("muscles")
+                    else {}
+                ),
+                **({"ss": st["superset_pair_key"]} if st.get("superset_pair_key") else {}),
+                **({"bw": True} if st.get("bodyweight") else {}),
                 "ww": st.get("working_weight"),
                 "sw": st.get("suggested_weight"),
                 "last_reps": st.get("last_reps"),
@@ -451,6 +479,37 @@ async def build_coach_context(
         for st in snap.get("exercise_state") or []:
             if st.get("exercise_name") == focus_exercise_name and st.get("machine_name"):
                 focus["machine_name"] = st["machine_name"]
+                break
+
+    live_ss = (live or {}).get("superset_pair_key") if live else None
+    if live_ss:
+        focus["superset_pair_key"] = live_ss
+    elif focus_exercise_id is not None:
+        for st in snap.get("exercise_state") or []:
+            if st.get("exercise_id") == focus_exercise_id and st.get("superset_pair_key"):
+                focus["superset_pair_key"] = st["superset_pair_key"]
+                break
+    elif focus_exercise_name:
+        for st in snap.get("exercise_state") or []:
+            if st.get("exercise_name") == focus_exercise_name and st.get("superset_pair_key"):
+                focus["superset_pair_key"] = st["superset_pair_key"]
+                break
+
+    live_bw = bool((live or {}).get("bw") or (live or {}).get("bodyweight")) if live else False
+    if live_bw:
+        focus["bw"] = True
+        focus["bodyweight"] = True
+    elif focus_exercise_id is not None:
+        for st in snap.get("exercise_state") or []:
+            if st.get("exercise_id") == focus_exercise_id and st.get("bodyweight"):
+                focus["bw"] = True
+                focus["bodyweight"] = True
+                break
+    elif focus_exercise_name:
+        for st in snap.get("exercise_state") or []:
+            if st.get("exercise_name") == focus_exercise_name and st.get("bodyweight"):
+                focus["bw"] = True
+                focus["bodyweight"] = True
                 break
 
     from app.services.progression import PHASE_LABELS
@@ -548,8 +607,32 @@ async def build_coach_context(
                     if kind in {"exercise", "session"}
                     else pa.get("deviated_sets")
                 ),
+                "calibration_sets": pa.get("calibration_sets"),
+                "calibration_notes": (pa.get("calibration_notes") or [])[-20:],
                 "exercises": exercises_pa[:30],
                 "deviations": deviations_pa[-20:],
+            }
+        pc = snap.get("plan_calibration")
+        if pc:
+            by_ex = dict(pc.get("by_exercise") or {})
+            if kind == "exercise" and focus_exercise_id is not None:
+                key = str(focus_exercise_id)
+                by_ex = {key: by_ex[key]} if key in by_ex else {}
+            elif kind == "exercise" and focus_exercise_name:
+                # keys are usually ids; keep full map if name-only focus
+                pass
+            elif kind == "session" and focus_name_set is not None:
+                # keep entries that appear in plan_adherence exercises after filter
+                keep_ids = {
+                    str(e.get("exercise_id"))
+                    for e in (out.get("plan_adherence") or {}).get("exercises") or []
+                    if e.get("exercise_id") is not None
+                }
+                if keep_ids:
+                    by_ex = {k: v for k, v in by_ex.items() if k in keep_ids}
+            out["plan_calibration"] = {
+                "sessions_required": pc.get("sessions_required"),
+                "by_exercise": by_ex,
             }
         wps = snap.get("week_plans") or []
         if wps and kind in WEEKLY_KINDS | {"exercise", "month", "session"}:
@@ -573,7 +656,150 @@ async def build_coach_context(
                 for wp in wps[:40]
             ]
     if kind in WEEKLY_KINDS:
-        out["schedule"] = await _week_schedule(session)
+        crew_id = snap.get("active_crew_id")
+        out["schedule"] = await _week_schedule(session, crew_id=crew_id)
     if live:
         out["live"] = live
+    # live_set: slim calibration for current exercise
+    if kind == "live_set":
+        pc = snap.get("plan_calibration") or {}
+        by_ex = dict(pc.get("by_exercise") or {})
+        slim: dict[str, Any] = {}
+        if focus_exercise_id is not None:
+            key = str(focus_exercise_id)
+            if key in by_ex:
+                slim[key] = by_ex[key]
+        if slim or pc.get("sessions_required"):
+            out["plan_calibration"] = {
+                "sessions_required": pc.get("sessions_required"),
+                "by_exercise": slim,
+            }
+    if kind in {
+        "session",
+        "week",
+        "month",
+        "exercise",
+        "live_set",
+        "week_plan",
+        "chat",
+    }:
+        standards = await _build_standards_block(
+            session,
+            snap,
+            sessions_out=sessions_out,
+            focus_exercise_name=focus_exercise_name,
+            kind=kind,
+        )
+        if standards:
+            out["standards"] = standards
+    if kind in {
+        "session",
+        "week",
+        "month",
+        "exercise",
+        "live_set",
+        "week_plan",
+        "chat",
+    }:
+        from app.services.nn_memory import list_memories
+
+        mems = await list_memories(session, user_id)
+        if mems:
+            out["memory"] = mems
+    return out
+
+
+async def _build_standards_block(
+    session: AsyncSession,
+    snap: dict[str, Any],
+    *,
+    sessions_out: list[dict[str, Any]],
+    focus_exercise_name: str | None,
+    kind: str,
+) -> list[dict[str, Any]]:
+    """Compact strength-level rows for exercises present in context."""
+    from app.services.strength_levels import evaluate_level, get_standard
+
+    user = snap.get("user") or {}
+    bw = user.get("body_weight")
+    sex = user.get("sex")
+    names: list[str] = []
+    if focus_exercise_name:
+        names.append(focus_exercise_name)
+    for ws in sessions_out:
+        for s in ws.get("sets") or []:
+            n = s.get("ex")
+            if n and n not in names:
+                names.append(n)
+        for row in ws.get("by_ex") or []:
+            n = row.get("ex")
+            if n and n not in names:
+                names.append(n)
+    for st in snap.get("exercise_state") or []:
+        n = st.get("exercise_name")
+        if n and n not in names:
+            names.append(n)
+    if kind == "live_set" and focus_exercise_name:
+        names = [focus_exercise_name]
+    names = names[:12]
+
+    out: list[dict[str, Any]] = []
+    for name in names:
+        parts: list[dict] = []
+        for ws in reversed(sessions_out):
+            for s in ws.get("sets") or []:
+                if s.get("ex") == name:
+                    parts.append(
+                        {
+                            "reps": s.get("reps") or 0,
+                            "weight": s.get("kg") or 0,
+                        }
+                    )
+            if parts:
+                break
+            for row in ws.get("by_ex") or []:
+                if row.get("ex") == name:
+                    reps = row.get("reps") or []
+                    kgs = row.get("kg") or []
+                    for i, r in enumerate(reps):
+                        parts.append(
+                            {
+                                "reps": r,
+                                "weight": kgs[i] if i < len(kgs) else 0,
+                            }
+                        )
+            if parts:
+                break
+        if not parts:
+            for st in snap.get("exercise_state") or []:
+                if st.get("exercise_name") == name and st.get("working_weight"):
+                    parts = [
+                        {
+                            "reps": st.get("last_reps") or 8,
+                            "weight": st.get("working_weight"),
+                        }
+                    ]
+                    break
+        std = await get_standard(session, name)
+        lvl = evaluate_level(
+            exercise_name=name,
+            std=std,
+            parts=parts,
+            body_weight=float(bw) if bw else None,
+            sex=sex,
+        )
+        if lvl.missing_standard or lvl.missing_bw:
+            continue
+        out.append(
+            {
+                "ex": name,
+                "lvl": lvl.level_label,
+                "idx": lvl.level_index,
+                "mode": lvl.mode,
+                "val": round(float(lvl.value or 0), 3),
+                "e1rm": round(float(lvl.e1rm), 1) if lvl.e1rm else None,
+                "next": lvl.next_label,
+                "next_th": lvl.next_threshold,
+            }
+        )
     return out

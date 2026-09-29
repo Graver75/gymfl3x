@@ -108,7 +108,7 @@ async def history_home(message: Message, state: FSMContext) -> None:
         return
     await message.answer(
         _home_text(viewing_other=False, label="ты"),
-        reply_markup=main_menu(show_admin=can_open_admin(user)),
+        reply_markup=main_menu(user=user),
     )
     await message.answer(
         "Выбери раздел:",
@@ -298,10 +298,15 @@ async def hist_delete_session_ask(callback: CallbackQuery, state: FSMContext) ->
         when = ui.format_user_date(ws.session_date)
     who = f" атлета {label}" if viewing_other else ""
     await callback.message.edit_text(
-        f"Удалить тренировку{who}?\n"
-        f"{title} · {when}\n\n"
-        "Удалятся все подходы и связанные заметки этой сессии "
-        "(данные для нейросети тоже). Вес тела и текущие рабочие веса упражнений останутся.",
+        ui.confirm_screen(
+            title=f"Удалить тренировку{who}?",
+            lines=[
+                f"{ui.esc(title)} · {ui.esc(when)}",
+                "Подходы и заметки сессии — тоже",
+                "(в т.ч. данные для нейросети).",
+            ],
+            footer="Вес тела и текущие рабочие веса упражнений останутся.",
+        ),
         reply_markup=history_delete_session_kb(session_id),
     )
     await callback.answer()

@@ -38,13 +38,21 @@ async def bot_added_to_group(event: ChatMemberUpdated, bot: Bot) -> None:
                 )
             )
         await session.commit()
+        # Bind crew (1 chat = 1 crew)
+        group = (
+            await session.execute(select(GroupChat).where(GroupChat.chat_id == chat.id))
+        ).scalar_one()
+        from app.services.crew import ensure_crew_for_group
+
+        await ensure_crew_for_group(session, group)
+        await session.commit()
 
     try:
         await bot.send_message(
             chat.id,
             f"{ui.ICO_FIRE} Gymflex на связи.\n"
-            "Утром в тренировочный день напомню программу,\n"
-            "вечером пришлю сводку в формате #деньспины.\n"
+            "Вечером пришлю сводку в формате #деньспины.\n"
+            "Утреннее напоминание можно включить в админке (Часы).\n"
             "Логируйте подходы в личке с ботом.",
         )
     except Exception:

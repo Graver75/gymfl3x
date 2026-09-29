@@ -18,13 +18,19 @@ MAIN_MENU_TEXTS = frozenset(
         ui.BTN_PROGRAM,
         ui.BTN_PROFILE,
         ui.BTN_COACH,
+        ui.BTN_TENNIS,
         ui.BTN_ADMIN,
+        ui.BTN_SETTINGS,
     }
 )
 
 
 class ClearStateOnMenuMiddleware(BaseMiddleware):
-    """Menu buttons always win over a stuck mid-flow FSM state."""
+    """Menu buttons always win over a stuck mid-flow FSM state.
+
+    Exception: onboarding — clearing would drop answers mid-flow and leave
+    the user with onboarding_done=False and empty FSM (common «ошибка»).
+    """
 
     async def __call__(
         self,
@@ -35,5 +41,8 @@ class ClearStateOnMenuMiddleware(BaseMiddleware):
         if isinstance(event, Message) and (event.text or "") in MAIN_MENU_TEXTS:
             state: FSMContext | None = data.get("state")
             if state is not None:
+                cur = await state.get_state()
+                if cur and str(cur).startswith("OnboardingSG:"):
+                    return await handler(event, data)
                 await state.clear()
         return await handler(event, data)

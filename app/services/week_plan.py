@@ -31,9 +31,137 @@ from app.services.reminders import get_template_for_weekday
 logger = logging.getLogger("gymflex.week_plan")
 
 HIDDEN_JOBS = {
-    "week_plan": "Прогноз недели (план kg/reps/RPE)",
-    "program_review": "Разбор программы",
+    "week_plan": "📅 Прогноз недели",
+    "program_review": "📋 Разбор программы",
 }
+
+_SCOPE_RU = {
+    "cron": "авто",
+    "force": "форс",
+    "force:all": "форс · все",
+    "force:me": "форс · мне",
+    "all": "форс · все",
+    "me": "форс · мне",
+}
+
+_REASON_RU = {
+    "fingerprint_unchanged": "без изменений",
+}
+
+
+def _hidden_scope_label(scope: object) -> str:
+    raw = str(scope or "?").strip()
+    return _SCOPE_RU.get(raw, raw)
+
+
+def _hidden_reason_label(reason: object) -> str:
+    raw = str(reason or "").strip()
+    if not raw:
+        return ""
+    return _REASON_RU.get(raw, raw)
+
+
+def format_hidden_hist_entry(h: dict[str, Any], *, full: bool = False) -> str:
+    """One history row for hidden-AI admin screens."""
+    at = ui.format_user_datetime(h.get("at"))
+    if h.get("skipped"):
+        mark = "⏭"
+    elif h.get("ok"):
+        mark = "✅"
+    else:
+        mark = "❌"
+    scope = _hidden_scope_label(h.get("scope"))
+    job = h.get("job") or "week_plan"
+    if job == "program_review":
+        reason = _hidden_reason_label(h.get("reason") or h.get("error"))
+        fp = str(h.get("fingerprint") or "").strip()
+        head = f"{mark} <code>{ui.esc(at)}</code> · <b>программа</b> · {ui.esc(scope)}"
+        bits: list[str] = []
+        if reason:
+            bits.append(ui.esc(reason))
+        if full and fp:
+            bits.append(f"fp <code>{ui.esc(fp[:12])}</code>")
+        elif not reason and fp:
+            bits.append(f"fp <code>{ui.esc(fp[:8])}</code>")
+        if bits:
+            return f"{head}\n   {' · '.join(bits)}"
+        return head
+
+    ok_a = h.get("ok_athletes", "?")
+    n_a = h.get("athletes", "?")
+    saved = h.get("saved", "?")
+    target = h.get("target")
+    try:
+        ok_n = int(ok_a)
+        total_n = int(n_a)
+    except (TypeError, ValueError):
+        ok_n, total_n = -1, -1
+    if h.get("skipped"):
+        mark = "⏭"
+    elif total_n > 0 and ok_n >= total_n:
+        mark = "✅"
+    elif ok_n > 0:
+        mark = "⚠️"  # partial — not all athletes finished OK
+    else:
+        mark = "❌"
+    head = f"{mark} <code>{ui.esc(at)}</code> · <b>прогноз</b> · {ui.esc(scope)}"
+    if target not in (None, "", "?"):
+        detail = f"{ok_a}/{n_a} атл. · +{saved}/{target} упр."
+    else:
+        detail = f"{ok_a}/{n_a} атл. · +{saved} упр."
+    if full:
+        week = ui.format_user_date(h.get("week_start"))
+        if week and week != "—":
+            detail = f"неделя {ui.esc(week)} · {detail}"
+        err = _hidden_reason_label(h.get("error") or h.get("reason"))
+        if err:
+            detail = f"{detail} · {ui.esc(err)}"
+    return f"{head}\n   {detail}"
+
+
+def format_hidden_status_html(*, history: list[dict[str, Any]] | None = None) -> str:
+    """Status block for admin hidden-AI screen."""
+    from app.services.program_review import get_program_review_run_status
+
+    run = get_week_plan_run_status() or get_program_review_run_status()
+    lines = [f"{ui.b(ui.BTN_ADM_HIDDEN_AI)}", ""]
+    if run:
+        started = ui.format_user_datetime(run.get("started_at"))
+        scope = _hidden_scope_label(run.get("scope"))
+        job = run.get("job") or (
+            "program_review"
+            if run.get("phase") in {"prepare", "llm", "save"}
+            else "week_plan"
+        )
+        job_title = (
+            "разбор программы" if job == "program_review" else "прогноз недели"
+        )
+        lines.append("🟢 <b>Выполняется</b>")
+        lines.append(
+            f"с {ui.esc(started)} · {ui.esc(scope)} · {ui.esc(job_title)}"
+        )
+        lines.extend(_format_live_progress_lines(run, job=job))
+    else:
+        lines.append("⚪ <b>Свободно</b> · ничего не крутится")
+    lines.append("")
+    lines.append("<b>Как устроено</b>")
+    lines.append("• результат — в БД / карточке, не в чат атлетам")
+    lines.append("• форс → полный отчёт тебе в личку")
+    lines.append("• авто — вместе с недельным дайджестом")
+    lines.append("• программа — только если fingerprint изменился")
+    hist = history or []
+    if hist:
+        lines.append("")
+        lines.append("<b>История</b>")
+        for h in hist[:8]:
+            lines.append(format_hidden_hist_entry(h))
+            lines.append("")
+        while lines and lines[-1] == "":
+            lines.pop()
+    else:
+        lines.append("")
+        lines.append("<i>История пока пуста.</i>")
+    return "\n".join(lines)
 
 
 def monday_of(d: date) -> date:
@@ -219,9 +347,13 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     if not text:
         return None
     cleaned = text.strip()
+    # Prefer closed fence; else strip a dangling opening ```json
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
     if fence:
         cleaned = fence.group(1).strip()
+    elif cleaned.lstrip().startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned.lstrip(), count=1, flags=re.I)
+        cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
@@ -244,26 +376,59 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 def _salvage_exercises(raw: str) -> list[dict[str, Any]]:
-    """Pull fully-formed exercise objects out of a truncated week_plan JSON."""
+    """Pull fully-formed exercise objects out of truncated week_plan JSON.
+
+    Uses brace-depth scan (not a non-greedy regex) so nested ``sets`` objects
+    do not cut the match short.
+    """
     out: list[dict[str, Any]] = []
-    for m in re.finditer(
-        r'\{\s*"exercise_id"\s*:\s*\d+\s*,[\s\S]*?\}\s*(?=,|\]|$)',
-        raw,
-    ):
-        chunk = m.group(0).rstrip().rstrip(",")
-        if chunk.count("{") != chunk.count("}"):
+    seen: set[int] = set()
+    for m in re.finditer(r'\{\s*"exercise_id"\s*:', raw):
+        start = m.start()
+        depth = 0
+        in_str = False
+        esc = False
+        end: int | None = None
+        for i in range(start, len(raw)):
+            ch = raw[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
             continue
         try:
-            obj = json.loads(chunk)
+            obj = json.loads(raw[start:end])
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and "exercise_id" in obj:
-            out.append(obj)
+        if not isinstance(obj, dict) or "exercise_id" not in obj:
+            continue
+        try:
+            eid = int(obj["exercise_id"])
+        except (TypeError, ValueError):
+            continue
+        if eid in seen:
+            continue
+        seen.add(eid)
+        out.append(obj)
     return out
 
 
-EXERCISE_CHUNK = 5
-WEEK_PLAN_MAX_TOKENS = 4096
+EXERCISE_CHUNK = 4
+WEEK_PLAN_MAX_TOKENS = 6144
 SETTING_LAST_PREVIEW = "hidden_week_plan_last_preview"
 SETTING_RUN_HISTORY = "hidden_week_plan_run_history"
 PREVIEW_CHUNK = 3500
@@ -283,6 +448,46 @@ def get_week_plan_run_status() -> dict[str, Any] | None:
     if _job_running is None:
         return None
     return dict(_job_running)
+
+
+def set_week_plan_progress(**fields: Any) -> None:
+    """Update live progress fields while a job is running (no-op if idle)."""
+    global _job_running
+    if _job_running is None:
+        return
+    _job_running.update(fields)
+    _job_running["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _progress_bar(fraction: float, *, width: int = 10) -> str:
+    frac = max(0.0, min(1.0, float(fraction)))
+    filled = int(round(width * frac))
+    filled = max(0, min(width, filled))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _eta_label(started_at: str | None, done: float, total: float) -> str | None:
+    """Rough ETA from elapsed / progress. Returns Russian short label or None."""
+    if not started_at or total <= 0 or done <= 0:
+        return None
+    try:
+        started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    if elapsed < 5:
+        return None
+    remaining = elapsed * (total - done) / done
+    if remaining < 45:
+        return "~минута"
+    if remaining < 90:
+        return "~1–2 мин"
+    mins = max(1, int(round(remaining / 60)))
+    if mins <= 15:
+        return f"~{mins} мин"
+    return f"~{mins // 5 * 5}+ мин"
 
 
 async def load_run_history(session: AsyncSession) -> list[dict[str, Any]]:
@@ -309,70 +514,89 @@ async def append_run_history(session: AsyncSession, entry: dict[str, Any]) -> No
     await session.commit()
 
 
-def format_hidden_status_html(*, history: list[dict[str, Any]] | None = None) -> str:
-    """Status block for admin hidden-AI screen."""
-    from app.services.program_review import get_program_review_run_status
+def _format_live_progress_lines(run: dict[str, Any], *, job: str) -> list[str]:
+    """Pretty progress block under the running status line."""
+    out: list[str] = [""]
+    if job == "program_review":
+        phase = str(run.get("phase") or "prepare")
+        labels = {
+            "prepare": "сборка программы",
+            "llm": "ждём ответ ИИ…",
+            "save": "сохраняю результат",
+        }
+        step = {"prepare": 1, "llm": 2, "save": 3}.get(phase, 1)
+        frac = step / 3
+        bar = _progress_bar(frac)
+        pct = int(round(frac * 100))
+        out.append(f"<code>{bar}</code>  {pct}%")
+        out.append(f"шаг {step}/3 · {ui.esc(labels.get(phase, phase))}")
+        return out
 
-    run = get_week_plan_run_status() or get_program_review_run_status()
-    lines = [ui.b(ui.BTN_ADM_HIDDEN_AI), ""]
-    if run:
-        started = str(run.get("started_at") or "?")
-        if "T" in started:
-            started = started.replace("T", " ")[:19]
-        scope = run.get("scope") or "?"
-        lines.append("Статус: <b>🟢 выполняется</b>")
-        lines.append(f"с {ui.esc(started)} · {ui.esc(scope)}")
+    total = int(run.get("total_athletes") or 0)
+    done = int(run.get("done_athletes") or 0)
+    ok_n = int(run.get("ok_athletes") or 0)
+    fail_n = int(run.get("fail_athletes") or 0)
+    saved = int(run.get("saved") or 0)
+    cur_code = run.get("current_code")
+    chunk = run.get("chunk")
+    chunks_total = run.get("chunks_total")
+
+    frac_athletes = float(done)
+    if cur_code and chunks_total:
+        try:
+            frac_athletes += max(0, int(chunk or 0)) / max(1, int(chunks_total))
+        except (TypeError, ValueError):
+            pass
+    denom = float(total) if total > 0 else 1.0
+    frac = min(0.99, frac_athletes / denom) if total > 0 else 0.0
+    if done >= total > 0 and not cur_code:
+        frac = 1.0
+    bar = _progress_bar(frac)
+    pct = int(round(frac * 100))
+    out.append(f"<code>{bar}</code>  {pct}%")
+
+    if total > 0:
+        left = max(0, total - done - (1 if cur_code else 0))
+        out.append(
+            f"<b>{done}/{total}</b> атл. готово"
+            + (f" · осталось <b>{left}</b>" if left or cur_code else "")
+        )
     else:
-        lines.append("Статус: <b>⚪ не выполняется</b>")
-    lines.append("")
-    lines.append(
-        "Скрытые job'ы не пишут в чат атлетам — результат в БД / карточке.\n"
-        "После форса полный результат придёт тебе в личку.\n"
-        "Автозапуск: вместе с недельным дайджестом (тот же день/час).\n"
-        "Разбор программы — только если fingerprint изменился."
-    )
-    hist = history or []
-    if hist:
-        lines.append("")
-        lines.append("<b>История</b> (последние):")
-        for h in hist[:10]:
-            at = str(h.get("at") or "?")
-            if "T" in at:
-                at = at.replace("T", " ")[5:16]
-            mark = "✓" if h.get("ok") else "✗"
-            if h.get("skipped"):
-                mark = "⏭"
-            scope = h.get("scope") or "?"
-            job = h.get("job") or "week_plan"
-            if job == "program_review":
-                extra = h.get("reason") or h.get("fingerprint") or ""
-                lines.append(
-                    f"· <code>{ui.esc(at)}</code> {mark} программа · "
-                    f"{ui.esc(scope)} · {ui.esc(str(extra)[:40])}"
-                )
-            else:
-                ok_a = h.get("ok_athletes", "?")
-                n_a = h.get("athletes", "?")
-                saved = h.get("saved", "?")
-                lines.append(
-                    f"· <code>{ui.esc(at)}</code> {mark} {ui.esc(scope)} · "
-                    f"{ok_a}/{n_a} атл. · +{saved} упр."
-                )
-    else:
-        lines.append("")
-        lines.append("<i>История пока пуста.</i>")
-    return "\n".join(lines)
+        out.append("считаю атлетов…")
+
+    if cur_code:
+        chunk_s = ""
+        if chunk and chunks_total:
+            chunk_s = f" · чанк {int(chunk)}/{int(chunks_total)}"
+        out.append(f"сейчас · <b>{ui.esc(str(cur_code))}</b>{chunk_s}")
+
+    bits: list[str] = []
+    if ok_n or fail_n:
+        bits.append(f"ок {ok_n}" + (f" · fail {fail_n}" if fail_n else ""))
+    if saved:
+        bits.append(f"+{saved} упр.")
+    eta = _eta_label(run.get("started_at"), frac_athletes, denom if total else 0)
+    if eta:
+        bits.append(f"⏱ {eta}")
+    if bits:
+        out.append(" · ".join(bits))
+    return out
 
 
 
 async def exercises_for_week(
-    session: AsyncSession, week_start: date
+    session: AsyncSession,
+    week_start: date,
+    *,
+    crew_id: int | None = None,
 ) -> list[TemplateExercise]:
-    """Unique template exercises from schedule Mon–Sun of week_start."""
+    """Unique template exercises from schedule Mon–Sun of week_start (crew-scoped)."""
     by_id: dict[int, TemplateExercise] = {}
     for offset in range(7):
         day = week_start + timedelta(days=offset)
-        tpl = await get_template_for_weekday(session, day.weekday())
+        tpl = await get_template_for_weekday(
+            session, day.weekday(), crew_id=crew_id
+        )
         if not tpl:
             continue
         for ex in tpl.exercises or []:
@@ -397,6 +621,8 @@ def _target_exercises_payload(
                 "exercise_id": ex.id,
                 "name": ex.name,
                 "machine_name": machine,
+                "superset_pair_key": getattr(ex, "superset_pair_key", None),
+                "bodyweight": bool(getattr(ex, "bodyweight", False)),
                 "target_sets": ex.target_sets,
                 "target_reps_min": ex.target_reps_min,
                 "target_reps_max": ex.target_reps_max,
@@ -534,7 +760,13 @@ async def run_week_plan_for_user(
     exercises: list[TemplateExercise] | None = None,
 ) -> dict[str, Any]:
     """Call LLM for one athlete (chunked) and upsert plans. Returns summary dict."""
-    exs = exercises if exercises is not None else await exercises_for_week(session, week_start)
+    exs = (
+        exercises
+        if exercises is not None
+        else await exercises_for_week(
+            session, week_start, crew_id=user.active_crew_id
+        )
+    )
     if not exs:
         return {
             "user_id": user.id,
@@ -565,6 +797,11 @@ async def run_week_plan_for_user(
     for i in range(0, len(exs), EXERCISE_CHUNK):
         chunk = exs[i : i + EXERCISE_CHUNK]
         chunk_i = i // EXERCISE_CHUNK + 1
+        set_week_plan_progress(
+            current_code=user.short_code,
+            chunk=chunk_i,
+            chunks_total=n_chunks,
+        )
         payload = {
             **ctx,
             "kind": "week_plan",
@@ -584,8 +821,27 @@ async def run_week_plan_for_user(
         if not raw:
             errors.append(f"chunk{chunk_i}:llm_empty")
             continue
-        raw_parts.append(raw)
         parsed = extract_json_object(raw)
+        if not parsed:
+            # One retry — И often truncates verbose JSON mid-object
+            raw_retry = await request_coach(
+                kind="week_plan",
+                athlete={
+                    **payload,
+                    "retry": True,
+                    "hint": "Ответ короче: advice ≤2 предложения, только JSON, "
+                    "только exercise_id из target_exercises этого chunk.",
+                },
+                focus={"week_start": week_start.isoformat()},
+                history=[],
+                user_id=user.id,
+                user_label=user.short_code,
+                max_tokens=WEEK_PLAN_MAX_TOKENS,
+            )
+            if raw_retry:
+                raw = raw_retry
+                parsed = extract_json_object(raw)
+        raw_parts.append(raw)
         if not parsed:
             errors.append(f"chunk{chunk_i}:json_parse")
             continue
@@ -593,6 +849,8 @@ async def run_week_plan_for_user(
         if not isinstance(items, list):
             errors.append(f"chunk{chunk_i}:bad_schema")
             continue
+        # Keep only ids from this chunk (model sometimes dumps the whole week)
+        chunk_allowed = {ex.id for ex in chunk}
         chunk_saved = 0
         for item in items:
             if not isinstance(item, dict):
@@ -601,7 +859,7 @@ async def run_week_plan_for_user(
                 ex_id = int(item.get("exercise_id"))
             except (TypeError, ValueError):
                 continue
-            if ex_id not in allowed:
+            if ex_id not in allowed or ex_id not in chunk_allowed:
                 continue
             sets_raw = item.get("sets") or []
             sets: list[dict[str, Any]] = []
@@ -641,6 +899,8 @@ async def run_week_plan_for_user(
         # Release write locks between LLM chunks (SQLite + concurrent live_set)
         if chunk_saved:
             await session.commit()
+        elif items:
+            errors.append(f"chunk{chunk_i}:no_sets_saved")
 
     full_raw = "\n\n---\n\n".join(raw_parts)
     if saved_total > 0:
@@ -687,31 +947,55 @@ async def run_week_plan_batch(
         return {"ok": False, "error": "nn_offline", "week_start": ws.isoformat(), "results": []}
 
     async with SessionLocal() as session:
-        exercises = await exercises_for_week(session, ws)
-        if not exercises:
-            return {
-                "ok": False,
-                "error": "no_exercises",
-                "week_start": ws.isoformat(),
-                "results": [],
-            }
-
         if users is None:
             q = select(User).where(User.onboarding_done.is_(True))
             if only_user_id is not None:
                 q = q.where(User.id == only_user_id)
             users = list((await session.execute(q)).scalars().all())
         user_ids = [u.id for u in users]
-        target_n = len(exercises)
 
     results: list[dict[str, Any]] = []
+    set_week_plan_progress(
+        job="week_plan",
+        total_athletes=len(user_ids),
+        done_athletes=0,
+        ok_athletes=0,
+        fail_athletes=0,
+        saved=0,
+        current_code=None,
+        chunk=None,
+        chunks_total=None,
+        phase="athletes",
+    )
     for uid in user_ids:
         async with SessionLocal() as session:
             user = await session.get(User, uid)
             if not user:
                 continue
             try:
-                exs = await exercises_for_week(session, ws)
+                exs = await exercises_for_week(
+                    session, ws, crew_id=user.active_crew_id
+                )
+            except Exception as exc:
+                logger.exception("week_plan exercises user=%s", uid)
+                results.append(
+                    {
+                        "user_id": uid,
+                        "code": user.short_code,
+                        "ok": False,
+                        "error": str(exc)[:200],
+                        "saved": 0,
+                    }
+                )
+                continue
+            n_chunks = (len(exs) + EXERCISE_CHUNK - 1) // EXERCISE_CHUNK
+            set_week_plan_progress(
+                current_code=user.short_code,
+                chunk=0,
+                chunks_total=n_chunks or None,
+                phase="athlete",
+            )
+            try:
                 res = await run_week_plan_for_user(
                     session, user, week_start=ws, exercises=exs
                 )
@@ -727,6 +1011,18 @@ async def run_week_plan_batch(
                         "saved": 0,
                     }
                 )
+            ok_n = sum(1 for r in results if r.get("ok"))
+            fail_n = sum(1 for r in results if not r.get("ok"))
+            saved_n = sum(int(r.get("saved") or 0) for r in results)
+            set_week_plan_progress(
+                done_athletes=len(results),
+                ok_athletes=ok_n,
+                fail_athletes=fail_n,
+                saved=saved_n,
+                current_code=None,
+                chunk=None,
+                chunks_total=None,
+            )
 
     ok_n = sum(1 for r in results if r.get("ok"))
     saved_n = sum(int(r.get("saved") or 0) for r in results)
@@ -736,7 +1032,7 @@ async def run_week_plan_batch(
         "athletes": len(results),
         "ok_athletes": ok_n,
         "exercises_saved": saved_n,
-        "target_exercise_n": target_n,
+        "target_exercise_n": saved_n,
         "results": results,
     }
 
@@ -909,6 +1205,11 @@ async def maybe_run_scheduled_week_plan(bot: Bot | None = None) -> None:
     """Same hour/weekday as week digests; dedup via RecapSent chat_id=0."""
     global _job_running
     from app.services.reminders import _already_sent, _mark_sent
+    from app.services.scheduled_tasks import is_cancelled_today
+
+    if await is_cancelled_today("week_plan"):
+        logger.info("week_plan scheduled skipped — cancelled today")
+        return
 
     settings = get_settings()
     tz = ZoneInfo(settings.timezone)
@@ -933,8 +1234,12 @@ async def maybe_run_scheduled_week_plan(bot: Bot | None = None) -> None:
             if await _already_sent(session, 0, today, "ai_week_plan"):
                 return
         _job_running = {
+            "job": "week_plan",
             "scope": "cron",
             "started_at": datetime.now(timezone.utc).isoformat(),
+            "total_athletes": 0,
+            "done_athletes": 0,
+            "phase": "start",
         }
         report: dict[str, Any] = {}
         try:
@@ -952,6 +1257,7 @@ async def maybe_run_scheduled_week_plan(bot: Bot | None = None) -> None:
                         "athletes": report.get("athletes"),
                         "ok_athletes": report.get("ok_athletes"),
                         "saved": report.get("exercises_saved"),
+                        "target": report.get("target_exercise_n"),
                         "week_start": report.get("week_start"),
                         "error": report.get("error"),
                     },
@@ -982,7 +1288,7 @@ async def force_week_plan(
     global _job_running
     if _job_running is not None or _job_lock.locked():
         run = get_week_plan_run_status() or {}
-        started = str(run.get("started_at") or "?")
+        started = ui.format_user_datetime(run.get("started_at"))
         return (
             f"Уже выполняется (с {started}, {run.get('scope')}). "
             "Дождись окончания или обнови статус.",
@@ -992,9 +1298,13 @@ async def force_week_plan(
     scope = f"me:{only_user_id}" if only_user_id is not None else "all"
     async with _job_lock:
         _job_running = {
+            "job": "week_plan",
             "scope": scope,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "admin_telegram_id": admin_telegram_id,
+            "total_athletes": 0,
+            "done_athletes": 0,
+            "phase": "start",
         }
         report: dict[str, Any] = {}
         try:
@@ -1009,6 +1319,7 @@ async def force_week_plan(
                         "athletes": report.get("athletes"),
                         "ok_athletes": report.get("ok_athletes"),
                         "saved": report.get("exercises_saved"),
+                        "target": report.get("target_exercise_n"),
                         "week_start": report.get("week_start"),
                         "error": report.get("error"),
                     },

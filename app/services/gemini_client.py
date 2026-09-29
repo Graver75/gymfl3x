@@ -87,8 +87,15 @@ async def generate_content(
     history: list[dict[str, str]] | None = None,
     max_output_tokens: int = 1024,
     model: str | None = None,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
 ) -> GeminiResult:
-    """Call Gemini generateContent. Never raises."""
+    """Call Gemini generateContent. Never raises.
+
+    Optional image_bytes → multimodal (inline_data part on the last user turn).
+    """
+    import base64
+
     settings = get_settings()
     key = (settings.gemini_api_key or "").strip()
     if not key:
@@ -106,7 +113,19 @@ async def generate_content(
         if not text:
             continue
         contents.append({"role": g_role, "parts": [{"text": text}]})
-    contents.append({"role": "user", "parts": [{"text": user_text}]})
+
+    user_parts: list[dict[str, Any]] = [{"text": user_text}]
+    if image_bytes:
+        mime = (image_mime or "image/jpeg").strip() or "image/jpeg"
+        user_parts.append(
+            {
+                "inline_data": {
+                    "mime_type": mime,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }
+            }
+        )
+    contents.append({"role": "user", "parts": user_parts})
 
     payload: dict[str, Any] = {
         "contents": contents,

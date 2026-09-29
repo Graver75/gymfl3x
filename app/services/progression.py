@@ -36,6 +36,9 @@ def suggest_next_weight(
     state: UserExerciseState | None,
 ) -> tuple[float, str]:
     """Return (suggested_weight, explanation)."""
+    if is_bodyweight(exercise):
+        return 0.0, "свой вес — прогресс по повторам"
+
     step = exercise.weight_step or 2.5
     target_sets = exercise.target_sets
     reps_min = exercise.target_reps_min
@@ -70,15 +73,23 @@ def suggest_next_weight(
     return weight, "вес без изменений"
 
 
+def is_bodyweight(exercise) -> bool:
+    return bool(getattr(exercise, "bodyweight", False))
+
+
 def format_block(reps: int, weight: float, sets_count: int) -> str:
     if weight <= 0:
-        return f"{reps}×отказ×{sets_count}" if reps else f"отказ×{sets_count}"
+        if reps <= 0:
+            return f"отказ×{sets_count}"
+        return f"{reps}×{sets_count}"
     return f"{reps}×{weight:g}×{sets_count}"
 
 
 def format_segment(reps: int, weight: float) -> str:
     if reps <= 0:
-        return f"отказ×{weight:g}" if weight else "отказ"
+        return f"отказ×{weight:g}" if weight > 0 else "отказ"
+    if weight <= 0:
+        return f"{reps}"
     return f"{reps}×{weight:g}"
 
 

@@ -1,47 +1,70 @@
 from __future__ import annotations
 
+import logging
+
 from aiogram import F, Router
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from app import ui_copy as ui
+from app.db.models import TrainingPhase
 from app.db.session import SessionLocal
 from app.filters import PrivateChat
 from app.keyboards import main_menu, onboarding_sex_kb, skip_kb
 from app.middlewares.menu_reset import MAIN_MENU_TEXTS
 from app.services.progression import PHASE_LABELS
 from app.services.user_actions import log_action
-from app.services.users import apply_onboarding, can_open_admin, get_or_create_user
+from app.services.users import apply_onboarding, default_short_code, get_or_create_user
 from app.states import OnboardingSG
 
 router = Router(name="start")
 router.message.filter(PrivateChat())
 router.callback_query.filter(PrivateChat())
 
+logger = logging.getLogger("gymflex.start")
+
+_ONB_REQUIRED = ("display_name", "body_weight")
+
+
+def _phase_label(phase: object) -> str:
+    if isinstance(phase, TrainingPhase):
+        return PHASE_LABELS.get(phase, str(phase.value))
+    try:
+        return PHASE_LABELS.get(TrainingPhase(str(phase)), str(phase))
+    except Exception:
+        return str(phase or "—")
+
 
 async def _onboarding_done_welcome(message: Message, user) -> None:
     sex_label = "Ж" if user.sex == "female" else ("М" if user.sex == "male" else "—")
     text = (
         f"{ui.ICO_DONE} Готово!\n"
+        f"Код в сводке: {ui.b(user.short_code)} "
+        f"(первая буква имени, сменить можно в {ui.BTN_PROFILE})\n"
         f"Пол для уровней: {ui.b(sex_label)}\n"
-        f"Фаза прогрессии: {PHASE_LABELS[user.phase]}\n\n"
+        f"Фаза прогрессии: {_phase_label(user.phase)}\n\n"
         "• медовый месяц (&lt;6 мес) — быстрее поднимаем вес\n"
         "• средний (6–18) — умеренно\n"
         "• плато (&gt;18) — сначала повторы, потом вес\n\n"
-        f"Фазу и пол можно сменить в {ui.BTN_PROFILE}.\n"
-        "Админ задаёт общую программу — она read-only для остальных.\n\n"
-        "Команды: /today /program /profile /admin"
+        f"Фазу и пол можно сменить в {ui.BTN_PROFILE}.\n\n"
+        f"{ui.b('Тусовка')}\n"
+        "Добавь этого бота в чат друзей из зала — вечером будет общая сводка.\n"
+        "Или попроси админа тусовки синхронизировать состав.\n\n"
+        "Команды: /today /program /profile"
     )
-    kb = main_menu(show_admin=can_open_admin(user))
+    kb = main_menu(user=user)
     try:
         await message.answer(text, reply_markup=kb)
     except Exception:
-        # Never leave the user without a reply keyboard after onboarding.
-        await message.answer(
-            f"{ui.ICO_DONE} Онбординг сохранён. Меню внизу.",
-            reply_markup=kb,
-        )
+        logger.exception("onboarding welcome failed")
+        try:
+            await message.answer(
+                f"{ui.ICO_DONE} Онбординг сохранён. Меню внизу.",
+                reply_markup=kb,
+            )
+        except Exception:
+            logger.exception("onboarding welcome fallback failed")
 
 
 async def _bail_if_already_onboarded(message: Message, state: FSMContext) -> bool:
@@ -55,18 +78,47 @@ async def _bail_if_already_onboarded(message: Message, state: FSMContext) -> boo
             message.from_user.full_name or "Athlete",
         )
         done = bool(user.onboarding_done)
-        show_admin = can_open_admin(user)
         name = user.display_name
     if not done:
         return False
     await state.clear()
-    # Menu button will be handled by its own handler after clear; for free text:
     if (message.text or "") not in MAIN_MENU_TEXTS:
         await message.answer(
             f"{ui.ICO_WAVE} {ui.b(name)}, онбординг уже пройден. Меню внизу.",
-            reply_markup=main_menu(show_admin=show_admin),
+            reply_markup=main_menu(user=user),
         )
     return True
+
+
+async def _bail_callback_if_done(callback: CallbackQuery, state: FSMContext) -> bool:
+    if callback.from_user is None:
+        return True
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        done = bool(user.onboarding_done)
+    if not done:
+        return False
+    await state.clear()
+    await callback.answer("Онбординг уже пройден", show_alert=True)
+    if callback.message:
+        await callback.message.answer(
+            f"{ui.ICO_WAVE} Меню внизу.",
+            reply_markup=main_menu(user=user),
+        )
+    return True
+
+
+async def _restart_onboarding(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(OnboardingSG.display_name)
+    await message.answer(
+        f"{ui.ICO_WAVE} Привет! Это {ui.b('Gymflex')} — бот для логов в качалке.\n\n"
+        f"{ui.b('Сначала онбординг.')} Как тебя называть?"
+    )
 
 
 @router.message(CommandStart())
@@ -74,31 +126,71 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
     if message.from_user is None:
         return
 
-    async with SessionLocal() as session:
-        user = await get_or_create_user(
-            session,
-            message.from_user.id,
-            message.from_user.full_name or message.from_user.username or "Athlete",
-        )
-
-    payload = (command.args or "").strip()
-    if user.onboarding_done:
-        await state.clear()
-        text = (
-            f"{ui.ICO_WAVE} Привет, {ui.b(user.display_name)}!\n"
-            f"Код в сводке: {ui.b(user.short_code)}\n"
-            f"Фаза: {ui.b(PHASE_LABELS[user.phase])}\n\n"
-            "Кнопки меню внизу — /start каждый раз не нужен."
-        )
-        await message.answer(text, reply_markup=main_menu(show_admin=can_open_admin(user)))
-        if payload == "workout":
-            await message.answer(f"Жми «{ui.b(ui.BTN_WORKOUT)}», чтобы начать лог.")
+    try:
+        async with SessionLocal() as session:
+            user = await get_or_create_user(
+                session,
+                message.from_user.id,
+                message.from_user.full_name or message.from_user.username or "Athlete",
+            )
+            done = bool(user.onboarding_done)
+            display_name = user.display_name
+            short_code = user.short_code
+            phase = user.phase
+    except Exception:
+        logger.exception("cmd_start get_or_create_user failed")
+        await message.answer("Не удалось открыть профиль. Попробуй /start ещё раз.")
         return
 
-    await state.set_state(OnboardingSG.display_name)
+    payload = (command.args or "").strip()
+    if done:
+        await state.clear()
+        text = (
+            f"{ui.ICO_WAVE} Привет, {ui.b(display_name)}!\n"
+            f"Код в сводке: {ui.b(short_code)}\n"
+            f"Фаза: {ui.b(_phase_label(phase))}\n\n"
+            "Кнопки меню внизу — /start каждый раз не нужен."
+        )
+        await message.answer(text, reply_markup=main_menu(user=user))
+        if payload == "workout":
+            from app.handlers.workout import start_workout_from_deeplink
+
+            try:
+                await start_workout_from_deeplink(message, state)
+            except Exception:
+                logger.exception("deeplink workout failed")
+                await message.answer(
+                    f"Жми «{ui.b(ui.BTN_WORKOUT)}», чтобы начать лог."
+                )
+        return
+
+    # Mid-flow /start → soft restart (fresh answers)
+    await _restart_onboarding(message, state)
+
+
+@router.message(StateFilter(OnboardingSG), F.text.in_(MAIN_MENU_TEXTS))
+async def onb_block_menu(message: Message, state: FSMContext) -> None:
+    """Menu taps must not steal onboarding (middleware also keeps FSM)."""
+    if await _bail_if_already_onboarded(message, state):
+        return
+    cur = await state.get_state()
+    hint = "ответь на вопрос выше"
+    if cur == OnboardingSG.sex.state:
+        hint = "выбери пол кнопками ниже"
+        await message.answer(
+            f"Сначала закончи онбординг — {hint}.",
+            reply_markup=onboarding_sex_kb(),
+        )
+        return
+    if cur == OnboardingSG.height.state:
+        await message.answer(
+            f"Сначала закончи онбординг — укажи рост или нажми «{ui.BTN_SKIP}».",
+            reply_markup=skip_kb(),
+        )
+        return
     await message.answer(
-        f"{ui.ICO_WAVE} Привет! Это {ui.b('Gymflex')} — бот для логов в качалке.\n\n"
-        f"{ui.b('Сначала онбординг.')} Как тебя называть?"
+        f"Сначала закончи онбординг — {hint}.\n"
+        "Или /start, чтобы начать заново."
     )
 
 
@@ -107,40 +199,13 @@ async def onb_name(message: Message, state: FSMContext) -> None:
     if await _bail_if_already_onboarded(message, state):
         return
     name = (message.text or "").strip()
+    if name.startswith("/"):
+        await message.answer("Напиши имя текстом, без команды.")
+        return
     if len(name) < 1:
         await message.answer("Нужно имя.")
         return
     await state.update_data(display_name=name[:64])
-    await state.set_state(OnboardingSG.short_code)
-    default = name[0].upper()
-    await message.answer(
-        f"Короткий код для сводки в чат (как «И» или «К»).\n"
-        f"Можно одним символом. Предлагаю: {default}"
-    )
-
-
-@router.message(OnboardingSG.short_code)
-async def onb_code(message: Message, state: FSMContext) -> None:
-    if await _bail_if_already_onboarded(message, state):
-        return
-    if message.from_user is None:
-        return
-    code = (message.text or "").strip().upper()
-    if not (1 <= len(code) <= 4):
-        await message.answer("Код 1–4 символа.")
-        return
-    async with SessionLocal() as session:
-        from app.services.users import short_code_taken
-
-        user = await get_or_create_user(
-            session,
-            message.from_user.id,
-            message.from_user.full_name or "Athlete",
-        )
-        if await short_code_taken(session, code, exclude_user_id=user.id):
-            await message.answer("Этот код уже занят. Выбери другой.")
-            return
-    await state.update_data(short_code=code)
     await state.set_state(OnboardingSG.age)
     await message.answer("Сколько тебе полных лет? Числом, например 28.")
 
@@ -149,8 +214,9 @@ async def onb_code(message: Message, state: FSMContext) -> None:
 async def onb_age(message: Message, state: FSMContext) -> None:
     if await _bail_if_already_onboarded(message, state):
         return
+    raw = (message.text or "").strip().replace(",", ".")
     try:
-        age = int((message.text or "").strip())
+        age = int(float(raw))
         if not (10 <= age <= 100):
             raise ValueError
     except ValueError:
@@ -165,8 +231,10 @@ async def onb_age(message: Message, state: FSMContext) -> None:
 async def onb_weight(message: Message, state: FSMContext) -> None:
     if await _bail_if_already_onboarded(message, state):
         return
+    raw = (message.text or "").strip().lower().replace(",", ".")
+    raw = raw.replace("кг", "").replace("kg", "").strip()
     try:
-        weight = float((message.text or "").replace(",", "."))
+        weight = float(raw)
         if not (30 < weight < 300):
             raise ValueError
     except ValueError:
@@ -187,10 +255,15 @@ async def _ask_sex(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(OnboardingSG.height, F.data == "onb:skip_height")
 async def onb_skip_height(callback: CallbackQuery, state: FSMContext) -> None:
+    if await _bail_callback_if_done(callback, state):
+        return
     await state.update_data(height_cm=None)
     if callback.message:
         await _ask_sex(callback.message, state)
-    await callback.answer()
+    try:
+        await callback.answer()
+    except Exception:
+        pass
 
 
 @router.message(OnboardingSG.height)
@@ -198,15 +271,19 @@ async def onb_height(message: Message, state: FSMContext) -> None:
     if await _bail_if_already_onboarded(message, state):
         return
     text = (message.text or "").strip().lower()
-    if text in {"-", "skip", "пропустить", "нет"}:
+    if text in {"-", "skip", "пропустить", "нет", ui.BTN_SKIP.lower()}:
         height = None
     else:
+        raw = text.replace(",", ".").replace("см", "").replace("cm", "").strip()
         try:
-            height = float(text.replace(",", "."))
+            height = float(raw)
             if not (120 < height < 250):
                 raise ValueError
         except ValueError:
-            await message.answer("Рост в см или «пропустить».")
+            await message.answer(
+                "Рост в см (например 178) или нажми «Пропустить».",
+                reply_markup=skip_kb(),
+            )
             return
     await state.update_data(height_cm=height)
     await _ask_sex(message, state)
@@ -214,6 +291,8 @@ async def onb_height(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(OnboardingSG.sex, F.data.startswith("onb:sex:"))
 async def onb_sex(callback: CallbackQuery, state: FSMContext) -> None:
+    if await _bail_callback_if_done(callback, state):
+        return
     if callback.data is None:
         return
     sex = callback.data.split(":")[-1]
@@ -226,7 +305,34 @@ async def onb_sex(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.answer(
             "Сколько месяцев уже занимаешься? Числом, например 3 или 24."
         )
-    await callback.answer("Ок")
+    try:
+        await callback.answer("Ок")
+    except Exception:
+        pass
+
+
+@router.message(OnboardingSG.sex)
+async def onb_sex_text(message: Message, state: FSMContext) -> None:
+    """Typed answer instead of buttons — guide back to keyboard."""
+    if await _bail_if_already_onboarded(message, state):
+        return
+    text = (message.text or "").strip().lower()
+    mapped = None
+    if text in {"м", "муж", "мужской", "male", "m"}:
+        mapped = "male"
+    elif text in {"ж", "жен", "женский", "female", "f"}:
+        mapped = "female"
+    if mapped:
+        await state.update_data(sex=mapped)
+        await state.set_state(OnboardingSG.experience)
+        await message.answer(
+            "Сколько месяцев уже занимаешься? Числом, например 3 или 24."
+        )
+        return
+    await message.answer(
+        "Выбери пол кнопками ниже (или напиши М / Ж):",
+        reply_markup=onboarding_sex_kb(),
+    )
 
 
 @router.message(OnboardingSG.experience)
@@ -235,8 +341,12 @@ async def onb_experience(message: Message, state: FSMContext) -> None:
         return
     if await _bail_if_already_onboarded(message, state):
         return
+    raw = (message.text or "").strip().lower().replace(",", ".")
+    for junk in ("мес", "месяц", "месяца", "месяцев", "m", "mo"):
+        raw = raw.replace(junk, "")
+    raw = raw.strip()
     try:
-        months = int((message.text or "").strip())
+        months = int(float(raw))
         if months < 0 or months > 600:
             raise ValueError
     except ValueError:
@@ -244,29 +354,46 @@ async def onb_experience(message: Message, state: FSMContext) -> None:
         return
 
     data = await state.get_data()
+    missing = [k for k in _ONB_REQUIRED if not data.get(k)]
+    if missing:
+        await message.answer(
+            "Данные онбординга сбились. Начни заново: /start"
+        )
+        await state.clear()
+        return
     if data.get("sex") not in {"male", "female"}:
         await _ask_sex(message, state)
         return
 
-    async with SessionLocal() as session:
-        user = await get_or_create_user(
-            session,
-            message.from_user.id,
-            message.from_user.full_name or "Athlete",
+    try:
+        async with SessionLocal() as session:
+            user = await get_or_create_user(
+                session,
+                message.from_user.id,
+                message.from_user.full_name or "Athlete",
+            )
+            display_name = str(data["display_name"])
+            user = await apply_onboarding(
+                session,
+                user,
+                display_name=display_name,
+                short_code=default_short_code(display_name),
+                body_weight=float(data["body_weight"]),
+                height_cm=data.get("height_cm"),
+                experience_months=months,
+                sex=data.get("sex"),
+                age=data.get("age"),
+            )
+            uid = user.id
+            short_code = user.short_code
+    except Exception:
+        logger.exception("apply_onboarding failed tg=%s", message.from_user.id)
+        await message.answer(
+            "Не удалось сохранить профиль. Попробуй ещё раз число месяцев "
+            "или /start заново."
         )
-        user = await apply_onboarding(
-            session,
-            user,
-            display_name=data["display_name"],
-            short_code=data["short_code"],
-            body_weight=data["body_weight"],
-            height_cm=data.get("height_cm"),
-            experience_months=months,
-            sex=data.get("sex"),
-            age=data.get("age"),
-        )
-        uid = user.id
+        return
 
-    await log_action(uid, "onboarding.done", detail=user.short_code)
+    await log_action(uid, "onboarding.done", detail=short_code)
     await state.clear()
     await _onboarding_done_welcome(message, user)
