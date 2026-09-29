@@ -852,8 +852,9 @@ async def prop_pick_archive(callback: CallbackQuery, state: FSMContext) -> None:
         await session.commit()
         text = render_template(draft, ti)
         added = item.name
+        names = [str(ex.get("name") or "упр.") for ex in draft["templates"][ti].get("exercises") or []]
     await state.clear()
-    await safe_edit_text(callback.message, text, reply_markup=proposal_template_kb(draft, pid, ti))
+    await safe_edit_text(callback.message, text, reply_markup=proposal_template_kb(pid, ti, names))
     await callback.answer(f"В черновик: {added}")
 
 
@@ -965,8 +966,9 @@ async def prop_photo_receive(message: Message, state: FSMContext) -> None:
         await session.commit()
         text = render_template(draft, int(ti))
         added = draft_card.name
+        names = [str(ex.get("name") or "упр.") for ex in draft["templates"][int(ti)].get("exercises") or []]
     await _edit_stored(
-        message.bot, state, text, proposal_template_kb(draft, int(pid), int(ti))
+        message.bot, state, text, proposal_template_kb(int(pid), int(ti), names)
     )
     await state.clear()
     await message.answer(f"В черновик: {added}. Живая программа не менялась.")
