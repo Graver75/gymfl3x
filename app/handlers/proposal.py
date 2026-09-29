@@ -637,12 +637,14 @@ def _add_pool_text() -> str:
 
 
 def _add_pool_kb(pid: int, ti: int) -> InlineKeyboardMarkup:
+    from app.ui_buttons import btn, cta, ok
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=ui.BTN_REPLACE_POOL, callback_data=f"prop:pool:{pid}:{ti}")],
-            [InlineKeyboardButton(text=ui.BTN_REPLACE_NEW, callback_data=f"prop:own:{pid}:{ti}")],
-            [InlineKeyboardButton(text=ui.BTN_REPLACE_PHOTO, callback_data=f"prop:ph:{pid}:{ti}")],
-            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:t:{pid}:{ti}")],
+            [btn(ui.BTN_REPLACE_POOL, f"prop:pool:{pid}:{ti}")],
+            [ok(ui.BTN_REPLACE_NEW, f"prop:own:{pid}:{ti}")],
+            [cta(ui.BTN_REPLACE_PHOTO, f"prop:ph:{pid}:{ti}")],
+            [btn(ui.BTN_BACK, f"prop:t:{pid}:{ti}")],
         ]
     )
 
@@ -1200,7 +1202,11 @@ async def prop_photo_take(callback: CallbackQuery, state: FSMContext) -> None:
         }
     note = await _save_into_draft(callback, state, item_fields=fields)
     if note and note.startswith("В черновик"):
-        await callback.message.answer(note)
+        await safe_edit_text(
+            callback.message,
+            note,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
         await callback.answer("В черновик")
     else:
         await callback.answer(note or "Не вышло", show_alert=True)
@@ -1226,7 +1232,11 @@ async def prop_photo_save(callback: CallbackQuery, state: FSMContext) -> None:
     }
     note = await _save_into_draft(callback, state, item_fields=fields)
     if note and note.startswith("В черновик"):
-        await callback.message.answer(note)
+        await safe_edit_text(
+            callback.message,
+            note,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
         await callback.answer("В черновик")
     else:
         await callback.answer(note or "Не вышло", show_alert=True)

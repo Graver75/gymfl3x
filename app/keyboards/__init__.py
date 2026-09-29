@@ -1653,10 +1653,7 @@ def program_card_kb(alarm_level: int | None, *, can_change: bool = False) -> Inl
     if can_change:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text=ui.BTN_PROGRAM_EDIT,
-                    callback_data="prop:start",
-                )
+                cta(ui.BTN_PROGRAM_EDIT, "prop:start")
             ]
         )
     rows.append(
@@ -3243,19 +3240,29 @@ def tennis_stats_kb() -> InlineKeyboardMarkup:
     )
 
 
-def _prop_btn(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text[:60], callback_data=data)
+def _prop_btn(text: str, data: str, *, kind: str | None = None) -> InlineKeyboardButton:
+    """Same colors as the rest of the bot: ok / bad / cta / ai, otherwise plain."""
+    label = text[:60]
+    if kind == "ok":
+        return ok(label, data)
+    if kind == "bad":
+        return bad(label, data)
+    if kind == "cta":
+        return cta(label, data)
+    if kind == "ai":
+        return ai(label, data)
+    return btn(label, data)
 
 
 def proposal_home_kb(pid: int, names: list[str], *, can_submit: bool) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for i, name in enumerate(names):
         rows.append([_prop_btn(f"{i + 1}. {name}", f"prop:t:{pid}:{i}")])
-    rows.append([_prop_btn("Добавить шаблон", f"prop:nt:{pid}")])
-    rows.append([_prop_btn("График недели", f"prop:sc:{pid}")])
+    rows.append([_prop_btn("➕ Добавить шаблон", f"prop:nt:{pid}", kind="ok")])
+    rows.append([_prop_btn("📅 График недели", f"prop:sc:{pid}")])
     if can_submit:
-        rows.append([_prop_btn(ui.BTN_PROPOSAL_SUBMIT, f"prop:go:{pid}")])
-    rows.append([_prop_btn(ui.BTN_PROPOSAL_CANCEL, f"prop:x:{pid}")])
+        rows.append([_prop_btn(ui.BTN_PROPOSAL_SUBMIT, f"prop:go:{pid}", kind="ok")])
+    rows.append([_prop_btn(ui.BTN_PROPOSAL_CANCEL, f"prop:x:{pid}", kind="bad")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3263,9 +3270,9 @@ def proposal_template_kb(pid: int, ti: int, exercises: list[str]) -> InlineKeybo
     rows: list[list[InlineKeyboardButton]] = []
     for i, name in enumerate(exercises):
         rows.append([_prop_btn(f"{i + 1}. {name}", f"prop:e:{pid}:{ti}:{i}")])
-    rows.append([_prop_btn("Добавить упражнение", f"prop:ne:{pid}:{ti}")])
-    rows.append([_prop_btn("Переименовать", f"prop:rt:{pid}:{ti}")])
-    rows.append([_prop_btn("Удалить", f"prop:dt:{pid}:{ti}")])
+    rows.append([_prop_btn("➕ Добавить упражнение", f"prop:ne:{pid}:{ti}", kind="ok")])
+    rows.append([_prop_btn("✏️ Переименовать", f"prop:rt:{pid}:{ti}")])
+    rows.append([_prop_btn("🗑️ Удалить", f"prop:dt:{pid}:{ti}", kind="bad")])
     rows.append([_prop_btn(ui.BTN_BACK, f"prop:h:{pid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3273,9 +3280,9 @@ def proposal_template_kb(pid: int, ti: int, exercises: list[str]) -> InlineKeybo
 def proposal_exercise_kb(pid: int, ti: int, ei: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_prop_btn("Переименовать", f"prop:re:{pid}:{ti}:{ei}")],
-            [_prop_btn("Сеты и повторы", f"prop:se:{pid}:{ti}:{ei}")],
-            [_prop_btn("Удалить", f"prop:de:{pid}:{ti}:{ei}")],
+            [_prop_btn("✏️ Переименовать", f"prop:re:{pid}:{ti}:{ei}")],
+            [_prop_btn("🎯 Сеты и повторы", f"prop:se:{pid}:{ti}:{ei}")],
+            [_prop_btn("🗑️ Удалить", f"prop:de:{pid}:{ti}:{ei}", kind="bad")],
             [_prop_btn(ui.BTN_BACK, f"prop:t:{pid}:{ti}")],
         ]
     )
@@ -3298,8 +3305,8 @@ def proposal_preview_kb(pid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [_prop_btn(ui.BTN_PROPOSAL_REWRITE, f"prop:rw:{pid}")],
-            [_prop_btn(ui.BTN_PROPOSAL_REASK, f"prop:ai:{pid}")],
-            [_prop_btn(ui.BTN_PROPOSAL_SEND, f"prop:ok:{pid}")],
+            [_prop_btn(ui.BTN_PROPOSAL_REASK, f"prop:ai:{pid}", kind="ai")],
+            [_prop_btn(ui.BTN_PROPOSAL_SEND, f"prop:ok:{pid}", kind="ok")],
             [_prop_btn(ui.BTN_PROPOSAL_BACK, f"prop:bd:{pid}")],
         ]
     )
@@ -3309,8 +3316,8 @@ def proposal_vote_kb(pid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                _prop_btn(ui.BTN_VOTE_YES, f"prop:v:{pid}:y"),
-                _prop_btn(ui.BTN_VOTE_NO, f"prop:v:{pid}:n"),
+                _prop_btn(ui.BTN_VOTE_YES, f"prop:v:{pid}:y", kind="ok"),
+                _prop_btn(ui.BTN_VOTE_NO, f"prop:v:{pid}:n", kind="bad"),
             ]
         ]
     )
@@ -3319,7 +3326,7 @@ def proposal_vote_kb(pid: int) -> InlineKeyboardMarkup:
 def proposal_delete_kb(yes_data: str, back_data: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_prop_btn("Да, удалить", yes_data)],
+            [_prop_btn("🗑️ Да, удалить", yes_data, kind="bad")],
             [_prop_btn(ui.BTN_BACK, back_data)],
         ]
     )
@@ -3328,7 +3335,7 @@ def proposal_delete_kb(yes_data: str, back_data: str) -> InlineKeyboardMarkup:
 def proposal_cancel_kb(pid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_prop_btn("Да, отменить", f"prop:xy:{pid}")],
+            [_prop_btn("Да, отменить", f"prop:xy:{pid}", kind="bad")],
             [_prop_btn(ui.BTN_BACK, f"prop:h:{pid}")],
         ]
     )
@@ -3337,8 +3344,8 @@ def proposal_cancel_kb(pid: int) -> InlineKeyboardMarkup:
 def proposal_exists_kb(pid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_prop_btn("Продолжить", f"prop:c:{pid}")],
-            [_prop_btn(ui.BTN_PROPOSAL_CANCEL, f"prop:x:{pid}")],
+            [_prop_btn("Продолжить", f"prop:c:{pid}", kind="ok")],
+            [_prop_btn(ui.BTN_PROPOSAL_CANCEL, f"prop:x:{pid}", kind="bad")],
         ]
     )
 
