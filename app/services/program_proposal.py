@@ -464,6 +464,11 @@ def add_exercise(
     rmin: int,
     rmax: int,
     step: float,
+    *,
+    machine_name: str | None = None,
+    muscle_groups: str | None = None,
+    superset_pair_key: str | None = None,
+    bodyweight: bool = False,
 ) -> str | None:
     err = _bounds(draft, ti)
     if err:
@@ -477,10 +482,10 @@ def add_exercise(
             "key": new_key("ex"),
             "live_id": None,
             "name": name[:128],
-            "machine_name": None,
-            "muscle_groups": None,
-            "superset_pair_key": None,
-            "bodyweight": False,
+            "machine_name": (machine_name or None),
+            "muscle_groups": muscle_groups,
+            "superset_pair_key": superset_pair_key,
+            "bodyweight": bool(bodyweight),
             "position": len(exercises),
             "target_sets": int(sets),
             "target_reps_min": int(rmin),

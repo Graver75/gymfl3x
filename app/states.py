@@ -91,4 +91,5 @@ class ProposalSG(StatesGroup):
     template_name = State()
     exercise_name = State()
     exercise_targets = State()
+    photo_wait = State()
     blurb = State()

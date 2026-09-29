@@ -9,12 +9,12 @@ from datetime import datetime, timezone
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app import ui_copy as ui
-from app.db.models import Crew, ProgramProposal, ProgramProposalVote, User
+from app.db.models import Crew, ExerciseArchive, ProgramProposal, ProgramProposalVote, User
 from app.db.session import SessionLocal
 from app.filters import PrivateChat
 from app.keyboards import (
@@ -628,14 +628,157 @@ async def prop_exercise(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+def _add_pool_text() -> str:
+    return (
+        f"➕ {ui.b('Добавить упражнение')}\n\n"
+        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        "<i>В черновик шаблона · живая программа не меняется.</i>"
+    )
+
+
+def _add_pool_kb(pid: int, ti: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=ui.BTN_REPLACE_POOL, callback_data=f"prop:pool:{pid}:{ti}")],
+            [InlineKeyboardButton(text=ui.BTN_REPLACE_NEW, callback_data=f"prop:own:{pid}:{ti}")],
+            [InlineKeyboardButton(text=ui.BTN_REPLACE_PHOTO, callback_data=f"prop:ph:{pid}:{ti}")],
+            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:t:{pid}:{ti}")],
+        ]
+    )
+
+
+def _pool_list_kb(pid: int, ti: int, candidates: list, page: int) -> InlineKeyboardMarkup:
+    from app.services.exercise_replace import candidate_button_label
+
+    page_size = 8
+    start = page * page_size
+    chunk = candidates[start : start + page_size]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=candidate_button_label(c),
+                callback_data=f"prop:pk:{pid}:{ti}:{c.archive.id}",
+            )
+        ]
+        for c in chunk
+    ]
+    pages = max(1, (len(candidates) + page_size - 1) // page_size) if candidates else 1
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"prop:pp:{pid}:{ti}:{page - 1}"))
+    if pages > 1:
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"prop:pp:{pid}:{ti}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if not chunk:
+        rows.append([InlineKeyboardButton(text="Пусто", callback_data="adm:noop")])
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:ne:{pid}:{ti}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _draft_pool(session, user, draft: dict, ti: int):
+    from app.data.muscle_groups import parse_muscle_groups
+    from app.services.archive import list_archive_visible, name_key
+    from app.services.exercise_replace import ReplaceCandidate, muscle_diff
+
+    exclude = {
+        name_key(ex.get("name") or "")
+        for ex in (draft["templates"][ti].get("exercises") or [])
+    }
+    items = await list_archive_visible(
+        session,
+        viewer_user_id=user.id,
+        crew_id=user.active_crew_id,
+        prefer_personal=True,
+    )
+    candidates = []
+    for item in items:
+        if name_key(item.name) in exclude:
+            continue
+        cand_m = parse_muscle_groups(item.muscle_groups)
+        diff = muscle_diff([], cand_m)
+        candidates.append(
+            ReplaceCandidate(
+                archive=item,
+                source_muscles=[],
+                cand_muscles=cand_m,
+                shared=diff.shared,
+                missing=diff.missing,
+                extra=diff.extra,
+                primary_match=False,
+                shared_count=0,
+                jaccard=0.0,
+                has_muscles=bool(cand_m),
+                is_mine=item.owner_user_id == user.id,
+            )
+        )
+    candidates.sort(key=lambda c: c.score_key)
+    return candidates
+
+
+async def _open_draft_pool(callback: CallbackQuery, pid: int, ti: int, page: int) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        row, err = await _author_draft(session, pid, user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return
+        draft = parse_draft(row.draft_json)
+        if not (0 <= ti < len(draft["templates"])):
+            await callback.answer("Нет шаблона", show_alert=True)
+            return
+        candidates = await _draft_pool(session, user, draft, ti)
+        title_name = draft["templates"][ti].get("name") or "шаблон"
+    title = (
+        f"📚 {ui.b('Мои и архив')}\n"
+        f"<i>в черновик «{ui.esc(title_name)}» · живая программа не меняется</i>"
+    )
+    await safe_edit_text(
+        callback.message,
+        title,
+        reply_markup=_pool_list_kb(pid, ti, candidates, page),
+    )
+    await callback.answer()
+
+
 @priv.callback_query(F.data.regexp(r"^prop:ne:\d+:\d+$"))
 async def prop_new_ex(callback: CallbackQuery, state: FSMContext) -> None:
+    """Same pool as a workout add: mine/archive, create your own, photo."""
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     parts = callback.data.split(":")
-    pid_s = parts[-2]
-    ti_s = parts[-1]
-    pid, ti = int(pid_s), int(ti_s)
+    pid, ti = int(parts[-2]), int(parts[-1])
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, pid, user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return
+    await state.clear()
+    await state.update_data(proposal_id=pid, ti=ti, mode="add")
+    await _remember(state, callback.message)
+    await safe_edit_text(callback.message, _add_pool_text(), reply_markup=_add_pool_kb(pid, ti))
+    await callback.answer()
+
+
+@priv.callback_query(F.data.regexp(r"^prop:own:\d+:\d+$"))
+async def prop_own_ex(callback: CallbackQuery, state: FSMContext) -> None:
+    """Create-your-own starts only after this tap."""
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    parts = callback.data.split(":")
+    pid, ti = int(parts[-2]), int(parts[-1])
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
@@ -647,8 +790,193 @@ async def prop_new_ex(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(ProposalSG.exercise_name)
     await state.update_data(proposal_id=pid, ti=ti, mode="new")
     await _remember(state, callback.message)
-    await callback.message.answer("Название упражнения:")
+    await callback.message.answer("Название своего упражнения:")
     await callback.answer()
+
+
+@priv.callback_query(F.data.regexp(r"^prop:pool:\d+:\d+$"))
+async def prop_pool(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None:
+        return
+    parts = callback.data.split(":")
+    pid, ti = int(parts[-2]), int(parts[-1])
+    await state.clear()
+    await _open_draft_pool(callback, pid, ti, page=0)
+
+
+@priv.callback_query(F.data.regexp(r"^prop:pp:\d+:\d+:\d+$"))
+async def prop_pool_page(callback: CallbackQuery) -> None:
+    if callback.data is None:
+        return
+    parts = callback.data.split(":")
+    pid, ti, page = int(parts[-3]), int(parts[-2]), int(parts[-1])
+    await _open_draft_pool(callback, pid, ti, page=page)
+
+
+@priv.callback_query(F.data.regexp(r"^prop:pk:\d+:\d+:\d+$"))
+async def prop_pick_archive(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    parts = callback.data.split(":")
+    pid, ti, arch_id = int(parts[-3]), int(parts[-2]), int(parts[-1])
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, pid, user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return
+        item = await session.get(ExerciseArchive, arch_id)
+        if item is None:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return
+        draft = parse_draft(row.draft_json)
+        msg = add_exercise(
+            draft,
+            ti,
+            item.name,
+            int(item.target_sets or 3),
+            int(item.target_reps_min or 8),
+            int(item.target_reps_max or 12),
+            float(item.weight_step or 2.5),
+            machine_name=getattr(item, "machine_name", None),
+            muscle_groups=getattr(item, "muscle_groups", None),
+            superset_pair_key=getattr(item, "superset_pair_key", None),
+            bodyweight=bool(getattr(item, "bodyweight", False)),
+        )
+        if msg:
+            await callback.answer(msg, show_alert=True)
+            return
+        row.draft_json = dump_draft(draft)
+        await session.commit()
+        text = render_template(draft, ti)
+        added = item.name
+    await state.clear()
+    await safe_edit_text(callback.message, text, reply_markup=proposal_template_kb(draft, pid, ti))
+    await callback.answer(f"В черновик: {added}")
+
+
+@priv.callback_query(F.data.regexp(r"^prop:ph:\d+:\d+$"))
+async def prop_photo_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    parts = callback.data.split(":")
+    pid, ti = int(parts[-2]), int(parts[-1])
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, pid, user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return
+    await state.set_state(ProposalSG.photo_wait)
+    await state.update_data(proposal_id=pid, ti=ti, mode="photo")
+    await _remember(state, callback.message)
+    await safe_edit_text(
+        callback.message,
+        "Пришли фото тренажёра.\nРаспознанное попадёт в черновик, не в живую программу.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:ne:{pid}:{ti}")]]
+        ),
+    )
+    await callback.answer()
+
+
+@priv.message(ProposalSG.photo_wait, F.photo)
+async def prop_photo_receive(message: Message, state: FSMContext) -> None:
+    from io import BytesIO
+
+    from app.services.machine_card import recognize_machine_photo
+
+    if message.from_user is None or not message.photo:
+        return
+    data = await state.get_data()
+    pid = data.get("proposal_id")
+    ti = data.get("ti")
+    if pid is None or ti is None:
+        await message.answer("Черновик потерялся. Открой шаблон снова.")
+        await state.clear()
+        return
+    buf = BytesIO()
+    await message.bot.download(message.photo[-1], destination=buf)
+    image_bytes = buf.getvalue()
+    if not image_bytes:
+        await message.answer("Не удалось скачать фото. Пришли ещё раз.")
+        return
+    async with SessionLocal() as session:
+        from app.services.archive import list_archive_visible
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(
+            session, message.from_user.id, message.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        visible = await list_archive_visible(
+            session,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+            prefer_personal=True,
+        )
+        known = [{"name": a.name, "machine_name": a.machine_name} for a in visible[:40]]
+        uid, ulabel = user.id, user.display_name
+    wait = await message.answer("Смотрю фото…")
+    draft_card, err = await recognize_machine_photo(
+        image_bytes=image_bytes,
+        image_mime="image/jpeg",
+        user_id=uid,
+        user_label=ulabel,
+        known_cards=known,
+    )
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    if err or not draft_card:
+        await message.answer((err or "Не разобрал фото.") + " Пришли другое или вернись назад.")
+        return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, message.from_user.id, message.from_user.full_name or "Athlete"
+        )
+        row, aerr = await _author_draft(session, int(pid), user.id)
+        if aerr or row is None:
+            await message.answer(aerr or "Нет черновика")
+            await state.clear()
+            return
+        draft = parse_draft(row.draft_json)
+        msg = add_exercise(
+            draft,
+            int(ti),
+            draft_card.name,
+            int(draft_card.target_sets or 3),
+            int(draft_card.target_reps_min or 8),
+            int(draft_card.target_reps_max or 12),
+            float(draft_card.weight_step or 2.5),
+            machine_name=draft_card.machine_name,
+            muscle_groups=draft_card.muscle_groups_json(),
+            bodyweight=bool(draft_card.bodyweight),
+        )
+        if msg:
+            await message.answer(msg)
+            return
+        row.draft_json = dump_draft(draft)
+        await session.commit()
+        text = render_template(draft, int(ti))
+        added = draft_card.name
+    await _edit_stored(
+        message.bot, state, text, proposal_template_kb(draft, int(pid), int(ti))
+    )
+    await state.clear()
+    await message.answer(f"В черновик: {added}. Живая программа не менялась.")
+
+
+@priv.message(ProposalSG.photo_wait)
+async def prop_photo_need(message: Message) -> None:
+    await message.answer("Нужно именно фото тренажёра. Или «Назад» в сообщении выше.")
+
+
 
 
 @priv.callback_query(F.data.regexp(r"^prop:re:\d+:\d+:\d+$"))
