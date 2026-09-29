@@ -877,7 +877,7 @@ async def prop_photo_start(callback: CallbackQuery, state: FSMContext) -> None:
     await _remember(state, callback.message)
     await safe_edit_text(
         callback.message,
-        "Пришли фото тренажёра.\nРаспознанное попадёт в черновик, не в живую программу.",
+        "📷 Пришли <b>фото тренажёра</b>\nСначала карточка и совпадения. В черновик — только после подтверждения.",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:ne:{pid}:{ti}")]]
         ),
@@ -887,6 +887,7 @@ async def prop_photo_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @priv.message(ProposalSG.photo_wait, F.photo)
 async def prop_photo_receive(message: Message, state: FSMContext) -> None:
+    """Recognize, then the same match list / machine card as a workout photo."""
     from io import BytesIO
 
     from app.services.machine_card import recognize_machine_photo
@@ -923,7 +924,7 @@ async def prop_photo_receive(message: Message, state: FSMContext) -> None:
         known = [{"name": a.name, "machine_name": a.machine_name} for a in visible[:40]]
         uid, ulabel = user.id, user.display_name
     wait = await message.answer("Смотрю фото…")
-    draft_card, err = await recognize_machine_photo(
+    card, err = await recognize_machine_photo(
         image_bytes=image_bytes,
         image_mime="image/jpeg",
         user_id=uid,
@@ -934,44 +935,11 @@ async def prop_photo_receive(message: Message, state: FSMContext) -> None:
         await wait.delete()
     except Exception:
         pass
-    if err or not draft_card:
+    if err or not card:
         await message.answer((err or "Не разобрал фото.") + " Пришли другое или вернись назад.")
         return
-    async with SessionLocal() as session:
-        user = await get_or_create_user(
-            session, message.from_user.id, message.from_user.full_name or "Athlete"
-        )
-        row, aerr = await _author_draft(session, int(pid), user.id)
-        if aerr or row is None:
-            await message.answer(aerr or "Нет черновика")
-            await state.clear()
-            return
-        draft = parse_draft(row.draft_json)
-        msg = add_exercise(
-            draft,
-            int(ti),
-            draft_card.name,
-            int(draft_card.target_sets or 3),
-            int(draft_card.target_reps_min or 8),
-            int(draft_card.target_reps_max or 12),
-            float(draft_card.weight_step or 2.5),
-            machine_name=draft_card.machine_name,
-            muscle_groups=draft_card.muscle_groups_json(),
-            bodyweight=bool(draft_card.bodyweight),
-        )
-        if msg:
-            await message.answer(msg)
-            return
-        row.draft_json = dump_draft(draft)
-        await session.commit()
-        text = render_template(draft, int(ti))
-        added = draft_card.name
-        names = [str(ex.get("name") or "упр.") for ex in draft["templates"][int(ti)].get("exercises") or []]
-    await _edit_stored(
-        message.bot, state, text, proposal_template_kb(int(pid), int(ti), names)
-    )
-    await state.clear()
-    await message.answer(f"В черновик: {added}. Живая программа не менялась.")
+    await state.update_data(repl_draft=card.to_fsm(), repl_field=None)
+    await _offer_photo_matches(message, state, edit=False, who=message)
 
 
 @priv.message(ProposalSG.photo_wait)
@@ -979,6 +947,435 @@ async def prop_photo_need(message: Message) -> None:
     await message.answer("Нужно именно фото тренажёра. Или «Назад» в сообщении выше.")
 
 
+def _photo_card(data: dict):
+    from app.services.machine_card import MachineCardDraft
+
+    return MachineCardDraft.from_fsm(data.get("repl_draft"))
+
+
+def _photo_card_text(card, *, foot: str) -> str:
+    from app.data.muscle_groups import format_muscles_ru
+
+    load = "свой вес" if card.bodyweight else "внешний вес"
+    muscles = format_muscles_ru(card.muscle_groups) or "—"
+    machine = (card.machine_name or "").strip() or "—"
+    target = (
+        f"{card.target_sets}×{card.target_reps_min}-{card.target_reps_max}"
+        f" · шаг {card.weight_step:g} кг"
+    )
+    body = (
+        f"{ui.b(card.name)}\n"
+        f"<code>{ui.esc(machine)}</code>\n"
+        f"💪 {ui.esc(muscles)}\n"
+        f"⚖️ {ui.esc(load)} · {ui.ICO_TARGET} {ui.b(target)}"
+    )
+    if card.confidence is not None:
+        body += f"\n<i>ИИ {card.confidence:.0%}</i>"
+    if not card.muscle_groups:
+        body += "\n⚠ мышцы не указаны — нажми «Мышцы»"
+    head = f"📷 {ui.b('Фото в черновик')}"
+    return f"{head}\n\n{ui.card(body)}\n\n{foot}"
+
+
+def _photo_matches_kb(matches: list, pid: int, ti: int) -> InlineKeyboardMarkup:
+    from app.ui_buttons import btn, ok
+
+    rows = [
+        [btn(f"📦 Взять: {label[:40]}", f"prop:phk:{arch_id}")]
+        for arch_id, label in matches[:5]
+    ]
+    rows.append([ok(ui.BTN_REPLACE_NEW, "prop:phcard")])
+    rows.append([btn(ui.BTN_BACK, f"prop:ne:{pid}:{ti}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _photo_draft_kb(card, *, had_matches: bool, pid: int, ti: int) -> InlineKeyboardMarkup:
+    from app.ui_buttons import btn, ok
+
+    load = "⚖️ → Свой вес" if not card.bodyweight else "⚖️ → Внешний вес"
+    back = "prop:phmatches" if had_matches else f"prop:ne:{pid}:{ti}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("✏️ Название", "prop:phf:name"), btn("🏋️ Тренажёр", "prop:phf:mach")],
+            [btn("💪 Мышцы", "prop:phmus"), btn("🎯 Цель", "prop:phf:tgt")],
+            [btn(load, "prop:phbw")],
+            [ok("✅ В черновик", "prop:phsave")],
+            [btn(ui.BTN_BACK, back)],
+        ]
+    )
+
+
+def _matches_from_state(data: dict) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for row in data.get("repl_match_list") or []:
+        try:
+            out.append((int(row[0]), str(row[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
+async def _photo_match_list(who, card) -> list[tuple[int, str]]:
+    from app.services.crew import fix_active_crew
+    from app.services.machine_card import find_card_duplicates
+
+    tg = who.from_user
+    async with SessionLocal() as session:
+        user = await get_or_create_user(session, tg.id, tg.full_name or "Athlete")
+        await fix_active_crew(session, user)
+        dups = await find_card_duplicates(
+            session,
+            name=card.name,
+            machine_name=card.machine_name,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+            muscles=card.muscle_groups,
+        )
+        return dups.take_existing_candidates()
+
+
+async def _show_photo_matches(target, state: FSMContext, matches: list, *, edit: bool) -> None:
+    data = await state.get_data()
+    card = _photo_card(data)
+    if card is None:
+        return
+    pid, ti = int(data["proposal_id"]), int(data["ti"])
+    await state.set_state(ProposalSG.photo_card)
+    text = _photo_card_text(card, foot="✅ <b>Найдено!</b> Вот:")
+    kb = _photo_matches_kb(matches, pid, ti)
+    if edit and hasattr(target, "edit_text"):
+        await safe_edit_text(target, text, reply_markup=kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _show_photo_card(target, state: FSMContext, *, edit: bool) -> None:
+    data = await state.get_data()
+    card = _photo_card(data)
+    if card is None:
+        return
+    pid, ti = int(data["proposal_id"]), int(data["ti"])
+    await state.set_state(ProposalSG.photo_card)
+    text = _photo_card_text(
+        card,
+        foot=(
+            f"🧰 Карточка попадёт в черновик шаблона. "
+            f"Живая программа не меняется, пока все не проголосуют «да»."
+        ),
+    )
+    kb = _photo_draft_kb(card, had_matches=bool(data.get("repl_had_matches")), pid=pid, ti=ti)
+    if edit and hasattr(target, "edit_text"):
+        await safe_edit_text(target, text, reply_markup=kb)
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _offer_photo_matches(target, state: FSMContext, *, edit: bool, who) -> None:
+    data = await state.get_data()
+    card = _photo_card(data)
+    if card is None:
+        return
+    matches = await _photo_match_list(who, card)
+    if not matches:
+        await state.update_data(repl_had_matches=False, repl_match_list=None)
+        await _show_photo_card(target, state, edit=edit)
+        return
+    await state.update_data(
+        repl_had_matches=True,
+        repl_match_list=[[int(i), str(lab)] for i, lab in matches],
+    )
+    await _show_photo_matches(target, state, matches, edit=edit)
+
+
+async def _save_into_draft(actor, state: FSMContext, *, item_fields: dict) -> str | None:
+    """Write one exercise into the proposal draft. Returns an error, or None."""
+    data = await state.get_data()
+    pid = data.get("proposal_id")
+    ti = data.get("ti")
+    if pid is None or ti is None or actor.from_user is None:
+        return "Черновик потерялся. Открой шаблон снова."
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, actor.from_user.id, actor.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, int(pid), user.id)
+        if err or row is None:
+            return err or "Нет черновика"
+        draft = parse_draft(row.draft_json)
+        msg = add_exercise(
+            draft,
+            int(ti),
+            item_fields["name"],
+            int(item_fields["target_sets"]),
+            int(item_fields["target_reps_min"]),
+            int(item_fields["target_reps_max"]),
+            float(item_fields["weight_step"]),
+            machine_name=item_fields.get("machine_name"),
+            muscle_groups=item_fields.get("muscle_groups"),
+            superset_pair_key=item_fields.get("superset_pair_key"),
+            bodyweight=bool(item_fields.get("bodyweight")),
+        )
+        if msg:
+            return msg
+        row.draft_json = dump_draft(draft)
+        await session.commit()
+        text = render_template(draft, int(ti))
+        names = [
+            str(ex.get("name") or "упр.")
+            for ex in draft["templates"][int(ti)].get("exercises") or []
+        ]
+        added = item_fields["name"]
+    bot = getattr(actor, "bot", None)
+    if bot is None and getattr(actor, "message", None) is not None:
+        bot = actor.message.bot
+    await _edit_stored(
+        bot, state, text, proposal_template_kb(int(pid), int(ti), names)
+    )
+    await state.clear()
+    return f"В черновик: {added}. Живая программа не менялась."
+
+
+@priv.callback_query(F.data == "prop:phcard")
+async def prop_photo_card(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    if _photo_card(await state.get_data()) is None:
+        await callback.answer("Карточка потерялась, пришли фото снова", show_alert=True)
+        return
+    await _show_photo_card(callback.message, state, edit=True)
+    await callback.answer()
+
+
+@priv.callback_query(F.data == "prop:phmatches")
+async def prop_photo_back_matches(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    card = _photo_card(data)
+    matches = _matches_from_state(data)
+    if not matches and card is not None:
+        matches = await _photo_match_list(callback, card)
+    if matches and card is not None:
+        await state.update_data(
+            repl_had_matches=True,
+            repl_match_list=[[int(i), str(lab)] for i, lab in matches],
+        )
+        await _show_photo_matches(callback.message, state, matches, edit=True)
+        await callback.answer()
+        return
+    pid, ti = data.get("proposal_id"), data.get("ti")
+    if pid is None or callback.message is None:
+        await callback.answer("Назад", show_alert=True)
+        return
+    await safe_edit_text(
+        callback.message,
+        _add_pool_text(),
+        reply_markup=_add_pool_kb(int(pid), int(ti)),
+    )
+    await state.set_state(None)
+    await callback.answer()
+
+
+@priv.callback_query(F.data.regexp(r"^prop:phk:\d+$"))
+async def prop_photo_take(callback: CallbackQuery, state: FSMContext) -> None:
+    """Pick an existing archive card into the draft. Does not touch the live program."""
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    arch_id = int(callback.data.split(":")[-1])
+    async with SessionLocal() as session:
+        item = await session.get(ExerciseArchive, arch_id)
+        if item is None:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return
+        fields = {
+            "name": item.name,
+            "target_sets": int(item.target_sets or 3),
+            "target_reps_min": int(item.target_reps_min or 8),
+            "target_reps_max": int(item.target_reps_max or 12),
+            "weight_step": float(item.weight_step or 2.5),
+            "machine_name": getattr(item, "machine_name", None),
+            "muscle_groups": getattr(item, "muscle_groups", None),
+            "superset_pair_key": getattr(item, "superset_pair_key", None),
+            "bodyweight": bool(getattr(item, "bodyweight", False)),
+        }
+    note = await _save_into_draft(callback, state, item_fields=fields)
+    if note and note.startswith("В черновик"):
+        await callback.message.answer(note)
+        await callback.answer("В черновик")
+    else:
+        await callback.answer(note or "Не вышло", show_alert=True)
+
+
+@priv.callback_query(F.data == "prop:phsave")
+async def prop_photo_save(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    card = _photo_card(await state.get_data())
+    if card is None or not card.name or card.name == "?":
+        await callback.answer("Сначала задай название", show_alert=True)
+        return
+    fields = {
+        "name": card.name,
+        "target_sets": int(card.target_sets or 3),
+        "target_reps_min": int(card.target_reps_min or 8),
+        "target_reps_max": int(card.target_reps_max or 12),
+        "weight_step": float(card.weight_step or 2.5),
+        "machine_name": card.machine_name,
+        "muscle_groups": card.muscle_groups_json(),
+        "bodyweight": bool(card.bodyweight),
+    }
+    note = await _save_into_draft(callback, state, item_fields=fields)
+    if note and note.startswith("В черновик"):
+        await callback.message.answer(note)
+        await callback.answer("В черновик")
+    else:
+        await callback.answer(note or "Не вышло", show_alert=True)
+
+
+@priv.callback_query(F.data == "prop:phbw")
+async def prop_photo_bw(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    raw = dict(data.get("repl_draft") or {})
+    if not raw:
+        await callback.answer("Карточка потерялась", show_alert=True)
+        return
+    raw["bodyweight"] = not bool(raw.get("bodyweight"))
+    await state.update_data(repl_draft=raw)
+    await _show_photo_card(callback.message, state, edit=True)
+    await callback.answer("Свой вес" if raw["bodyweight"] else "Внешний вес")
+
+
+_PHOTO_FIELD_PROMPTS = {
+    "name": "Новое название:",
+    "mach": "Тренажёр (бренд/тип), или «-» чтобы очистить:",
+    "tgt": "Цель: подходы повторы_мин повторы_макс [шаг_кг]\nПример: 3 8 12 2.5",
+}
+
+
+@priv.callback_query(F.data.in_({"prop:phf:name", "prop:phf:mach", "prop:phf:tgt"}))
+async def prop_photo_field_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.data is None:
+        return
+    if _photo_card(await state.get_data()) is None:
+        await callback.answer("Карточка потерялась, пришли фото снова", show_alert=True)
+        return
+    field = callback.data.split(":")[-1]
+    await state.update_data(repl_field=field)
+    await state.set_state(ProposalSG.photo_field)
+    await callback.message.answer(_PHOTO_FIELD_PROMPTS[field])
+    await callback.answer()
+
+
+def _parse_photo_targets(text: str):
+    parts = text.replace(",", ".").split()
+    try:
+        sets = int(parts[0])
+        rmin = int(parts[1])
+        rmax = int(parts[2]) if len(parts) > 2 else rmin
+        step = float(parts[3]) if len(parts) > 3 else 2.5
+    except (ValueError, IndexError):
+        return None
+    if sets < 1 or rmin < 1 or rmax < rmin or step < 0:
+        return None
+    return sets, rmin, rmax, step
+
+
+@priv.message(ProposalSG.photo_field)
+async def prop_photo_field_save(message: Message, state: FSMContext) -> None:
+    raw = " ".join((message.text or "").split())
+    data = await state.get_data()
+    field = data.get("repl_field")
+    draft = dict(data.get("repl_draft") or {})
+    if not draft or field not in _PHOTO_FIELD_PROMPTS:
+        await message.answer("Карточка потерялась, пришли фото снова.")
+        return
+    if field == "name":
+        if len(raw) < 2:
+            await message.answer("Название хотя бы из 2 символов.")
+            return
+        draft["name"] = raw[:128]
+    elif field == "mach":
+        draft["machine_name"] = None if raw.lower() in {"-", "—", "нет", ""} else raw[:128]
+    else:
+        parsed = _parse_photo_targets(raw)
+        if not parsed:
+            await message.answer("Формат: 3 8 12 2.5")
+            return
+        (
+            draft["target_sets"],
+            draft["target_reps_min"],
+            draft["target_reps_max"],
+            draft["weight_step"],
+        ) = parsed
+    await state.update_data(repl_draft=draft, repl_field=None)
+    if field in {"name", "mach"}:
+        await _offer_photo_matches(message, state, edit=False, who=message)
+    else:
+        await _show_photo_card(message, state, edit=False)
+
+
+@priv.callback_query(F.data == "prop:phmus")
+async def prop_photo_muscles(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    await _render_photo_muscles(callback.message, state, 0)
+    await callback.answer()
+
+
+async def _render_photo_muscles(message: Message, state: FSMContext, zone_idx: int) -> None:
+    from app.data.muscle_groups import format_muscles_ru
+    from app.keyboards import muscle_groups_kb
+
+    data = await state.get_data()
+    keys = list((data.get("repl_draft") or {}).get("muscle_groups") or [])
+    await state.set_state(ProposalSG.photo_card)
+    await safe_edit_text(
+        message,
+        f"💪 Мышцы: {format_muscles_ru(keys)}\n<i>Первая отмеченная = основная.</i>",
+        reply_markup=muscle_groups_kb(
+            selected=keys,
+            zone_idx=zone_idx,
+            callback_prefix="prop:phm",
+            back_cb="prop:phcard",
+        ),
+    )
+
+
+@priv.callback_query(F.data.startswith("prop:phm:"))
+async def prop_photo_muscles_action(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.data is None:
+        return
+    from app.data.muscle_groups import MUSCLE_KEYS, MUSCLE_ZONES
+
+    parts = callback.data.split(":")
+    action = parts[2]
+    if action == "done":
+        await _show_photo_card(callback.message, state, edit=True)
+        await callback.answer()
+        return
+    data = await state.get_data()
+    draft = dict(data.get("repl_draft") or {})
+    if not draft:
+        await callback.answer("Карточка потерялась", show_alert=True)
+        return
+    arg = int(parts[3])
+    if action == "z":
+        await _render_photo_muscles(callback.message, state, arg)
+        await callback.answer()
+        return
+    key = MUSCLE_KEYS[arg]
+    keys = list(draft.get("muscle_groups") or [])
+    if key in keys:
+        keys.remove(key)
+    else:
+        keys.append(key)
+    draft["muscle_groups"] = keys
+    await state.update_data(repl_draft=draft)
+    zone_idx = next((i for i, (_, zk) in enumerate(MUSCLE_ZONES) if key in zk), 0)
+    await _render_photo_muscles(callback.message, state, zone_idx)
+    await callback.answer()
 
 
 @priv.callback_query(F.data.regexp(r"^prop:re:\d+:\d+:\d+$"))

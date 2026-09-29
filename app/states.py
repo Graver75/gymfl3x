@@ -92,4 +92,6 @@ class ProposalSG(StatesGroup):
     exercise_name = State()
     exercise_targets = State()
     photo_wait = State()
+    photo_card = State()
+    photo_field = State()
     blurb = State()
