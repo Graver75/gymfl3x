@@ -265,6 +265,16 @@ BTN_COACH_CHAT = "💬 Спросить тренера"
 BTN_COACH_SET = "🧠 Совет ИИ"
 BTN_PROGRAM_AI = "Совет ИИ"
 BTN_PROGRAM_CHANGES = "Изменения"
+BTN_PROGRAM_EDIT = "Изменить"
+BTN_PROPOSAL_SUBMIT = "К согласованию"
+BTN_PROPOSAL_CANCEL = "Отмена"
+BTN_PROPOSAL_REWRITE = "Переписать"
+BTN_PROPOSAL_REASK = "Заново спросить ИИ"
+BTN_PROPOSAL_SEND = "Отправить в тусовку"
+BTN_PROPOSAL_BACK = "Назад к черновику"
+BTN_VOTE_YES = "Да"
+BTN_VOTE_NO = "Нет"
+BTN_ADM_PROPOSALS = "🗳 Согласования"
 
 # Program review alarm 1–5
 PROGRAM_ALARM_EMOJI = {

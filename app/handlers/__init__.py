@@ -9,6 +9,7 @@ from app.handlers import (
     history,
     profile,
     program,
+    proposal,
     start,
     tennis,
     workout,
@@ -22,6 +23,7 @@ def setup_routers() -> Router:
     root.include_router(profile.router)
     root.include_router(coach.router)
     root.include_router(program.router)
+    root.include_router(proposal.router)
     root.include_router(history.router)
     root.include_router(workout.router)
     root.include_router(tennis.router)

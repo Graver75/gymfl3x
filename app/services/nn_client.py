@@ -294,6 +294,7 @@ async def request_coach(
         "program_review",
         "article",
         "machine_card",
+        "program_proposal",
     }:
         hist = []
     else:
@@ -315,6 +316,8 @@ async def request_coach(
         tokens = 4096
     elif tokens is None and kind == "article":
         tokens = 4096
+    elif tokens is None and kind == "program_proposal":
+        tokens = 800
     elif tokens is None and kind == "program_review":
         tokens = 2048
     elif tokens is None and kind in {

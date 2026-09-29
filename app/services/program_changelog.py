@@ -28,6 +28,8 @@ ACTION_LABELS: dict[str, str] = {
     "sched.clear": "день → rest",
     "tpl.create": "шаблон создан",
     "tpl.delete": "шаблон удалён",
+    "tpl.rename": "шаблон переименован",
+    "proposal.approved": "согласовано предложение",
 }
 
 
@@ -128,6 +130,7 @@ _CARD_VERBS: dict[str, str] = {
     "sched.clear": "день → rest",
     "tpl.create": "шаблон",
     "tpl.delete": "шаблон удалён",
+    "tpl.rename": "шаблон",
 }
 
 
@@ -157,6 +160,7 @@ _ATHLETE_ACTIONS = frozenset(
         "sched.clear",
         "tpl.create",
         "tpl.delete",
+        "tpl.rename",
     }
 )
 

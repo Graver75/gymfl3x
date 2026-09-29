@@ -50,6 +50,16 @@ def _format_template(template: WorkoutTemplate) -> str:
     return "\n".join(lines)
 
 
+
+async def _can_change_program(crew_id: int | None) -> bool:
+    if crew_id is None:
+        return False
+    from app.services.program_proposal import can_offer_change
+
+    async with SessionLocal() as session:
+        return await can_offer_change(session, crew_id)
+
+
 async def _program_payload(crew_id: int | None = None) -> tuple[str, int | None] | None:
     """Return (html, alarm_or_none) or None if no templates."""
     from app.services.program_review import build_program_card_text
@@ -90,7 +100,8 @@ async def show_program(message: Message) -> None:
         return
 
     text, alarm = payload
-    await message.answer(text, reply_markup=program_card_kb(alarm))
+    can_change = await _can_change_program(crew_id)
+    await message.answer(text, reply_markup=program_card_kb(alarm, can_change=can_change))
 
 
 @router.callback_query(F.data == "prog:ai")
@@ -184,10 +195,11 @@ async def prog_ai_back(callback: CallbackQuery) -> None:
         await callback.answer("Программа пуста", show_alert=True)
         return
     text, alarm = payload
+    can_change = await _can_change_program(crew_id)
     await safe_edit_text(
         callback.message,
         text,
-        reply_markup=program_card_kb(alarm),
+        reply_markup=program_card_kb(alarm, can_change=can_change),
     )
     await callback.answer()
 

@@ -85,3 +85,10 @@ class TennisSG(StatesGroup):
 
 class CoachSG(StatesGroup):
     chatting = State()
+
+
+class ProposalSG(StatesGroup):
+    template_name = State()
+    exercise_name = State()
+    exercise_targets = State()
+    blurb = State()

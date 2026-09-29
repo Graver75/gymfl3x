@@ -331,6 +331,15 @@ DEFAULT_TASKS: dict[str, str] = {
         "внутри строк; без сырого HTML и без markdown вокруг всего JSON. "
         "Без персональных советов."
     ),
+    "program_proposal": (
+        "Нужен короткий текст в общий чат спортзала.\n"
+        "Во входе JSON: crew, diff и lines (что черновик меняет относительно живой программы), "
+        "change_log (недавние уже внесённые правки — контекст, не выдавай их за новые).\n"
+        "Напиши 4–8 строк по-русски: что предлагают изменить и что это значит для недели.\n"
+        "Без JSON, без слов «система», «промпт», «модель». "
+        "Не выдумывай правки, которых нет в lines. "
+        "Тон спокойный, на «вы», без хэштегов."
+    ),
 }
 
 
@@ -354,6 +363,12 @@ async def resolve_system_prompt(session: AsyncSession | None = None) -> str:
 async def resolve_system_prompt_for(
     kind: str, session: AsyncSession | None = None
 ) -> str:
+    if kind == "program_proposal":
+        return (
+            "Пиши только готовый текст сообщения для группового чата зала. "
+            "Русский язык, коротко, по делу. Без JSON, без роли, без пояснений "
+            "как ты устроен, без markdown-заголовков."
+        )
     if kind == "program_review":
         async def _load_pr(s: AsyncSession) -> str:
             return (
@@ -430,6 +445,7 @@ def list_prompt_catalog() -> list[tuple[str, str, str]]:
         "week_group": "Неделя (общий чат)",
         "week_plan": "Скрытый: прогноз недели",
         "program_review": "Скрытый: разбор программы",
+        "program_proposal": "Согласование программы",
         "month": "Месяц",
         "exercise": "Упражнение",
         "live_set": "Совет по подходу",
