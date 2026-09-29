@@ -432,7 +432,9 @@ async def prop_template(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    ti_s = parts[-1]
     pid, ti = int(pid_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -477,7 +479,9 @@ async def prop_new_template(callback: CallbackQuery, state: FSMContext) -> None:
 async def prop_rename_template(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
-    _p, pid_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    ti_s = parts[-1]
     pid, ti = int(pid_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -541,7 +545,9 @@ async def prop_del_tpl_ask(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    ti_s = parts[-1]
     pid, ti = int(pid_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -569,7 +575,9 @@ async def prop_del_tpl_yes(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    ti_s = parts[-1]
     pid, ti = int(pid_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -597,7 +605,10 @@ async def prop_exercise(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s, ei_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    ti_s = parts[-2]
+    ei_s = parts[-1]
     pid, ti, ei = int(pid_s), int(ti_s), int(ei_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -621,7 +632,9 @@ async def prop_exercise(callback: CallbackQuery, state: FSMContext) -> None:
 async def prop_new_ex(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
-    _p, pid_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    ti_s = parts[-1]
     pid, ti = int(pid_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -642,7 +655,10 @@ async def prop_new_ex(callback: CallbackQuery, state: FSMContext) -> None:
 async def prop_rename_ex(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
-    _p, pid_s, ti_s, ei_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    ti_s = parts[-2]
+    ei_s = parts[-1]
     pid, ti, ei = int(pid_s), int(ti_s), int(ei_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -705,7 +721,10 @@ async def prop_ex_name_msg(message: Message, state: FSMContext, bot: Bot) -> Non
 async def prop_sets(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
-    _p, pid_s, ti_s, ei_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    ti_s = parts[-2]
+    ei_s = parts[-1]
     pid, ti, ei = int(pid_s), int(ti_s), int(ei_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -778,7 +797,10 @@ async def prop_del_ex_ask(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s, ei_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    ti_s = parts[-2]
+    ei_s = parts[-1]
     pid, ti, ei = int(pid_s), int(ti_s), int(ei_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -807,7 +829,10 @@ async def prop_del_ex_yes(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, ti_s, ei_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    ti_s = parts[-2]
+    ei_s = parts[-1]
     pid, ti, ei = int(pid_s), int(ti_s), int(ei_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -860,7 +885,9 @@ async def prop_day(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, wd_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    wd_s = parts[-1]
     pid, wd = int(pid_s), int(wd_s)
     if not 0 <= wd <= 6:
         await callback.answer("Нет такого дня", show_alert=True)
@@ -891,7 +918,10 @@ async def prop_set_day(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
     await state.clear()
-    _p, pid_s, wd_s, ti_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-3]
+    wd_s = parts[-2]
+    ti_s = parts[-1]
     pid, wd, ti = int(pid_s), int(wd_s), int(ti_s)
     async with SessionLocal() as session:
         user = await get_or_create_user(
@@ -1199,7 +1229,9 @@ async def _refresh_vote_message(bot: Bot, proposal: ProgramProposal, votes: dict
 async def prop_vote(callback: CallbackQuery, bot: Bot) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
         return
-    _p, pid_s, yn = callback.data.split(":")
+    parts = callback.data.split(":")
+    pid_s = parts[-2]
+    yn = parts[-1]
     pid = int(pid_s)
     choice = "yes" if yn == "y" else "no"
     async with SessionLocal() as session:
