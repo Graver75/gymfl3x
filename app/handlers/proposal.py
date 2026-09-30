@@ -983,19 +983,19 @@ def _photo_matches_kb(matches: list, pid: int, ti: int) -> InlineKeyboardMarkup:
     from app.ui_buttons import btn, ok
 
     rows = [
-        [btn(f"📦 Взять: {label[:40]}", f"prop:phk:{arch_id}")]
+        [btn(f"📦 Взять: {label[:40]}", f"prop:phk:{pid}:{ti}:{arch_id}")]
         for arch_id, label in matches[:5]
     ]
     rows.append([ok(ui.BTN_REPLACE_NEW, "prop:phcard")])
-    rows.append([btn(ui.BTN_BACK, f"prop:ne:{pid}:{ti}")])
+    rows.append([btn(ui.BTN_BACK, f"prop:t:{pid}:{ti}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _photo_draft_kb(card, *, had_matches: bool, pid: int, ti: int) -> InlineKeyboardMarkup:
+def _photo_draft_kb(card, *, pid: int, ti: int) -> InlineKeyboardMarkup:
     from app.ui_buttons import btn, ok
 
     load = "⚖️ → Свой вес" if not card.bodyweight else "⚖️ → Внешний вес"
-    back = "prop:phmatches" if had_matches else f"prop:ne:{pid}:{ti}"
+    back = f"prop:t:{pid}:{ti}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [btn("✏️ Название", "prop:phf:name"), btn("🏋️ Тренажёр", "prop:phf:mach")],
@@ -1065,7 +1065,7 @@ async def _show_photo_card(target, state: FSMContext, *, edit: bool) -> None:
             f"Живая программа не меняется, пока все не проголосуют «да»."
         ),
     )
-    kb = _photo_draft_kb(card, had_matches=bool(data.get("repl_had_matches")), pid=pid, ti=ti)
+    kb = _photo_draft_kb(card, pid=pid, ti=ti)
     if edit and hasattr(target, "edit_text"):
         await safe_edit_text(target, text, reply_markup=kb)
     else:
@@ -1089,8 +1089,8 @@ async def _offer_photo_matches(target, state: FSMContext, *, edit: bool, who) ->
     await _show_photo_matches(target, state, matches, edit=edit)
 
 
-async def _save_into_draft(actor, state: FSMContext, *, item_fields: dict) -> str | None:
-    """Write one exercise into the proposal draft. Returns an error, or None."""
+async def _save_into_draft(actor, state: FSMContext, *, item_fields: dict) -> str | dict | None:
+    """Write one exercise into the proposal draft. Error string, or a template render dict."""
     data = await state.get_data()
     pid = data.get("proposal_id")
     ti = data.get("ti")
@@ -1127,14 +1127,17 @@ async def _save_into_draft(actor, state: FSMContext, *, item_fields: dict) -> st
             for ex in draft["templates"][int(ti)].get("exercises") or []
         ]
         added = item_fields["name"]
-    bot = getattr(actor, "bot", None)
-    if bot is None and getattr(actor, "message", None) is not None:
-        bot = actor.message.bot
-    await _edit_stored(
-        bot, state, text, proposal_template_kb(int(pid), int(ti), names)
-    )
-    await state.clear()
-    return f"В черновик: {added}. Живая программа не менялась."
+    # The caller edits the tapped message into the template card.
+    # Do not edit the remembered photo-hint message and do not clear
+    # the photo FSM until that edit has succeeded.
+    return {
+        "ok": True,
+        "text": text,
+        "names": names,
+        "pid": int(pid),
+        "ti": int(ti),
+        "added": added,
+    }
 
 
 @priv.callback_query(F.data == "prop:phcard")
@@ -1150,40 +1153,69 @@ async def prop_photo_card(callback: CallbackQuery, state: FSMContext) -> None:
 
 @priv.callback_query(F.data == "prop:phmatches")
 async def prop_photo_back_matches(callback: CallbackQuery, state: FSMContext) -> None:
+    """Old cards sent Back here. Edit this same message into the template."""
     if callback.message is None or callback.from_user is None:
         return
     data = await state.get_data()
-    card = _photo_card(data)
-    matches = _matches_from_state(data)
-    if not matches and card is not None:
-        matches = await _photo_match_list(callback, card)
-    if matches and card is not None:
-        await state.update_data(
-            repl_had_matches=True,
-            repl_match_list=[[int(i), str(lab)] for i, lab in matches],
-        )
-        await _show_photo_matches(callback.message, state, matches, edit=True)
-        await callback.answer()
-        return
     pid, ti = data.get("proposal_id"), data.get("ti")
-    if pid is None or callback.message is None:
-        await callback.answer("Назад", show_alert=True)
+    if pid is None or ti is None:
+        await callback.answer(
+            "Открой шаблон в черновике ещё раз",
+            show_alert=True,
+        )
         return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, int(pid), user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return
+        draft = parse_draft(row.draft_json)
+        if not (0 <= int(ti) < len(draft["templates"])):
+            await callback.answer("Нет такого шаблона", show_alert=True)
+            return
+        names = [
+            str(ex.get("name") or "упр.")
+            for ex in draft["templates"][int(ti)].get("exercises") or []
+        ]
+        body = render_template(draft, int(ti))
     await safe_edit_text(
         callback.message,
-        _add_pool_text(),
-        reply_markup=_add_pool_kb(int(pid), int(ti)),
+        body,
+        reply_markup=proposal_template_kb(int(pid), int(ti), names),
     )
-    await state.set_state(None)
+    await state.clear()
     await callback.answer()
 
 
-@priv.callback_query(F.data.regexp(r"^prop:phk:\d+$"))
+async def _paint_photo_template(callback: CallbackQuery, state: FSMContext, note) -> None:
+    """Turn the message the user just tapped into the draft template card."""
+    if callback.message is None:
+        return
+    if not isinstance(note, dict) or not note.get("ok"):
+        msg = note if isinstance(note, str) and note else "Не вышло"
+        await callback.answer(msg, show_alert=True)
+        return
+    await safe_edit_text(
+        callback.message,
+        note["text"],
+        reply_markup=proposal_template_kb(int(note["pid"]), int(note["ti"]), list(note["names"])),
+    )
+    await state.clear()
+    await callback.answer("В черновик")
+
+
+@priv.callback_query(F.data.regexp(r"^prop:phk:\d+(?::\d+:\d+)?$"))
 async def prop_photo_take(callback: CallbackQuery, state: FSMContext) -> None:
     """Pick an existing archive card into the draft. Does not touch the live program."""
     if callback.message is None or callback.from_user is None or callback.data is None:
         return
-    arch_id = int(callback.data.split(":")[-1])
+    parts = callback.data.split(":")
+    arch_id = int(parts[-1])
+    if len(parts) >= 5:
+        await state.update_data(proposal_id=int(parts[-3]), ti=int(parts[-2]))
     async with SessionLocal() as session:
         item = await session.get(ExerciseArchive, arch_id)
         if item is None:
@@ -1201,15 +1233,7 @@ async def prop_photo_take(callback: CallbackQuery, state: FSMContext) -> None:
             "bodyweight": bool(getattr(item, "bodyweight", False)),
         }
     note = await _save_into_draft(callback, state, item_fields=fields)
-    if note and note.startswith("В черновик"):
-        await safe_edit_text(
-            callback.message,
-            note,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
-        )
-        await callback.answer("В черновик")
-    else:
-        await callback.answer(note or "Не вышло", show_alert=True)
+    await _paint_photo_template(callback, state, note)
 
 
 @priv.callback_query(F.data == "prop:phsave")
@@ -1231,15 +1255,7 @@ async def prop_photo_save(callback: CallbackQuery, state: FSMContext) -> None:
         "bodyweight": bool(card.bodyweight),
     }
     note = await _save_into_draft(callback, state, item_fields=fields)
-    if note and note.startswith("В черновик"):
-        await safe_edit_text(
-            callback.message,
-            note,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
-        )
-        await callback.answer("В черновик")
-    else:
-        await callback.answer(note or "Не вышло", show_alert=True)
+    await _paint_photo_template(callback, state, note)
 
 
 @priv.callback_query(F.data == "prop:phbw")
