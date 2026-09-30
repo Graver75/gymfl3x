@@ -154,19 +154,58 @@ async def ensure_solo_crew(session: AsyncSession, user: User) -> Crew:
 
 
 async def fix_active_crew(session: AsyncSession, user: User) -> int | None:
-    """Ensure active_crew_id points to a crew the user belongs to."""
+    """Point active_crew_id at a crew the user belongs to.
+
+    Group wins over solo. A solo membership may stay, but the program
+    follows the group. Otherwise a user added to a group chat keeps the
+    empty solo program (active_crew_id never leaves the solo row).
+    An already active group crew is left as-is.
+    """
     crews = await list_user_crews(session, user.id)
     ids = {c.id for c in crews}
+    groups = [c for c in crews if c.kind == CrewKind.group]
     if user.active_crew_id and user.active_crew_id in ids:
-        return user.active_crew_id
-    # Prefer group crew over solo
-    pick = next((c for c in crews if c.kind == CrewKind.group), None)
-    if pick is None and crews:
-        pick = crews[0]
+        current = next(c for c in crews if c.id == user.active_crew_id)
+        if current.kind == CrewKind.group or not groups:
+            return user.active_crew_id
+    pick = groups[0] if groups else (crews[0] if crews else None)
     if pick is None:
         pick = await ensure_solo_crew(session, user)
     user.active_crew_id = pick.id
     return pick.id
+
+
+async def move_member(
+    session: AsyncSession,
+    user: User,
+    source_crew_id: int,
+    dest_crew_id: int | None,
+) -> Crew:
+    """Leave source and join dest. None dest means the user's own solo.
+
+    Sets active_crew_id to the destination so «Программа» follows.
+    Landing on solo drops group memberships; otherwise the next
+    fix_active_crew would snap the program back to the group.
+    A later «Пересчитать тусовки» still restores Telegram group membership
+    and the group program wins again.
+    """
+    if not await is_member(session, source_crew_id, user.id):
+        raise ValueError("not a member")
+    if dest_crew_id is None:
+        dest = await ensure_solo_crew(session, user)
+    else:
+        dest = await get_crew(session, dest_crew_id)
+        if dest is None or dest.kind != CrewKind.group:
+            raise LookupError("dest")
+        await add_member(session, dest.id, user.id)
+    if dest.id != source_crew_id:
+        await remove_member(session, source_crew_id, user.id)
+    if dest.kind == CrewKind.solo:
+        for crew in await list_user_crews(session, user.id):
+            if crew.kind == CrewKind.group:
+                await remove_member(session, crew.id, user.id)
+    user.active_crew_id = dest.id
+    return dest
 
 
 async def crew_for_group_chat(

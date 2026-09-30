@@ -34,6 +34,9 @@ from app.keyboards import (
     admin_backups_kb,
     admin_chats_kb,
     admin_crew_detail_kb,
+    admin_crew_move_confirm_kb,
+    admin_crew_move_dest_kb,
+    admin_crew_move_users_kb,
     admin_crews_kb,
     admin_hours_kb,
     admin_ranks_global_kb,
@@ -421,6 +424,200 @@ async def adm_crew_detail(callback: CallbackQuery) -> None:
         reply_markup=admin_crew_detail_kb(crew_id),
     )
     await callback.answer()
+
+
+def _crew_detail_text(crew, info, *, note: str | None = None) -> str:
+    kind = "solo" if crew.kind.value == "solo" else "group"
+    members = info["members"]
+    chats = info["chats"]
+    mem_lines = [
+        f"· {ui.esc(m.short_code)} — {ui.esc(m.display_name)}" for m in members
+    ] or ["· (пусто)"]
+    chat_lines = [
+        f"· {ui.esc(c.title or str(c.chat_id))}" for c in chats
+    ] or ["· (нет чатов)"]
+    body = (
+        f"{ui.b(ui.esc(crew.name))}\n"
+        f"#{crew.id} · {kind}\n\n"
+        f"<b>Состав</b> ({len(members)}):\n"
+        + "\n".join(mem_lines)
+        + f"\n\n<b>Чаты</b> ({len(chats)}):\n"
+        + "\n".join(chat_lines)
+    )
+    if note:
+        return note + "\n\n" + body
+    return body
+
+
+async def _crew_move_allowed(callback: CallbackQuery) -> bool:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return False
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return False
+    return True
+
+
+@router.callback_query(F.data.startswith("adm:cmv:"))
+async def adm_crew_move(callback: CallbackQuery) -> None:
+    """Move a member to another crew or to their solo. No outbound messages."""
+    if not await _crew_move_allowed(callback):
+        return
+    parts = callback.data.split(":")
+    # adm:cmv:{crew} | u:{crew}:{user} | c:{crew}:{user}:{token} | ok:...
+    if len(parts) < 3 or (not parts[2].isdigit() and parts[2] not in {"u", "c", "ok"}):
+        await callback.answer()
+        return
+    from app.db.models import CrewKind
+    from app.services.crew import (
+        crew_summary,
+        get_crew,
+        is_member,
+        list_crews,
+        list_user_crews,
+        move_member,
+    )
+
+    async def _solo_name(session, user) -> str:
+        solos = [
+            c for c in await list_user_crews(session, user.id) if c.kind == CrewKind.solo
+        ]
+        if solos:
+            return solos[0].name
+        return f"Solo · {user.short_code or user.display_name}"[:128]
+
+    if parts[2].isdigit():
+        crew_id = int(parts[2])
+        async with SessionLocal() as session:
+            crew = await get_crew(session, crew_id)
+            if not crew:
+                await callback.answer("Нет такой тусовки", show_alert=True)
+                return
+            info = await crew_summary(session, crew)
+        members = info["members"]
+        if not members:
+            await callback.answer("В тусовке никого", show_alert=True)
+            return
+        await safe_edit_text(
+            callback.message,
+            f"{ui.b(ui.esc(crew.name))}\nКого переместить?",
+            reply_markup=admin_crew_move_users_kb(crew_id, members),
+        )
+        await callback.answer()
+        return
+
+    action = parts[2]
+    if len(parts) < 5 or not parts[3].isdigit() or not parts[4].isdigit():
+        await callback.answer()
+        return
+    crew_id = int(parts[3])
+    user_id = int(parts[4])
+
+    if action == "u":
+        async with SessionLocal() as session:
+            crew = await get_crew(session, crew_id)
+            target = await session.get(User, user_id)
+            if not crew or not target or not await is_member(session, crew_id, user_id):
+                await callback.answer("Его уже нет в этой тусовке", show_alert=True)
+                return
+            groups = [
+                c
+                for c in await list_crews(session)
+                if c.kind == CrewKind.group and c.id != crew_id
+            ]
+            own_solos = [
+                c
+                for c in await list_user_crews(session, target.id)
+                if c.kind == CrewKind.solo
+            ]
+            show_solo = not any(c.id == crew_id for c in own_solos)
+            person = f"{target.short_code} — {target.display_name}"
+        if not groups and not show_solo:
+            await callback.answer("Некуда перемещать", show_alert=True)
+            return
+        await safe_edit_text(
+            callback.message,
+            f"Куда переместить {ui.b(ui.esc(person))}?\n"
+            "Программа станет программой выбранной тусовки.",
+            reply_markup=admin_crew_move_dest_kb(
+                crew_id, user_id, groups, show_solo=show_solo
+            ),
+        )
+        await callback.answer()
+        return
+
+    if len(parts) < 6:
+        await callback.answer()
+        return
+    token = parts[5]
+    if token != "s" and not token.isdigit():
+        await callback.answer()
+        return
+
+    if action == "c":
+        async with SessionLocal() as session:
+            crew = await get_crew(session, crew_id)
+            target = await session.get(User, user_id)
+            if not crew or not target or not await is_member(session, crew_id, user_id):
+                await callback.answer("Его уже нет в этой тусовке", show_alert=True)
+                return
+            if token == "s":
+                dest_name = await _solo_name(session, target)
+                if crew.kind == CrewKind.solo:
+                    await callback.answer("Уже в solo", show_alert=True)
+                    return
+            else:
+                dest = await get_crew(session, int(token))
+                if dest is None or dest.kind != CrewKind.group or dest.id == crew_id:
+                    await callback.answer("Некуда перемещать", show_alert=True)
+                    return
+                dest_name = dest.name
+            person = target.display_name
+            src_name = crew.name
+        await safe_edit_text(
+            callback.message,
+            f"Переместить {ui.b(ui.esc(person))} "
+            f"из {ui.b(ui.esc(src_name))} в {ui.b(ui.esc(dest_name))}?\n"
+            "Программа переключится на эту тусовку.",
+            reply_markup=admin_crew_move_confirm_kb(crew_id, user_id, token),
+        )
+        await callback.answer()
+        return
+
+    if action != "ok":
+        await callback.answer()
+        return
+
+    async with SessionLocal() as session:
+        crew = await get_crew(session, crew_id)
+        target = await session.get(User, user_id)
+        if not crew or not target or not await is_member(session, crew_id, user_id):
+            await callback.answer("Его уже нет в этой тусовке", show_alert=True)
+            return
+        person = target.display_name
+        try:
+            if token == "s":
+                dest = await move_member(session, target, crew_id, None)
+            else:
+                dest = await move_member(session, target, crew_id, int(token))
+        except (LookupError, ValueError):
+            await callback.answer("Не получилось переместить", show_alert=True)
+            return
+        await session.flush()
+        info = await crew_summary(session, dest)
+        note = (
+            f"✅ {ui.esc(person)} теперь здесь.\n"
+            "Программа — эта тусовка."
+        )
+        text_out = _crew_detail_text(dest, info, note=note)
+        dest_id = dest.id
+        await session.commit()
+    await safe_edit_text(
+        callback.message,
+        text_out,
+        reply_markup=admin_crew_detail_kb(dest_id),
+    )
+    await callback.answer("Переместил")
 
 
 @router.callback_query(F.data == "adm:ranks:global")

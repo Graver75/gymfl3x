@@ -1034,7 +1034,49 @@ def admin_crews_kb(crews: list) -> InlineKeyboardMarkup:
 def admin_crew_detail_kb(crew_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:crews")],
+            [cta(ui.BTN_ADM_CREW_MOVE, f"adm:cmv:{crew_id}")],
+            [btn(ui.BTN_BACK, "adm:crews")],
+        ]
+    )
+
+
+def admin_crew_move_users_kb(crew_id: int, members: list) -> InlineKeyboardMarkup:
+    rows = []
+    for member in members:
+        label = f"{member.short_code} — {member.display_name}".replace("\n", " ")
+        if len(label) > 40:
+            label = label[:39] + "…"
+        rows.append([btn(label, f"adm:cmv:u:{crew_id}:{member.id}")])
+    rows.append([btn(ui.BTN_BACK, f"adm:crew:{crew_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_crew_move_dest_kb(
+    crew_id: int,
+    user_id: int,
+    crews: list,
+    *,
+    show_solo: bool,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for crew in crews:
+        label = crew.name.replace("\n", " ")
+        if len(label) > 40:
+            label = label[:39] + "…"
+        rows.append([btn(label, f"adm:cmv:c:{crew_id}:{user_id}:{crew.id}")])
+    if show_solo:
+        rows.append([cta(ui.BTN_ADM_CREW_MOVE_SOLO, f"adm:cmv:c:{crew_id}:{user_id}:s")])
+    rows.append([btn(ui.BTN_BACK, f"adm:cmv:{crew_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_crew_move_confirm_kb(
+    crew_id: int, user_id: int, token: str
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [ok(ui.BTN_ADM_CREW_MOVE_OK, f"adm:cmv:ok:{crew_id}:{user_id}:{token}")],
+            [bad(ui.BTN_CANCEL, f"adm:cmv:u:{crew_id}:{user_id}")],
         ]
     )
 
