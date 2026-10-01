@@ -15,3 +15,5 @@ build/
 logs/
 data/*
 !data/.gitkeep
+_ops/
+tmp_new/
