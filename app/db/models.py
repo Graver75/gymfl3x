@@ -111,6 +111,19 @@ class User(Base):
     active_crew: Mapped["Crew | None"] = relationship(foreign_keys=[active_crew_id])
 
 
+class PdConsent(Base):
+    """Согласие на обработку ПДн (152-ФЗ). По telegram_id — пишется до создания users."""
+
+    __tablename__ = "pd_consents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    version: Mapped[str] = mapped_column(String(16))
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), default="bot")
+
+
 class Crew(Base):
     """One crew per GroupChat (kind=group) or one per solo athlete."""
 
