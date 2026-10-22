@@ -39,6 +39,8 @@ from app.keyboards import (
     admin_crew_move_users_kb,
     admin_crews_kb,
     admin_hours_kb,
+    admin_crew_quota_kb,
+    admin_quota_kb,
     admin_ranks_global_kb,
     admin_retention_kb,
     admin_snapshot_kb,
@@ -48,6 +50,7 @@ from app.keyboards import (
     admin_menu_kb,
     admin_nn_load_kb,
     admin_users_kb,
+    admin_ex_add_menu_kb,
     archive_item_kb,
     archive_list_kb,
     archive_pick_kb,
@@ -70,6 +73,7 @@ from app.services.archive import (
     list_archive,
     list_archive_visible,
     list_instances_by_name,
+    list_pool,
     name_key,
     rename_archive_item,
     set_bodyweight_for_exercise_name,
@@ -295,6 +299,76 @@ def _exercise_text(ex: TemplateExercise, template_name: str) -> str:
     )
 
 
+def _admin_chat_intro(status_line: str, *, photo_max_side: int | None = None) -> str:
+    photo_line = ""
+    try:
+        from app.services.machine_card import (
+            DEFAULT_AI_PHOTO_MAX_SIDE,
+            ai_photo_label,
+        )
+
+        side = (
+            int(photo_max_side)
+            if photo_max_side is not None
+            else DEFAULT_AI_PHOTO_MAX_SIDE
+        )
+        photo_line = (
+            f"📷 Фото→карта: <b>{ui.esc(ai_photo_label(side))}</b> "
+            "(кнопка «📷 …» меняет размер фото в запрос к ИИ).\n\n"
+        )
+    except Exception:
+        pass
+    return (
+        f"{ui.b(ui.BTN_ADM_AI_CHAT)}\n{status_line}\n\n"
+        "Пиши свободно или жми кнопки — агент смотрит базу и может "
+        "форсить голосования, пинговать, переносить.\n\n"
+        f"{photo_line}"
+        "<i>Каждый ответ — отдельная карточка. "
+        "«Очистить историю» сбрасывает прошлые реплики этого чата.</i>"
+    )
+
+
+async def _ai_photo_max_side() -> int:
+    try:
+        from app.services.machine_card import (
+            DEFAULT_AI_PHOTO_MAX_SIDE,
+            get_ai_photo_max_side,
+        )
+
+        async with SessionLocal() as session:
+            return await get_ai_photo_max_side(session)
+    except Exception:
+        return 800
+
+
+@router.message(F.text == ui.BTN_ADM_CHAT_MENU)
+async def adm_ai_chat_menu(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    user = await _full_admin(
+        message.from_user.id, message.from_user.full_name or "Admin"
+    )
+    if not user:
+        await message.answer("Нет доступа.")
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_home_kb
+    from app.services.coach_delivery import format_nn_status_line
+    from app.services.nn_client import get_nn_status
+
+    status = await get_nn_status()
+    photo_side = await _ai_photo_max_side()
+    await state.set_state(AdminSG.ai_chat)
+    await state.update_data(admin_chat_last_ts=0, admin_chat_find=False)
+    await message.answer(
+        _admin_chat_intro(format_nn_status_line(status), photo_max_side=photo_side),
+        reply_markup=main_menu(user=user),
+    )
+    await message.answer(
+        "Быстрые запросы:",
+        reply_markup=admin_chat_home_kb(photo_max_side=photo_side),
+    )
+
+
 @router.message(Command("admin"))
 @router.message(F.text.in_({ui.BTN_ADMIN, ui.BTN_SETTINGS}))
 async def admin_home(message: Message, state: FSMContext) -> None:
@@ -338,6 +412,346 @@ async def adm_home_cb(callback: CallbackQuery, state: FSMContext) -> None:
         reply_markup=admin_menu_kb(full=user.is_admin),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm:achat")
+@router.callback_query(F.data == "adm:achat:panel")
+async def adm_ai_chat_enter(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Только полный админ", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_home_kb
+    from app.services.nn_client import NnStatus, get_nn_status
+    from app.services.coach_delivery import format_nn_status_line
+
+    status = await get_nn_status()
+    photo_side = await _ai_photo_max_side()
+    await state.set_state(AdminSG.ai_chat)
+    await state.update_data(admin_chat_last_ts=0, admin_chat_find=False)
+    await safe_edit_text(
+        callback.message,
+        _admin_chat_intro(format_nn_status_line(status), photo_max_side=photo_side),
+        reply_markup=admin_chat_home_kb(photo_max_side=photo_side),
+    )
+    if status != NnStatus.online:
+        await callback.answer("NN офлайн — чат может не ответить", show_alert=True)
+    else:
+        await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:op:(ok|no):\d+$"))
+async def adm_op_draft_decide(callback: CallbackQuery, state: FSMContext) -> None:
+    """Apply or discard a staged admin-chat mutation draft."""
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    # adm:op:ok:12
+    decide = parts[2]
+    draft_id = int(parts[3])
+    from app.services.agent.admin_chat_kb import admin_chat_home_kb
+    from app.services.agent.admin_ops import apply_draft, discard_draft, get_draft
+
+    text: str | None = None
+    async with SessionLocal() as session:
+        row = await get_draft(session, draft_id)
+        if row is None or int(row.admin_user_id) != int(user.id):
+            await callback.answer("Черновик не найден", show_alert=True)
+            return
+        if row.status != "open":
+            await callback.answer(f"Уже «{row.status}»", show_alert=True)
+            return
+        if decide == "ok":
+            result = await apply_draft(session, row, bot=callback.bot)
+            if not result.get("ok"):
+                await callback.answer(
+                    (result.get("error") or "Не удалось")[:180],
+                    show_alert=True,
+                )
+                return
+            await session.commit()
+            text = (
+                f"{ui.ICO_DONE} {ui.esc(result.get('message') or 'Применено.')}\n\n"
+                f"<i>Черновик #{draft_id} выполнен.</i>"
+            )
+            await callback.answer("Применено")
+        else:
+            result = await discard_draft(session, row)
+            await session.commit()
+            text = (
+                f"Черновик #{draft_id} отклонён.\n"
+                f"{ui.esc(row.summary or '')}"
+            )
+            await callback.answer("Отклонено")
+    if not text:
+        return
+    photo_side = await _ai_photo_max_side()
+    await state.set_state(AdminSG.ai_chat)
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_chat_home_kb(photo_max_side=photo_side),
+    )
+
+
+@router.callback_query(F.data == "adm:achat:clear")
+async def adm_ai_chat_clear(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_home_kb
+    from app.services.nn_dialog import clear_dialog
+
+    async with SessionLocal() as session:
+        deleted = await clear_dialog(session, int(user.id), kind="chat_admin")
+    photo_side = await _ai_photo_max_side()
+    await state.set_state(AdminSG.ai_chat)
+    await state.update_data(admin_chat_last_ts=0, admin_chat_find=False)
+    await safe_edit_text(
+        callback.message,
+        (
+            f"{ui.ICO_DONE} История админ-чата очищена"
+            f" ({deleted} реплик).\n\n"
+            "Следующий ответ начнётся с чистого листа."
+        ),
+        reply_markup=admin_chat_home_kb(photo_max_side=photo_side),
+    )
+    await callback.answer("История очищена")
+
+
+@router.callback_query(F.data == "adm:achat:photo")
+async def adm_ai_chat_photo_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_photo_kb
+    from app.services.machine_card import ai_photo_label
+
+    side = await _ai_photo_max_side()
+    await state.set_state(AdminSG.ai_chat)
+    await safe_edit_text(
+        callback.message,
+        (
+            f"{ui.b('📷 Качество фото → ИИ')}\n\n"
+            f"Сейчас: <b>{ui.esc(ai_photo_label(side))}</b>\n\n"
+            "Размер стороны Telegram-фото, которое уходит в распознавание "
+            "тренажёра (фото→карта). Больше — точнее, но дороже по квоте Tokenn.\n\n"
+            "· <b>Эконом · 512</b> — дешевле\n"
+            "· <b>Баланс · 800</b> — по умолчанию\n"
+            "· <b>Макс · 1280</b> — полный размер (~дорого)"
+        ),
+        reply_markup=admin_chat_photo_kb(current=side),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:achat:photo:\d+$"))
+async def adm_ai_chat_photo_set(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        n = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("?", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_photo_kb
+    from app.services.machine_card import ai_photo_label, set_ai_photo_max_side
+
+    async with SessionLocal() as session:
+        side = await set_ai_photo_max_side(session, n)
+    await state.set_state(AdminSG.ai_chat)
+    await safe_edit_text(
+        callback.message,
+        (
+            f"{ui.b('📷 Качество фото → ИИ')}\n\n"
+            f"Сейчас: <b>{ui.esc(ai_photo_label(side))}</b>\n\n"
+            "Размер стороны Telegram-фото, которое уходит в распознавание "
+            "тренажёра (фото→карта). Больше — точнее, но дороже по квоте Tokenn.\n\n"
+            "· <b>Эконом · 512</b> — дешевле\n"
+            "· <b>Баланс · 800</b> — по умолчанию\n"
+            "· <b>Макс · 1280</b> — полный размер (~дорого)"
+        ),
+        reply_markup=admin_chat_photo_kb(current=side),
+    )
+    await callback.answer(ai_photo_label(side))
+
+
+@router.callback_query(F.data == "adm:achat:find")
+async def adm_ai_chat_find_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import admin_chat_find_kb
+
+    await state.set_state(AdminSG.ai_chat)
+    await state.update_data(admin_chat_find=True)
+    await safe_edit_text(
+        callback.message,
+        f"{ui.b('🔎 Найти юзера')}\n\n"
+        "Напиши id, telegram_id, код или фрагмент имени — "
+        "агент вызовет admin_find_user.",
+        reply_markup=admin_chat_find_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:achat:q:[a-z_]+$"))
+async def adm_ai_chat_preset(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(
+        callback.from_user.id, callback.from_user.full_name or "Admin"
+    )
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.agent.admin_chat_kb import preset_question
+    from app.services.coach_delivery import run_coach_and_reply
+    from app.services.nn_client import NnStatus, get_nn_status
+    import asyncio
+
+    slug = callback.data.rsplit(":", 1)[-1]
+    question = preset_question(slug)
+    if not question:
+        await callback.answer("Неизвестная кнопка", show_alert=True)
+        return
+    status = await get_nn_status()
+    if status != NnStatus.online:
+        await callback.answer("Нейросеть недоступна", show_alert=True)
+        return
+    await state.set_state(AdminSG.ai_chat)
+    await state.update_data(admin_chat_find=False)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    label = slug
+    try:
+        from app.services.agent.admin_chat_kb import ADMIN_CHAT_PRESETS
+
+        label = ADMIN_CHAT_PRESETS[slug][0]
+    except Exception:
+        pass
+    await callback.message.answer(f"↪️ {label}")
+    waiting = await callback.message.answer(f"{ui.ICO_NN} Админ-агент · старт…")
+    asyncio.create_task(
+        run_coach_and_reply(
+            bot=callback.bot,
+            chat_id=callback.message.chat.id,
+            user_id=int(user.id),
+            kind="chat_admin",
+            question=question,
+            waiting_message=waiting,
+        )
+    )
+
+
+@router.message(
+    AdminSG.ai_chat,
+    F.text,
+    ~F.text.in_(
+        {
+            ui.BTN_WORKOUT,
+            ui.BTN_TODAY,
+            ui.BTN_HISTORY,
+            ui.BTN_PROGRAM,
+            ui.BTN_PROFILE,
+            ui.BTN_COACH,
+            ui.BTN_TENNIS,
+            ui.BTN_ADMIN,
+            ui.BTN_ADM_CHAT_MENU,
+            ui.BTN_SETTINGS,
+        }
+    ),
+)
+async def adm_ai_chat_message(message: Message, state: FSMContext) -> None:
+    if message.from_user is None or not (message.text or "").strip():
+        return
+    import asyncio
+    import time
+
+    from app.services.coach_delivery import run_coach_and_reply
+    from app.services.nn_client import NnStatus, get_nn_status
+
+    text = message.text.strip()
+    user = await _full_admin(
+        message.from_user.id, message.from_user.full_name or "Admin"
+    )
+    if not user:
+        await state.clear()
+        await message.answer("Нет доступа.")
+        return
+
+    data = await state.get_data()
+    last_ts = float(data.get("admin_chat_last_ts") or 0)
+    now = time.monotonic()
+    if last_ts and (now - last_ts) < 2.0:
+        wait = int(2.0 - (now - last_ts)) + 1
+        await message.answer(f"Подожди ещё {wait} с.")
+        return
+
+    status = await get_nn_status()
+    if status != NnStatus.online:
+        from app.services.coach_delivery import format_nn_status_line
+
+        await message.answer(
+            f"{format_nn_status_line(status)}\nАдмин-чат недоступен — NN офлайн."
+        )
+        return
+
+    find_mode = bool(data.get("admin_chat_find"))
+    if find_mode:
+        question = (
+            f"Найди юзера по запросу «{text}» и покажи карточку "
+            f"(admin_find_user → admin_get_user)."
+        )
+        await state.update_data(admin_chat_find=False)
+    else:
+        question = text
+
+    await state.update_data(admin_chat_last_ts=now)
+    waiting = await message.answer(f"{ui.ICO_NN} Админ-агент · старт…")
+    asyncio.create_task(
+        run_coach_and_reply(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            user_id=int(user.id),
+            kind="chat_admin",
+            question=question,
+            waiting_message=waiting,
+        )
+    )
 
 
 @router.callback_query(F.data == "adm:crews")
@@ -402,6 +816,7 @@ async def adm_crew_detail(callback: CallbackQuery) -> None:
             return
         info = await crew_summary(session, crew)
     kind = "solo" if crew.kind.value == "solo" else "group"
+    is_group = kind == "group"
     members = info["members"]
     chats = info["chats"]
     mem_lines = [
@@ -410,10 +825,12 @@ async def adm_crew_detail(callback: CallbackQuery) -> None:
     chat_lines = [
         f"· {ui.esc(c.title or str(c.chat_id))}" for c in chats
     ] or ["· (нет чатов)"]
+    persona_s = (getattr(crew, "persona_slug", None) or "").strip() or "по умолчанию"
     text = (
         f"{ui.b(ui.esc(crew.name))}\n"
-        f"#{crew.id} · {kind}\n\n"
-        f"<b>Состав</b> ({len(members)}):\n"
+        f"#{crew.id} · {kind}\n"
+        + (f"Личность · <code>{ui.esc(persona_s)}</code>\n" if is_group else "")
+        + f"\n<b>Состав</b> ({len(members)}):\n"
         + "\n".join(mem_lines)
         + f"\n\n<b>Чаты</b> ({len(chats)}):\n"
         + "\n".join(chat_lines)
@@ -421,13 +838,14 @@ async def adm_crew_detail(callback: CallbackQuery) -> None:
     await safe_edit_text(
         callback.message,
         text,
-        reply_markup=admin_crew_detail_kb(crew_id),
+        reply_markup=admin_crew_detail_kb(crew_id, is_group=is_group),
     )
     await callback.answer()
 
 
 def _crew_detail_text(crew, info, *, note: str | None = None) -> str:
     kind = "solo" if crew.kind.value == "solo" else "group"
+    is_group = kind == "group"
     members = info["members"]
     chats = info["chats"]
     mem_lines = [
@@ -436,10 +854,12 @@ def _crew_detail_text(crew, info, *, note: str | None = None) -> str:
     chat_lines = [
         f"· {ui.esc(c.title or str(c.chat_id))}" for c in chats
     ] or ["· (нет чатов)"]
+    persona_s = (getattr(crew, "persona_slug", None) or "").strip() or "по умолчанию"
     body = (
         f"{ui.b(ui.esc(crew.name))}\n"
-        f"#{crew.id} · {kind}\n\n"
-        f"<b>Состав</b> ({len(members)}):\n"
+        f"#{crew.id} · {kind}\n"
+        + (f"Личность · <code>{ui.esc(persona_s)}</code>\n" if is_group else "")
+        + f"\n<b>Состав</b> ({len(members)}):\n"
         + "\n".join(mem_lines)
         + f"\n\n<b>Чаты</b> ({len(chats)}):\n"
         + "\n".join(chat_lines)
@@ -611,11 +1031,12 @@ async def adm_crew_move(callback: CallbackQuery) -> None:
         )
         text_out = _crew_detail_text(dest, info, note=note)
         dest_id = dest.id
+        dest_group = dest.kind.value != "solo"
         await session.commit()
     await safe_edit_text(
         callback.message,
         text_out,
-        reply_markup=admin_crew_detail_kb(dest_id),
+        reply_markup=admin_crew_detail_kb(dest_id, is_group=dest_group),
     )
     await callback.answer("Переместил")
 
@@ -869,6 +1290,13 @@ async def adm_noop(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+def _adm_pool_scope(raw: str | None) -> str:
+    key = (raw or "archive").strip().lower()
+    if key in {"m", "mine", "my", "moi"}:
+        return "mine"
+    return "archive"
+
+
 @router.callback_query(F.data.startswith("adm:ex:add:"))
 async def adm_ex_add(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
@@ -877,7 +1305,6 @@ async def adm_ex_add(callback: CallbackQuery, state: FSMContext) -> None:
     if not actor:
         await callback.answer("Нет доступа", show_alert=True)
         return
-    await state.clear()
     tpl_id = int(callback.data.split(":")[-1])
     async with SessionLocal() as session:
         crew_id = await _actor_crew_id(session, actor)
@@ -885,17 +1312,32 @@ async def adm_ex_add(callback: CallbackQuery, state: FSMContext) -> None:
         if not tpl:
             await callback.answer("Нет шаблона в твоей тусовке", show_alert=True)
             return
-        items = await sync_catalog(
-            session, viewer_user_id=actor.id, crew_id=crew_id
-        )
-        in_tpl = {name_key(ex.name) for ex in (tpl.exercises if tpl else [])}
+        tpl_name = tpl.name
+    await state.update_data(xs_tpl_id=tpl_id, tpl_id=tpl_id)
     await callback.message.edit_text(
-        "Добавить упражнение.\n"
-        "Каталог = общий архив + «Мои» участников тусовки. "
-        "✓ уже в этом шаблоне. Остальные — одним нажатием, либо «Новое»:",
-        reply_markup=archive_pick_kb(tpl_id, items, 0, in_template_keys=in_tpl),
+        f"➕ {ui.b('Добавить упражнение')}\n"
+        f"<i>шаблон «{ui.esc(tpl_name)}»</i>\n\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.\n"
+        "✓ уже в шаблоне помечается в списках.",
+        reply_markup=admin_ex_add_menu_kb(tpl_id),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ex:pool:"))
+async def adm_ex_pool(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    # adm:ex:pool:{tpl}:{m|a}
+    tpl_id = int(parts[3])
+    scope = _adm_pool_scope(parts[4] if len(parts) > 4 else "a")
+    await _open_admin_pool(callback, actor, tpl_id=tpl_id, page=0, scope=scope)
+    await state.update_data(xs_tpl_id=tpl_id, tpl_id=tpl_id, pool_scope=scope)
 
 
 @router.callback_query(F.data.startswith("adm:ex:pick:"))
@@ -907,19 +1349,127 @@ async def adm_ex_pick_page(callback: CallbackQuery) -> None:
         await callback.answer("Нет доступа", show_alert=True)
         return
     parts = callback.data.split(":")
+    # adm:ex:pick:{tpl}:{page} or adm:ex:pick:{tpl}:{scope}:{page}
     tpl_id = int(parts[3])
-    page = int(parts[4])
+    if len(parts) >= 6 and parts[4] in {"m", "a"}:
+        scope = _adm_pool_scope(parts[4])
+        page = int(parts[5])
+    else:
+        scope = "archive"
+        page = int(parts[4])
+    await _open_admin_pool(callback, actor, tpl_id=tpl_id, page=page, scope=scope)
+
+
+async def _open_admin_pool(
+    callback: CallbackQuery,
+    actor: User,
+    *,
+    tpl_id: int,
+    page: int,
+    scope: str,
+) -> None:
+    if callback.message is None:
+        return
+    scope_key = _adm_pool_scope(scope)
     async with SessionLocal() as session:
         crew_id = await _actor_crew_id(session, actor)
         tpl = await _load_template(session, tpl_id, crew_id=crew_id)
-        items = await sync_catalog(
-            session, viewer_user_id=actor.id, crew_id=crew_id
+        if not tpl:
+            await callback.answer("Нет шаблона в твоей тусовке", show_alert=True)
+            return
+        await sync_catalog(session, viewer_user_id=actor.id, crew_id=crew_id)
+        items = await list_pool(
+            session, viewer_user_id=actor.id, crew_id=crew_id, scope=scope_key
         )
         in_tpl = {name_key(ex.name) for ex in (tpl.exercises if tpl else [])}
-    await callback.message.edit_reply_markup(
-        reply_markup=archive_pick_kb(tpl_id, items, page, in_template_keys=in_tpl)
+        tpl_name = tpl.name
+    scope_label = "Мои упражнения" if scope_key == "mine" else "Архив тусовки"
+    await callback.message.edit_text(
+        f"📚 {ui.b(scope_label)}\n"
+        f"<i>в шаблон «{ui.esc(tpl_name)}» · ✓ уже есть</i>",
+        reply_markup=archive_pick_kb(
+            tpl_id, items, page, in_template_keys=in_tpl, scope=scope_key
+        ),
     )
     await callback.answer()
+
+
+async def apply_archive_to_template(
+    callback: CallbackQuery,
+    *,
+    actor: User,
+    tpl_id: int,
+    arch_id: int,
+) -> bool:
+    """Append archive item to template. Returns True on success."""
+    if callback.message is None:
+        return False
+    async with SessionLocal() as session:
+        crew_id = await _actor_crew_id(session, actor)
+        tpl_ok = await _load_template(session, tpl_id, crew_id=crew_id)
+        if not tpl_ok:
+            await callback.answer("Нет шаблона в твоей тусовке", show_alert=True)
+            return False
+        item = await session.get(ExerciseArchive, arch_id)
+        if not item:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return False
+        if item.owner_user_id is not None and not actor.is_admin:
+            if item.owner_user_id != actor.id:
+                from app.services.crew import crew_member_user_ids
+
+                mates = (
+                    await crew_member_user_ids(session, crew_id) if crew_id else set()
+                )
+                if item.owner_user_id not in mates:
+                    await callback.answer("Чужое личное упражнение", show_alert=True)
+                    return False
+        added, msg = await add_exercise_to_template(
+            session,
+            tpl_id,
+            name=item.name,
+            target_sets=item.target_sets,
+            target_reps_min=item.target_reps_min,
+            target_reps_max=item.target_reps_max,
+            weight_step=item.weight_step,
+            machine_name=getattr(item, "machine_name", None),
+            muscle_groups=getattr(item, "muscle_groups", None),
+            superset_pair_key=getattr(item, "superset_pair_key", None),
+            bodyweight=bool(getattr(item, "bodyweight", False)),
+            archive_owner_id=item.owner_user_id,
+        )
+        added_name = item.name
+        if added is None:
+            await callback.answer(msg, show_alert=True)
+            return False
+        tpl = await session.get(WorkoutTemplate, tpl_id)
+        await log_program_change(
+            session,
+            action="ex.add",
+            actor_user_id=actor.id,
+            exercise_name=added.name,
+            template_name=tpl.name if tpl else None,
+            exercise_id=added.id,
+            template_id=tpl_id,
+            detail=(
+                f"{added.target_sets}×{added.target_reps_min}-{added.target_reps_max}"
+                f" шаг {added.weight_step:g} (из архива)"
+            ),
+            crew_id=crew_id,
+        )
+        await session.commit()
+        tpl = await _load_template(session, tpl_id, crew_id=crew_id)
+    text = (
+        f"Добавлено из архива: {added_name}\n\n{_template_text(tpl)}"
+        if tpl
+        else f"Добавлено: {added_name}"
+    )
+    await callback.message.edit_text(
+        text,
+        reply_markup=template_detail_kb(tpl_id, tpl.exercises if tpl else None),
+    )
+    await callback.answer("Добавлено")
+    return True
 
 
 @router.callback_query(F.data.startswith("adm:ex:new:"))
@@ -947,67 +1497,9 @@ async def adm_ex_from_archive(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
     tpl_id = int(parts[3])
     arch_id = int(parts[4])
-    async with SessionLocal() as session:
-        crew_id = await _actor_crew_id(session, actor)
-        tpl_ok = await _load_template(session, tpl_id, crew_id=crew_id)
-        if not tpl_ok:
-            await callback.answer("Нет шаблона в твоей тусовке", show_alert=True)
-            return
-        item = await session.get(ExerciseArchive, arch_id)
-        if not item:
-            await callback.answer("Нет в архиве", show_alert=True)
-            return
-        # Archive must be shared or visible to this crew
-        if item.owner_user_id is not None and not actor.is_admin:
-            if item.owner_user_id != actor.id:
-                from app.services.crew import crew_member_user_ids
-
-                mates = (
-                    await crew_member_user_ids(session, crew_id) if crew_id else set()
-                )
-                if item.owner_user_id not in mates:
-                    await callback.answer("Чужое личное упражнение", show_alert=True)
-                    return
-        added, msg = await add_exercise_to_template(
-            session,
-            tpl_id,
-            name=item.name,
-            target_sets=item.target_sets,
-            target_reps_min=item.target_reps_min,
-            target_reps_max=item.target_reps_max,
-            weight_step=item.weight_step,
-            machine_name=getattr(item, "machine_name", None),
-            muscle_groups=getattr(item, "muscle_groups", None),
-            superset_pair_key=getattr(item, "superset_pair_key", None),
-            bodyweight=bool(getattr(item, "bodyweight", False)),
-            archive_owner_id=item.owner_user_id,
-        )
-        added_name = item.name
-        if added is None:
-            await callback.answer(msg, show_alert=True)
-            return
-        tpl = await session.get(WorkoutTemplate, tpl_id)
-        await log_program_change(
-            session,
-            action="ex.add",
-            actor_user_id=actor.id,
-            exercise_name=added.name,
-            template_name=tpl.name if tpl else None,
-            exercise_id=added.id,
-            template_id=tpl_id,
-            detail=(
-                f"{added.target_sets}×{added.target_reps_min}-{added.target_reps_max}"
-                f" шаг {added.weight_step:g} (из архива)"
-            ),
-            crew_id=crew_id,
-        )
-        await session.commit()
-        tpl = await _load_template(session, tpl_id, crew_id=crew_id)
-    await callback.message.edit_text(
-        f"Добавлено из архива: {added_name}\n\n{_template_text(tpl)}" if tpl else msg,
-        reply_markup=template_detail_kb(tpl_id, tpl.exercises if tpl else None),
+    await apply_archive_to_template(
+        callback, actor=actor, tpl_id=tpl_id, arch_id=arch_id
     )
-    await callback.answer("Добавлено")
 
 
 @router.message(AdminSG.add_exercise_name)
@@ -1957,7 +2449,7 @@ async def adm_archive(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "adm:myex")
 @router.callback_query(F.data.startswith("adm:myex:p:"))
-async def adm_my_exercises(callback: CallbackQuery) -> None:
+async def adm_my_exercises(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.from_user is None or callback.message is None:
         return
     actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
@@ -1972,6 +2464,7 @@ async def adm_my_exercises(callback: CallbackQuery) -> None:
             page = 0
     async with SessionLocal() as session:
         items = await list_archive(session, owner_user_id=actor.id)
+    await state.update_data(xs_flow="myex", xs_tpl_id=None, tpl_id=None)
     await callback.message.edit_text(
         f"{ui.b(ui.BTN_ADM_MY_EX)}\n"
         "Твой личный пул. Не попадает в общий архив.\n"
@@ -2049,7 +2542,12 @@ async def adm_machine_photo_receive(message: Message, state: FSMContext) -> None
     )
     from app.services.archive import list_archive_visible
 
-    photo = message.photo[-1]
+    from app.services.machine_card import get_ai_photo_max_side, pick_ai_photo
+
+    async with SessionLocal() as session:
+        photo = pick_ai_photo(
+            message.photo, max_side=await get_ai_photo_max_side(session)
+        )
     buf = BytesIO()
     await message.bot.download(photo, destination=buf)
     image_bytes = buf.getvalue()
@@ -4311,9 +4809,9 @@ async def adm_hidden_hist(callback: CallbackQuery) -> None:
             lines.append("")
         while lines and lines[-1] == "":
             lines.pop()
-    text = "\n".join(lines)
-    if len(text) > 3900:
-        text = text[:3890] + "…"
+    from app.services.week_plan import _fit_telegram_html
+
+    text = _fit_telegram_html(lines, limit=3900)
     await safe_edit_text(
         callback.message,
         text,
@@ -4467,11 +4965,7 @@ async def adm_hidden_go(callback: CallbackQuery) -> None:
     )
 
     if kind == "program_review":
-        await callback.answer("Разбираю программу… смотри личку")
-        waiting = await callback.message.answer(
-            f"{ui.ICO_NN} Скрытый job «Разбор программы» запущен…\n"
-            "Результат придёт сюда и в личку."
-        )
+        await callback.answer("Разбираю программу…")
         try:
             await safe_edit_text(
                 callback.message,
@@ -4506,13 +5000,9 @@ async def adm_hidden_go(callback: CallbackQuery) -> None:
             text = text[:3990] + "…"
         kb = admin_hidden_kb(running=False)
         try:
-            await waiting.edit_text(text, reply_markup=kb)
-        except Exception:
-            await callback.message.answer(text, reply_markup=kb)
-        try:
             await safe_edit_text(callback.message, text, reply_markup=kb)
         except Exception:
-            pass
+            await callback.message.answer(text, reply_markup=kb)
         return
 
     if kind != "week_plan":
@@ -4520,12 +5010,7 @@ async def adm_hidden_go(callback: CallbackQuery) -> None:
         return
 
     only_id = user.id if scope == "me" else None
-    await callback.answer("Считаю план… смотри личку")
-    waiting = await callback.message.answer(
-        f"{ui.ICO_NN} Скрытый job «Прогноз недели» запущен "
-        f"({'только ты' if scope == 'me' else 'все атлеты'})…\n"
-        "Результат придёт сюда и в личку."
-    )
+    await callback.answer("Считаю план…")
     async with SessionLocal() as session:
         hist = await load_run_history(session)
     try:
@@ -4555,19 +5040,15 @@ async def adm_hidden_go(callback: CallbackQuery) -> None:
     stop_hidden_status_live()
     kb = admin_hidden_result_kb(report)
     try:
-        await waiting.edit_text(f"{ui.BTN_ADM_HIDDEN_AI}\n\n{status}", reply_markup=kb)
-    except Exception:
-        await callback.message.answer(
-            f"{ui.BTN_ADM_HIDDEN_AI}\n\n{status}", reply_markup=kb
-        )
-    try:
         await safe_edit_text(
             callback.message,
             f"{ui.BTN_ADM_HIDDEN_AI}\n\n{status}",
             reply_markup=kb,
         )
     except Exception:
-        pass
+        await callback.message.answer(
+            f"{ui.BTN_ADM_HIDDEN_AI}\n\n{status}", reply_markup=kb
+        )
 
 
 @router.callback_query(F.data == "adm:hidden:last")
@@ -4809,6 +5290,178 @@ async def adm_toggle_program_admin(callback: CallbackQuery) -> None:
     await callback.answer(f"Программа: {state}")
 
 
+async def _prog_access_users_view() -> tuple[str, InlineKeyboardMarkup]:
+    from app.db.models import Crew, CrewMember
+    from app.keyboards import admin_prog_access_users_kb
+
+    async with SessionLocal() as session:
+        users = list(
+            (
+                await session.execute(
+                    select(User).where(User.onboarding_done.is_(True)).order_by(User.id)
+                )
+            ).scalars().all()
+        )
+        crews = {c.id: c for c in (await session.execute(select(Crew))).scalars().all()}
+        counts: dict[int, int] = {}
+        for (uid,) in (await session.execute(select(CrewMember.user_id))).all():
+            counts[int(uid)] = counts.get(int(uid), 0) + 1
+    rows = []
+    for u in users:
+        active = crews.get(u.active_crew_id) if u.active_crew_id else None
+        n = counts.get(u.id, 0)
+        label = f"{u.display_name} · {active.name if active else '—'}"
+        if n > 1:
+            label += f" (+{n - 1})"
+        rows.append((u.id, label))
+    text = (
+        f"{ui.b(ui.BTN_ADM_PROG_ACCESS)}\n\n"
+        "Человек · активная программа (+ сколько ещё доступно).\n"
+        "Тап — выбрать, какие программы ему доступны."
+    )
+    return text, admin_prog_access_users_kb(rows)
+
+
+async def _prog_access_user_view(user_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    from app.db.models import CrewKind, CrewMember
+    from app.keyboards import admin_prog_access_user_kb
+    from app.services.crew import crew_ids_with_templates, list_crews
+
+    async with SessionLocal() as session:
+        target = await session.get(User, user_id)
+        if target is None:
+            return None
+        members = {
+            int(cid): bool(manual)
+            for cid, manual in (
+                await session.execute(
+                    select(CrewMember.crew_id, CrewMember.manual).where(
+                        CrewMember.user_id == user_id
+                    )
+                )
+            ).all()
+        }
+        crews = [
+            c
+            for c in await list_crews(session)
+            if c.kind == CrewKind.group or c.id in members
+        ]
+        filled = await crew_ids_with_templates(session, [c.id for c in crews])
+        name = target.display_name
+        active_id = target.active_crew_id
+    active = next((c for c in crews if c.id == active_id), None)
+    lines = [
+        f"{ui.b(ui.BTN_ADM_PROG_ACCESS)} · {ui.b(name)}",
+        "",
+        f"★ Активная: {ui.b(active.name) if active else '—'}",
+        f"Доступно: {ui.b(len(members))}",
+        "",
+    ]
+    for c in crews:
+        if c.id not in members:
+            continue
+        is_group = c.kind == CrewKind.group
+        tags = [ui.program_kind_label(is_group)]
+        if members[c.id]:
+            tags.append("выдана вручную")
+        if c.id not in filled:
+            tags.append("без дней")
+        mark = "★" if c.id == active_id else "•"
+        lines.append(f"{mark} {ui.b(c.name)} — <i>{', '.join(tags)}</i>")
+    lines += [
+        "",
+        "<i>✅/▫️ — дать или забрать доступ. ★ — сделать активной.\n"
+        "Выданные вручную не снимаются пересчётом чатов.</i>",
+    ]
+    programs = [(c.id, c.name, c.kind == CrewKind.group, c.id in members) for c in crews]
+    return "\n".join(lines), admin_prog_access_user_kb(user_id, programs, active_id)
+
+
+@router.callback_query(F.data == "adm:pa")
+async def adm_prog_access(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = await _prog_access_users_view()
+    await safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pa:u:"))
+async def adm_prog_access_user(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    view = await _prog_access_user_view(int(callback.data.split(":")[-1]))
+    if view is None:
+        await callback.answer("Не найден", show_alert=True)
+        return
+    await safe_edit_text(callback.message, view[0], reply_markup=view[1])
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pa:t:") | F.data.startswith("adm:pa:a:"))
+async def adm_prog_access_change(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    admin = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not admin:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.db.models import Crew, CrewMember
+    from app.services.crew import is_member, set_active_program, set_program_access
+    from app.services.user_actions import log_action
+
+    _, _, op, uid_s, cid_s = callback.data.split(":")
+    user_id, crew_id = int(uid_s), int(cid_s)
+    async with SessionLocal() as session:
+        target = await session.get(User, user_id)
+        crew = await session.get(Crew, crew_id)
+        if target is None or crew is None:
+            await callback.answer("Не найдено", show_alert=True)
+            return
+        crew_name = crew.name
+        if op == "a":
+            ok = await set_active_program(session, target, crew_id)
+            toast = f"★ Активная: {crew_name}" if ok else "Сначала дай доступ"
+            action = "program.admin_active"
+        else:
+            member = await is_member(session, crew_id, user_id)
+            if member:
+                total = len(
+                    (
+                        await session.execute(
+                            select(CrewMember.id).where(CrewMember.user_id == user_id)
+                        )
+                    ).all()
+                )
+                if total <= 1:
+                    await callback.answer(
+                        "Это единственная программа — сначала выдай другую", show_alert=True
+                    )
+                    return
+            ok = await set_program_access(session, target, crew_id, not member)
+            toast = f"Забрал: {crew_name}" if member else f"Выдал: {crew_name}"
+            action = "program.access_revoke" if member else "program.access_grant"
+        await session.commit()
+    if ok:
+        await log_action(
+            admin.id,
+            action,
+            detail=f"user #{user_id} · {crew_name}",
+            entity_type="crew",
+            entity_id=crew_id,
+        )
+    view = await _prog_access_user_view(user_id)
+    if view is not None:
+        await safe_edit_text(callback.message, view[0], reply_markup=view[1])
+    await callback.answer(toast if ok else "Без изменений")
+
+
 @router.callback_query(F.data == "adm:current")
 @router.callback_query(F.data.startswith("adm:cur:p:"))
 async def adm_current_exercises(callback: CallbackQuery, state: FSMContext) -> None:
@@ -4967,10 +5620,11 @@ def _nn_hist_day_time(when: str) -> tuple[str, str]:
 
 
 def _nn_hist_cost(h: dict) -> tuple[int, str]:
-    """Return (amount, unit) preferring quota when present."""
+    """Return (amount, unit) — Tokenn quota when measured (matches /balance)."""
     qcost = int(h.get("quota_cost") or 0)
     if qcost > 0:
         return qcost, "q"
+    # Fallback only when balance delta was not recorded for this call
     toks = int(h.get("prompt_tokens") or 0) + int(h.get("output_tokens") or 0)
     return toks, "tok"
 
@@ -5053,7 +5707,7 @@ def _format_nn_history_lines(history: list) -> list[str]:
             shown += 1
             continue
 
-        # Collapsed burst
+        # Collapsed burst — prefer quota units when any sample has them
         when_last = ui.format_user_datetime(run[-1].get("finished_at"))
         _, time1 = _nn_hist_day_time(when_last)
         use_q = any(int(x.get("quota_cost") or 0) > 0 for x in run)
@@ -5206,7 +5860,9 @@ def _format_nn_load(data: dict | None) -> str:
         lines.append(ui.b("Баланс Tokenn"))
         if remain_quota is not None:
             lines.append(f"<code>{_nn_num(remain_quota)}</code> quota")
-        lines.append("<i>остаток ≈ сколько таких вызовов влезет в баланс</i>")
+        lines.append(
+            "<i>остаток ≈ сколько таких вызовов влезет в баланс (единицы quota)</i>"
+        )
         if kind_estimates:
             items = sorted(
                 kind_estimates.items(),
@@ -5221,6 +5877,8 @@ def _format_nn_load(data: dict | None) -> str:
                 avg = est.get("avg")
                 n = est.get("n", 0)
                 unit = est.get("unit") or "quota"
+                if unit == "tokens":
+                    unit = "tok"
                 fb = " ·fb" if est.get("fallback") else ""
                 rem_s = "—" if rem is None else f"~{_nn_num(rem)}"
                 avg_s = f"avg {_nn_num(avg)} {unit}" if avg else "avg —"
@@ -5240,6 +5898,8 @@ def _format_nn_load(data: dict | None) -> str:
                 avg = est.get("avg")
                 n = est.get("n", 0)
                 unit = est.get("unit") or "quota"
+                if unit == "tokens":
+                    unit = "tok"
                 fb = " fallback" if est.get("fallback") else ""
                 rem_s = "—" if rem is None else f"~{_nn_num(rem)}"
                 avg_s = f"avg {_nn_num(avg)} {unit}" if avg else "avg —"
@@ -5254,7 +5914,7 @@ def _format_nn_load(data: dict | None) -> str:
 
     lines.append("")
     lines.append(
-        "<i>Кнопки ниже. Soft RPD — лимит бота · Tokenn quota — /balance.</i>"
+        "<i>Кнопки ниже. Soft RPD — лимит бота · q/quota — единицы Tokenn /balance.</i>"
     )
     text = "\n".join(lines)
     if len(text) > 3900:
@@ -5405,11 +6065,168 @@ async def adm_nn_prompts(callback: CallbackQuery) -> None:
     await safe_edit_text(
         callback.message,
         f"{ui.BTN_ADM_NN_PROMPTS}\n"
-        "Сиды Бендера (view). Override в app_settings: prompt_system_bender / prompt_task_*.\n"
+        "Ядро правил + задачи (view). Override: prompt_core_rules / prompt_task_*. "
+        "Тон — в «Личности бота».\n"
         f"«{ui.BTN_ADM_NN_DIALOG_HIST}» — сколько последних реплик уходит в week/month/exercise и в чат.",
         reply_markup=admin_nn_prompts_kb(items),
     )
     await callback.answer()
+
+
+async def _tools_places_screen(callback: CallbackQuery) -> None:
+    from app.keyboards import admin_tools_places_kb
+    from app.services.agent.tool_policy import (
+        PLACE_LABELS_RU,
+        PLACES,
+        catalog_names,
+        get_enabled,
+        is_customized,
+    )
+
+    counts: dict[str, tuple[int, int]] = {}
+    lines = [f"{ui.BTN_ADM_NN_TOOLS}", ""]
+    async with SessionLocal() as session:
+        for place in PLACES:
+            enabled = await get_enabled(session, place)
+            total = len(catalog_names(place))
+            on = len(enabled)
+            counts[place] = (on, total)
+            custom = await is_customized(session, place)
+            label = PLACE_LABELS_RU.get(place, place)
+            tag = "кастом" if custom else "defaults"
+            lines.append(f"· {label}: <code>{on}/{total}</code> · {tag}")
+    lines.extend(
+        [
+            "",
+            "Выключенный тулз модель не видит (schema + prompt).",
+            "Личка / группа: на «совет» остаются только read-only из включённых;",
+            "на «измени…» — все включённые.",
+        ]
+    )
+    await safe_edit_text(
+        callback.message,
+        "\n".join(lines),
+        reply_markup=admin_tools_places_kb(counts),
+    )
+
+
+async def _tools_list_screen(
+    callback: CallbackQuery, *, place: str, page: int = 0
+) -> None:
+    from app.keyboards import admin_tools_list_kb
+    from app.services.agent.tool_policy import (
+        ATHLETE_PLACES,
+        PLACE_LABELS_RU,
+        PLACES,
+        catalog_for,
+        get_enabled,
+        is_customized,
+    )
+
+    if place not in PLACES:
+        await callback.answer("Неизвестное место", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        enabled = await get_enabled(session, place)
+        custom = await is_customized(session, place)
+    tools = catalog_for(place)
+    names = [t.name for t in tools]
+    on = len(enabled)
+    total = len(names)
+    label = PLACE_LABELS_RU.get(place, place)
+    hint = ""
+    if place in ATHLETE_PLACES:
+        hint = (
+            "\nНа совет — только get_*/search/list из включённых; "
+            "на правки — все включённые."
+        )
+    text = (
+        f"{ui.BTN_ADM_NN_TOOLS} · {ui.b(label)}\n"
+        f"Вкл: <code>{on}/{total}</code> · "
+        f"{'кастом' if custom else 'defaults'}"
+        f"{hint}\n\n"
+        "Тап по строке — вкл/выкл."
+    )
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_tools_list_kb(
+            place=place, names=names, enabled=enabled, page=page
+        ),
+    )
+
+
+@router.callback_query(F.data == "adm:tools")
+async def adm_tools_home(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await _tools_places_screen(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:tools:p:(chat|chat_group|chat_admin):\d+$"))
+async def adm_tools_place(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or not callback.data:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    place = parts[3]
+    page = int(parts[4])
+    await _tools_list_screen(callback, place=place, page=page)
+    await callback.answer()
+
+
+@router.callback_query(
+    F.data.regexp(r"^adm:tools:t:(chat|chat_group|chat_admin):\d+:[a-z0-9_]+$")
+)
+async def adm_tools_toggle(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or not callback.data:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    # adm:tools:t:{place}:{page}:{name}
+    parts = callback.data.split(":")
+    place = parts[3]
+    page = int(parts[4])
+    name = parts[5]
+    async with SessionLocal() as session:
+        from app.services.agent.tool_policy import get_enabled, set_tool_enabled
+
+        cur = await get_enabled(session, place)
+        on = name not in cur
+        try:
+            await set_tool_enabled(session, place, name, on)
+            await session.commit()
+        except ValueError as e:
+            await callback.answer(str(e)[:180], show_alert=True)
+            return
+    await _tools_list_screen(callback, place=place, page=page)
+    await callback.answer("вкл" if on else "выкл")
+
+
+@router.callback_query(
+    F.data.regexp(r"^adm:tools:reset:(chat|chat_group|chat_admin)$")
+)
+async def adm_tools_reset(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or not callback.data:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    place = callback.data.rsplit(":", 1)[-1]
+    async with SessionLocal() as session:
+        from app.services.agent.tool_policy import reset_place
+
+        await reset_place(session, place)
+        await session.commit()
+    await _tools_list_screen(callback, place=place, page=0)
+    await callback.answer("Defaults")
 
 
 def _format_nn_dialog_hist_text(*, digest: int, chat: int) -> str:
@@ -6568,12 +7385,14 @@ async def adm_nn_prompt_view(callback: CallbackQuery) -> None:
         return
     key, title, seed = catalog[idx]
     async with SessionLocal() as session:
-        if key == "prompt_system_bender":
-            body = await resolve_system_prompt(session)
-        elif key == "prompt_system_program_review":
-            from app.services.coach_prompts import resolve_system_prompt_for
+        if key in {"prompt_core_rules", "prompt_system_bender"}:
+            from app.services.coach_prompts import resolve_core_rules
 
-            body = await resolve_system_prompt_for("program_review", session)
+            body = await resolve_core_rules(session)
+        elif key == "prompt_system_program_review":
+            from app.services.coach_prompts import _resolve_system_prompt_base
+
+            body = await _resolve_system_prompt_base("program_review", session)
         elif key.startswith("prompt_task_"):
             kind = key[len("prompt_task_") :]
             body = await resolve_task_prompt(kind, session)
@@ -6654,6 +7473,86 @@ def _format_nn_log_card(row: dict) -> str:
     parts.append("")
     parts.append("<i>Кнопки ниже — полный текст страницами.</i>")
     return "\n".join(parts)
+
+
+@router.callback_query(F.data.startswith("adm:agruns:"))
+async def adm_agent_runs(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_runs_kb
+    from app.services.agent_runs import list_agent_runs
+
+    try:
+        page = int(callback.data.split(":")[-1])
+    except ValueError:
+        page = 0
+    page = max(0, page)
+    page_size = 10
+    async with SessionLocal() as session:
+        items, total = await list_agent_runs(
+            session, offset=page * page_size, limit=page_size
+        )
+    text = (
+        f"{ui.BTN_ADM_AGENT_RUNS}\n"
+        f"Всего: {total}. Нажми ход — цепочка tools."
+    )
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_agent_runs_kb(
+            items, page=page, total=total, page_size=page_size
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agruni:"))
+async def adm_agent_run_detail(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    try:
+        run_id = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (ValueError, IndexError):
+        await callback.answer("Битый id", show_alert=True)
+        return
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_run_detail_kb
+    from app.services.agent_runs import format_agent_run_card, get_agent_run
+
+    async with SessionLocal() as session:
+        row = await get_agent_run(session, run_id)
+    if not row:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    text = format_agent_run_card(row)
+    try:
+        await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=admin_agent_run_detail_kb(run_id, page),
+        )
+    except Exception:
+        # Fallback: send as new message if edit fails (too long / identical)
+        try:
+            await callback.message.answer(
+                text[:3500],
+                reply_markup=admin_agent_run_detail_kb(run_id, page),
+            )
+        except Exception:
+            await callback.answer("Карточка слишком длинная", show_alert=True)
+            return
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("adm:nnlogs:"))
@@ -6810,6 +7709,58 @@ async def _render_nn_load_message(message: Message, *, edit: bool = True) -> Non
         await message.answer(text, reply_markup=kb)
 
 
+async def _render_tokenn_key_menu(message: Message, *, edit: bool = True) -> None:
+    from app.keyboards import admin_tokenn_key_kb
+    from app.services.llm_providers import (
+        effective_tokenn_api_key,
+        mask_api_key,
+        reload_tokenn_api_key_cache,
+        tokenn_key_pool,
+        tokenn_key_source,
+        tokenn_keys_snapshot,
+    )
+    from app.services.openai_llm import fetch_remain_quota
+    from app.config import get_settings
+
+    async with SessionLocal() as session:
+        await reload_tokenn_api_key_cache(session)
+    entries = tokenn_keys_snapshot()
+    active_mask = mask_api_key(effective_tokenn_api_key())
+    src = tokenn_key_source()
+    pool_n = len(tokenn_key_pool())
+    lines = [
+        f"{ui.b('Ключи Tokenn')} · пул {pool_n}",
+        f"Активный: <code>{ui.esc(active_mask)}</code> ({ui.esc(src)})",
+        "",
+        "При нулевой квоте бот сам переключается на другой ключ пула.",
+        "",
+    ]
+    settings = get_settings()
+    base = (settings.tokenn_base_url or "https://api.tokenn.pro/v1").rstrip("/")
+    # Show remain for each pool key (best-effort)
+    from app.services.llm_providers import tokenn_key_pool as _pool
+
+    for k in _pool():
+        remain_s = "?"
+        try:
+            rem = await fetch_remain_quota(api_key=k, base_url=base, timeout=4.0)
+            if rem is not None:
+                remain_s = f"{rem:,}".replace(",", " ")
+        except Exception:
+            pass
+        mark = "●" if k == effective_tokenn_api_key() else "○"
+        lines.append(
+            f"{mark} <code>{ui.esc(mask_api_key(k))}</code> · remain <code>{remain_s}</code>"
+        )
+    has_db = any(e.get("removable") for e in entries)
+    kb = admin_tokenn_key_kb(entries=entries, has_db_keys=has_db)
+    text = "\n".join(lines)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
 @router.callback_query(F.data == "adm:nntokennkey")
 async def adm_nn_tokenn_key_menu(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.from_user is None or callback.message is None:
@@ -6818,24 +7769,7 @@ async def adm_nn_tokenn_key_menu(callback: CallbackQuery, state: FSMContext) -> 
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.clear()
-    from app.keyboards import admin_tokenn_key_kb
-    from app.services.llm_providers import (
-        effective_tokenn_api_key,
-        mask_api_key,
-        tokenn_key_source,
-    )
-
-    src = tokenn_key_source()
-    mask = mask_api_key(effective_tokenn_api_key())
-    src_s = "override в БД" if src == "db" else ".env (TOKENN_API_KEY)"
-    await safe_edit_text(
-        callback.message,
-        f"{ui.b('Ключ Tokenn')}\n\n"
-        f"Сейчас: <code>{ui.esc(mask)}</code>\n"
-        f"Источник: {ui.esc(src_s)}\n\n"
-        "Override в БД перекрывает .env до сброса.",
-        reply_markup=admin_tokenn_key_kb(has_override=(src == "db")),
-    )
+    await _render_tokenn_key_menu(callback.message, edit=True)
     await callback.answer()
 
 
@@ -6848,8 +7782,7 @@ async def adm_nn_tokenn_key_ask(callback: CallbackQuery, state: FSMContext) -> N
         return
     await state.set_state(AdminSG.set_tokenn_key)
     await callback.message.answer(
-        "Пришли новый Tokenn API key одним сообщением "
-        "(начинается с <code>sk-</code>).\n"
+        "Пришли Tokenn API key одним сообщением — добавится в пул и станет активным.\n"
         "Или /cancel — отмена."
     )
     await callback.answer()
@@ -6867,8 +7800,45 @@ async def adm_nn_tokenn_key_clear(callback: CallbackQuery, state: FSMContext) ->
 
     async with SessionLocal() as session:
         await set_tokenn_api_key(session, None)
-    await _render_nn_load_message(callback.message, edit=True)
-    await callback.answer("Ключ сброшен на .env")
+    await _render_tokenn_key_menu(callback.message, edit=True)
+    await callback.answer("DB-ключи очищены")
+
+
+@router.callback_query(F.data.startswith("adm:nntokennkey:act:"))
+async def adm_nn_tokenn_key_activate(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    fp = callback.data.split(":", 3)[-1]
+    from app.services.llm_providers import set_active_tokenn_key, tokenn_key_pool, tokenn_key_fp
+
+    pool = tokenn_key_pool()
+    match = next((k for k in pool if tokenn_key_fp(k) == fp), None)
+    if not match:
+        await callback.answer("Ключ не в пуле", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        await set_active_tokenn_key(session, match)
+    await _render_tokenn_key_menu(callback.message, edit=True)
+    await callback.answer("Активный ключ обновлён")
+
+
+@router.callback_query(F.data.startswith("adm:nntokennkey:del:"))
+async def adm_nn_tokenn_key_delete(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    fp = callback.data.split(":", 3)[-1]
+    from app.services.llm_providers import remove_tokenn_api_key
+
+    async with SessionLocal() as session:
+        await remove_tokenn_api_key(session, fp)
+    await _render_tokenn_key_menu(callback.message, edit=True)
+    await callback.answer("Удалено из пула")
 
 
 @router.message(AdminSG.set_tokenn_key)
@@ -6885,13 +7855,1122 @@ async def adm_nn_tokenn_key_typed(message: Message, state: FSMContext) -> None:
     if len(raw) < 16 or " " in raw:
         await message.answer("Не похоже на API key. Пришли ключ целиком или /cancel.")
         return
-    from app.services.llm_providers import mask_api_key, set_tokenn_api_key
+    from app.services.llm_providers import add_tokenn_api_key, mask_api_key
 
     async with SessionLocal() as session:
-        await set_tokenn_api_key(session, raw)
+        await add_tokenn_api_key(session, raw, make_active=True)
     await state.clear()
-    await message.answer(f"Tokenn key сохранён: <code>{ui.esc(mask_api_key(raw))}</code>")
-    await _render_nn_load_message(message, edit=False)
+    await message.answer(
+        f"Tokenn key в пуле (активный): <code>{ui.esc(mask_api_key(raw))}</code>"
+    )
+    await _render_tokenn_key_menu(message, edit=False)
+
+
+async def _render_tokenn_opts_menu(
+    message: Message, *, edit: bool = True, page: int = 0, force_models: bool = False
+) -> None:
+    from app.keyboards import admin_tokenn_opts_kb
+    from app.services.llm_providers import (
+        PROVIDER_TOKENN,
+        get_active_provider_id,
+        get_tokenn_request_opts,
+        list_tokenn_models,
+        reload_tokenn_opts_cache,
+    )
+
+    async with SessionLocal() as session:
+        await reload_tokenn_opts_cache(session)
+        active = await get_active_provider_id(session)
+    opts = get_tokenn_request_opts()
+    models = await list_tokenn_models(force=force_models)
+    # Keep current model visible even if /models missed it
+    cur = str(opts["model"] or "")
+    if cur and cur not in models:
+        models = [cur, *models]
+    lines = [
+        f"{ui.b('Tokenn: модель / web / think')}",
+        "",
+        f"Провайдер: <code>{ui.esc(active)}</code>"
+        + (" ✓" if active == PROVIDER_TOKENN else " — нужен Tokenn"),
+        f"Model: <code>{ui.esc(cur)}</code>",
+        f"Web: <b>{'ON' if opts['web'] else 'OFF'}</b>",
+        f"Thinking: <code>{ui.esc(str(opts['thinking']))}</code>",
+        "",
+        "high → суффикс <code>think_hard</code>, x-high → <code>ultrathink</code>.",
+        "min/low шлюз не поддерживает текстовыми командами.",
+        f"Доступных (probe OK): <b>{len(models)}</b> · 🔄 перепроверяет.",
+    ]
+    kb = admin_tokenn_opts_kb(
+        models=models,
+        current_model=cur,
+        web=bool(opts["web"]),
+        thinking=str(opts["thinking"]),
+        page=page,
+    )
+    text = "\n".join(lines)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "adm:nntokennopts")
+async def adm_nn_tokenn_opts_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _render_tokenn_opts_menu(callback.message, edit=True, page=0)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:nntokennopts:refresh")
+async def adm_nn_tokenn_opts_refresh(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer("Проверяю модели…")
+    await _render_tokenn_opts_menu(
+        callback.message, edit=True, page=0, force_models=True
+    )
+
+
+@router.callback_query(F.data.startswith("adm:nntokennopts:p:"))
+async def adm_nn_tokenn_opts_page(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        page = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        page = 0
+    await _render_tokenn_opts_menu(callback.message, edit=True, page=page)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:nntokennopts:m:"))
+async def adm_nn_tokenn_opts_pick_model(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.llm_providers import list_tokenn_models, set_tokenn_model
+
+    try:
+        idx = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("bad idx", show_alert=True)
+        return
+    models = await list_tokenn_models()
+    opts_cur = None
+    from app.services.llm_providers import get_tokenn_request_opts
+
+    opts_cur = get_tokenn_request_opts()
+    cur = str(opts_cur.get("model") or "")
+    if cur and cur not in models:
+        models = [cur, *models]
+    if idx < 0 or idx >= len(models):
+        await callback.answer("Модель не найдена — обнови список", show_alert=True)
+        return
+    mid = models[idx]
+    async with SessionLocal() as session:
+        await set_tokenn_model(session, mid)
+    page = idx // 8
+    await _render_tokenn_opts_menu(callback.message, edit=True, page=page)
+    await callback.answer(f"Model → {mid[:40]}")
+
+
+@router.callback_query(F.data == "adm:nntokennopts:web")
+async def adm_nn_tokenn_opts_web(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.llm_providers import get_tokenn_request_opts, set_tokenn_web
+
+    cur = bool(get_tokenn_request_opts().get("web"))
+    async with SessionLocal() as session:
+        await set_tokenn_web(session, not cur)
+    await _render_tokenn_opts_menu(callback.message, edit=True)
+    await callback.answer("Web " + ("ON" if not cur else "OFF"))
+
+
+@router.callback_query(F.data.startswith("adm:nntokennopts:th:"))
+async def adm_nn_tokenn_opts_thinking(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.llm_providers import set_tokenn_thinking
+
+    level = callback.data.rsplit(":", 1)[-1]
+    async with SessionLocal() as session:
+        await set_tokenn_thinking(session, level)
+    await _render_tokenn_opts_menu(callback.message, edit=True)
+    await callback.answer(f"Thinking → {level}")
+
+
+@router.callback_query(F.data == "adm:nntokennopts:clearmodel")
+async def adm_nn_tokenn_opts_clear_model(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.llm_providers import set_tokenn_model
+
+    async with SessionLocal() as session:
+        await set_tokenn_model(session, None)
+    await _render_tokenn_opts_menu(callback.message, edit=True)
+    await callback.answer("Model сброшен на .env")
+
+
+@router.callback_query(F.data == "adm:nntokennopts:setmodel")
+async def adm_nn_tokenn_opts_ask_model(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.set_tokenn_model)
+    await callback.message.answer(
+        "Пришли id модели одним сообщением (например <code>claude-opus-5</code>).\n"
+        "Или /cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.set_tokenn_model)
+async def adm_nn_tokenn_model_typed(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    if len(raw) < 2 or " " in raw or len(raw) > 128:
+        await message.answer("Не похоже на model id. Пришли одно слово или /cancel.")
+        return
+    from app.services.llm_providers import set_tokenn_model
+
+    async with SessionLocal() as session:
+        await set_tokenn_model(session, raw)
+    await state.clear()
+    await message.answer(f"Model: <code>{ui.esc(raw)}</code>")
+    await _render_tokenn_opts_menu(message, edit=False)
+
+
+async def _render_persona_list(message: Message, *, edit: bool = True) -> None:
+    from app.keyboards import admin_persona_list_kb
+    from app.services.personas import (
+        get_default_female_slug,
+        get_default_slug,
+        list_personas,
+        persona_usage_counts,
+    )
+
+    async with SessionLocal() as session:
+        rows = await list_personas(session, include_inactive=True)
+        usage = await persona_usage_counts(session)
+        d_def = await get_default_slug(session)
+        d_fem = await get_default_female_slug(session)
+    entries = []
+    for r in rows:
+        u = usage.get(r.slug) or {}
+        entries.append(
+            {
+                "slug": r.slug,
+                "title": r.title,
+                "active": r.is_active,
+                "users": u.get("users", 0),
+                "groups": u.get("groups", 0),
+            }
+        )
+    lines = [
+        f"{ui.b('Личности бота')}",
+        "★ = дефолт · ♀ = дефолт для Ж",
+        "Тон отдельно от фактов/JSON. Builtin нельзя удалить.",
+        "",
+    ]
+    for e in entries:
+        mark = "" if e["active"] else " (off)"
+        lines.append(
+            f"· <b>{ui.esc(e['title'])}</b> <code>{ui.esc(e['slug'])}</code>"
+            f"{mark} · u{e['users']}/g{e['groups']}"
+        )
+    kb = admin_persona_list_kb(
+        entries, default_slug=d_def, default_female_slug=d_fem
+    )
+    text = "\n".join(lines)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def _render_persona_card(message: Message, slug: str, *, edit: bool = True) -> None:
+    from app.keyboards import admin_persona_card_kb
+    from app.services.personas import (
+        get_default_female_slug,
+        get_default_slug,
+        get_persona_by_slug,
+        persona_usage_counts,
+    )
+
+    async with SessionLocal() as session:
+        row = await get_persona_by_slug(session, slug, active_only=False)
+        if row is None:
+            await safe_edit_text(message, "Персона не найдена.")
+            return
+        d_def = await get_default_slug(session)
+        d_fem = await get_default_female_slug(session)
+        usage = (await persona_usage_counts(session)).get(slug) or {}
+    style_preview = (row.style_text or "")[:900]
+    text = (
+        f"{ui.b(row.title)}\n"
+        f"<code>{ui.esc(row.slug)}</code>"
+        f"{' · builtin' if row.is_builtin else ''}"
+        f"{'' if row.is_active else ' · OFF'}\n"
+        f"Юзеры: {usage.get('users', 0)} · группы: {usage.get('groups', 0)}\n\n"
+        f"<pre>{ui.esc(style_preview)}</pre>"
+    )
+    kb = admin_persona_card_kb(
+        slug=row.slug,
+        is_builtin=bool(row.is_builtin),
+        is_active=bool(row.is_active),
+        is_default=(row.slug == d_def),
+        is_default_female=(row.slug == d_fem),
+    )
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "adm:persona")
+async def adm_persona_list(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _render_persona_list(callback.message, edit=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:persona:v:"))
+async def adm_persona_view(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    await state.clear()
+    await _render_persona_card(callback.message, slug, edit=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:persona:new")
+async def adm_persona_new(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.persona_create_title)
+    await callback.message.answer(
+        "Название новой персоны одним сообщением (например Bestie Strict).\n"
+        "/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.persona_create_title)
+async def adm_persona_create_title(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    if len(raw) < 2 or len(raw) > 64:
+        await message.answer("Слишком коротко/длинно. Ещё раз или /cancel.")
+        return
+    await state.update_data(persona_title=raw)
+    await state.set_state(AdminSG.persona_create_style)
+    await message.answer(
+        "Теперь пришли текст личности (тон, подколы, табу) одним сообщением.\n"
+        "/cancel — отмена."
+    )
+
+
+@router.message(AdminSG.persona_create_style)
+async def adm_persona_create_style(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    if len(raw) < 20:
+        await message.answer("Слишком коротко для стиля. Ещё раз или /cancel.")
+        return
+    data = await state.get_data()
+    title = str(data.get("persona_title") or "Персона")
+    from app.services.personas import create_persona
+
+    async with SessionLocal() as session:
+        row = await create_persona(session, title=title, style_text=raw)
+    await state.clear()
+    await message.answer(
+        f"Создано: <b>{ui.esc(row.title)}</b> <code>{ui.esc(row.slug)}</code>"
+    )
+    await _render_persona_card(message, row.slug, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:persona:edit:"))
+async def adm_persona_edit_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    await state.set_state(AdminSG.persona_edit_style)
+    await state.update_data(persona_slug=slug)
+    await callback.message.answer(
+        f"Новый style_text для <code>{ui.esc(slug)}</code> одним сообщением.\n"
+        "/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.persona_edit_style)
+async def adm_persona_edit_style(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    data = await state.get_data()
+    slug = str(data.get("persona_slug") or "")
+    from app.services.personas import update_persona_text
+
+    async with SessionLocal() as session:
+        await update_persona_text(session, slug, raw)
+    await state.clear()
+    await message.answer("Текст обновлён.")
+    await _render_persona_card(message, slug, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:persona:ren:"))
+async def adm_persona_ren_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    await state.set_state(AdminSG.persona_edit_title)
+    await state.update_data(persona_slug=slug)
+    await callback.message.answer(
+        f"Новое название для <code>{ui.esc(slug)}</code>.\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.persona_edit_title)
+async def adm_persona_edit_title(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    data = await state.get_data()
+    slug = str(data.get("persona_slug") or "")
+    from app.services.personas import update_persona_title
+
+    async with SessionLocal() as session:
+        await update_persona_title(session, slug, raw)
+    await state.clear()
+    await message.answer("Название обновлено.")
+    await _render_persona_card(message, slug, edit=False)
+
+
+@router.callback_query(F.data.startswith("adm:persona:def:"))
+async def adm_persona_set_default(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    from app.services.personas import set_default_persona
+
+    async with SessionLocal() as session:
+        await set_default_persona(session, slug)
+    await _render_persona_card(callback.message, slug, edit=True)
+    await callback.answer("Дефолт обновлён")
+
+
+@router.callback_query(F.data.startswith("adm:persona:deff:"))
+async def adm_persona_set_default_female(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    from app.services.personas import set_default_female_persona
+
+    async with SessionLocal() as session:
+        await set_default_female_persona(session, slug)
+    await _render_persona_card(callback.message, slug, edit=True)
+    await callback.answer("Дефолт для Ж обновлён")
+
+
+@router.callback_query(F.data.startswith("adm:persona:off:"))
+async def adm_persona_off(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    from app.services.personas import deactivate_persona
+
+    try:
+        async with SessionLocal() as session:
+            await deactivate_persona(session, slug)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await _render_persona_list(callback.message, edit=True)
+    await callback.answer("Деактивировано")
+
+
+@router.callback_query(F.data.startswith("adm:persona:test:"))
+async def adm_persona_test(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = callback.data.rsplit(":", 1)[-1]
+    await callback.answer("Гоню тест…")
+    from app.services.coach_prompts import resolve_system_prompt_for
+    from app.services.llm_providers import generate_with_provider
+    from app.services.personas import get_persona_by_slug, persona_view
+
+    async with SessionLocal() as session:
+        row = await get_persona_by_slug(session, slug, active_only=False)
+        if row is None:
+            await callback.message.answer("Персона не найдена")
+            return
+        pv = persona_view(row)
+        system = await resolve_system_prompt_for("chat", session, persona=pv)
+    user_text = (
+        "Язык ответа: ru.\nТип разбора: chat.\n"
+        "Вопрос пользователя:\nКоротко: как мне относиться к одному прогулу за неделю?\n\n"
+        "Задача: ответь 3–5 строк в тоне персоны. Цифры не выдумывай — "
+        "прогул один из трёх по плану.\n"
+        "Данные (JSON, один раз):\n"
+        '{"kind":"chat","user":{"name":"Тест"},'
+        '"adherence":{"last_7d":{"scheduled_days":3,"logged_on_schedule":2,'
+        '"missed_on_schedule":1}}}'
+    )
+    _pid, result = await generate_with_provider(
+        system=system,
+        user_text=user_text,
+        history=[],
+        max_tokens=400,
+    )
+    preview = (result.text or result.error or "?").strip()[:1500]
+    await callback.message.answer(
+        f"Тест <b>{ui.esc(pv.title)}</b> · {result.status}\n\n{ui.esc(preview)}"
+    )
+
+
+async def _render_crew_persona_menu(
+    message, crew_id: int, *, edit: bool = True
+) -> bool:
+    from app.keyboards import admin_crew_persona_kb
+    from app.services.crew import get_crew
+    from app.services.personas import list_personas
+
+    async with SessionLocal() as session:
+        crew = await get_crew(session, crew_id)
+        if crew is None or crew.kind.value == "solo":
+            return False
+        rows = await list_personas(session, include_inactive=False)
+        cur = (crew.persona_slug or "").strip() or None
+        name = crew.name
+    entries = [{"slug": r.slug, "title": r.title} for r in rows]
+    text = (
+        f"{ui.b('Личность тусовки')}\n"
+        f"{ui.esc(name)} · <code>#{crew_id}</code>\n"
+        f"Сейчас: <code>{ui.esc(cur or 'по умолчанию')}</code>\n"
+        "Влияет на session_group / week_group / chat_group / article этого чата."
+    )
+    kb = admin_crew_persona_kb(crew_id, entries, current_slug=cur)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+    return True
+
+
+@router.callback_query(F.data.regexp(r"^adm:crew:\d+:persona$"))
+async def adm_crew_persona_menu(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    crew_id = int(callback.data.split(":")[2])
+    ok = await _render_crew_persona_menu(callback.message, crew_id, edit=True)
+    if not ok:
+        await callback.answer("Только для group-тусовки", show_alert=True)
+        return
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adm:crew:\d+:persona:clear$"))
+async def adm_crew_persona_clear(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    crew_id = int(callback.data.split(":")[2])
+    from app.services.personas import set_crew_persona
+
+    try:
+        async with SessionLocal() as session:
+            await set_crew_persona(session, crew_id, None)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await _render_crew_persona_menu(callback.message, crew_id, edit=True)
+    await callback.answer("Сброшено на дефолт")
+
+
+@router.callback_query(F.data.regexp(r"^adm:crew:\d+:persona:set:.+$"))
+async def adm_crew_persona_set(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    crew_id = int(parts[2])
+    slug = parts[-1]
+    from app.services.personas import set_crew_persona
+
+    try:
+        async with SessionLocal() as session:
+            await set_crew_persona(session, crew_id, slug)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await _render_crew_persona_menu(callback.message, crew_id, edit=True)
+    await callback.answer(f"Личность → {slug}")
+
+
+def _fmt_quota(n: int) -> str:
+    n = int(n)
+    if abs(n) >= 1_000_000:
+        v = n / 1_000_000
+        s = f"{v:.1f}".rstrip("0").rstrip(".")
+        return f"{s}M"
+    if abs(n) >= 1_000:
+        return f"{n // 1000}k"
+    return str(n)
+
+
+def _fmt_quota_bar(*, used: int, limit: int, pack: int) -> str:
+    ceiling = max(0, int(limit)) + max(0, int(pack))
+    bar = f"{_fmt_quota(used)} / {_fmt_quota(ceiling)}"
+    if pack:
+        bar += f" (пак {_fmt_quota(pack)})"
+    return bar
+
+
+async def _render_quota_screen(message, *, edit: bool = True) -> None:
+    from app.services.ai_quota import (
+        QuotaScope,
+        ensure_quota_settings,
+        get_default_crew,
+        get_default_solo,
+        is_quota_enforced,
+        snapshot_for,
+        top_burned_this_month,
+    )
+
+    async with SessionLocal() as session:
+        await ensure_quota_settings(session)
+        enabled = await is_quota_enforced(session)
+        d_solo = await get_default_solo(session)
+        d_crew = await get_default_crew(session)
+        top = await top_burned_this_month(session, limit=6)
+        user_rows: list[tuple[dict, object]] = []
+        for row in top.get("users") or []:
+            uid = row.get("user_id")
+            if uid is None:
+                continue
+            snap = await snapshot_for(session, QuotaScope("user", int(uid)))
+            user_rows.append((row, snap))
+        crew_rows: list[tuple[dict, object]] = []
+        for row in top.get("crews") or []:
+            cid = row.get("crew_id")
+            if cid is None:
+                continue
+            snap = await snapshot_for(session, QuotaScope("crew", int(cid)))
+            crew_rows.append((row, snap))
+    month = top.get("month") or "?"
+    lines = [
+        f"{ui.b('Лимиты ИИ')}",
+        f"Месяц · <code>{ui.esc(month)}</code> · "
+        f"{'вкл' if enabled else 'выкл'}",
+        f"Дефолт соло · <b>{_fmt_quota(d_solo)}</b> · "
+        f"тусовка · <b>{_fmt_quota(d_crew)}</b>",
+        "",
+        "<b>Топ юзеры</b> · израсходовано / потолок",
+    ]
+    if not user_rows:
+        lines.append("<i>пусто</i>")
+    else:
+        for row, snap in user_rows:
+            lines.append(
+                f"· {ui.esc(str(row.get('name')))} "
+                f"<code>#{row.get('user_id')}</code> · "
+                f"<b>{_fmt_quota_bar(used=snap.used, limit=snap.limit, pack=snap.pack)}</b>"
+            )
+    lines.append("")
+    lines.append("<b>Топ тусовки</b> · израсходовано / потолок")
+    if not crew_rows:
+        lines.append("<i>пусто</i>")
+    else:
+        for row, snap in crew_rows:
+            lines.append(
+                f"· {ui.esc(str(row.get('name')))} "
+                f"<code>crew#{row.get('crew_id')}</code> · "
+                f"<b>{_fmt_quota_bar(used=snap.used, limit=snap.limit, pack=snap.pack)}</b>"
+            )
+    lines.append("")
+    lines.append(
+        "Лимит юзеру: <code>user_id число</code> или "
+        "<code>user_id -</code> (сброс).\n"
+        "+пакет: <code>user_id сумма</code>."
+    )
+    text = "\n".join(lines)
+    kb = admin_quota_kb(enabled=enabled)
+    if edit:
+        await safe_edit_text(message, text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "adm:quota")
+async def adm_quota_screen(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _render_quota_screen(callback.message, edit=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:toggle")
+async def adm_quota_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.ai_quota import is_quota_enforced, set_quota_enforced
+
+    async with SessionLocal() as session:
+        on = await is_quota_enforced(session)
+        await set_quota_enforced(session, not on)
+    await _render_quota_screen(callback.message, edit=True)
+    await callback.answer("Лимиты " + ("выкл" if on else "вкл"))
+
+
+@router.callback_query(F.data == "adm:quota:def:solo")
+async def adm_quota_def_solo(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_set_default_solo)
+    await callback.message.answer(
+        "Дефолт соло (месяц, единицы Tokenn quota).\n"
+        "Число, например <code>2000000</code>.\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:def:crew")
+async def adm_quota_def_crew(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_set_default_crew)
+    await callback.message.answer(
+        "Дефолт тусовки (месяц, единицы Tokenn quota).\n"
+        "Число, например <code>5000000</code>.\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.quota_set_default_solo)
+async def adm_quota_set_default_solo_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    try:
+        value = int(raw.replace("_", "").replace(" ", ""))
+    except ValueError:
+        await message.answer("Нужно целое число. Ещё раз или /cancel.")
+        return
+    from app.services.ai_quota import set_default_solo
+
+    async with SessionLocal() as session:
+        v = await set_default_solo(session, value)
+    await state.clear()
+    await message.answer(f"Дефолт соло → {_fmt_quota(v)}")
+    await _render_quota_screen(message, edit=False)
+
+
+@router.message(AdminSG.quota_set_default_crew)
+async def adm_quota_set_default_crew_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    try:
+        value = int(raw.replace("_", "").replace(" ", ""))
+    except ValueError:
+        await message.answer("Нужно целое число. Ещё раз или /cancel.")
+        return
+    from app.services.ai_quota import set_default_crew
+
+    async with SessionLocal() as session:
+        v = await set_default_crew(session, value)
+    await state.clear()
+    await message.answer(f"Дефолт тусовки → {_fmt_quota(v)}")
+    await _render_quota_screen(message, edit=False)
+
+
+@router.callback_query(F.data == "adm:quota:user:set")
+async def adm_quota_user_set_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_set_user)
+    await callback.message.answer(
+        "Лимит юзеру: <code>user_id число</code> или "
+        "<code>user_id -</code> (сброс на дефолт).\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:user:grant")
+async def adm_quota_user_grant_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_grant_user)
+    await callback.message.answer(
+        "+пакет юзеру: <code>user_id сумма</code> "
+        "(можно отрицательное).\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.message(AdminSG.quota_set_user)
+async def adm_quota_set_user_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    parts = raw.replace(",", " ").split()
+    if len(parts) != 2:
+        await message.answer("Формат: <code>user_id число|-</code>")
+        return
+    try:
+        uid = int(parts[0])
+    except ValueError:
+        await message.answer("user_id — целое.")
+        return
+    from app.services.ai_quota import QuotaScope, format_quota_short, set_month_limit
+
+    value: int | None
+    if parts[1] in {"-", "default", "def", "null"}:
+        value = None
+    else:
+        try:
+            value = int(parts[1].replace("_", ""))
+        except ValueError:
+            await message.answer("Второе поле: число или -")
+            return
+    try:
+        async with SessionLocal() as session:
+            snap = await set_month_limit(session, QuotaScope("user", uid), value)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.clear()
+    await message.answer(f"Ок · {ui.esc(format_quota_short(snap))}")
+    await _render_quota_screen(message, edit=False)
+
+
+@router.message(AdminSG.quota_grant_user)
+async def adm_quota_grant_user_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    parts = raw.replace(",", " ").split()
+    if len(parts) != 2:
+        await message.answer("Формат: <code>user_id сумма</code>")
+        return
+    try:
+        uid = int(parts[0])
+        amount = int(parts[1].replace("_", ""))
+    except ValueError:
+        await message.answer("Нужны два целых: user_id сумма")
+        return
+    from app.services.ai_quota import QuotaScope, format_quota_short, grant_pack
+
+    try:
+        async with SessionLocal() as session:
+            snap = await grant_pack(
+                session, QuotaScope("user", uid), amount, reason="admin_ui"
+            )
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.clear()
+    await message.answer(f"Пакет · {ui.esc(format_quota_short(snap))}")
+    await _render_quota_screen(message, edit=False)
+
+
+async def _group_crew_quota_scope(session):
+    from app.services.ai_quota import QuotaScope, resolve_crew_id_for_group
+
+    group = (await session.execute(select(GroupChat).limit(1))).scalar_one_or_none()
+    if group is None:
+        return None, None
+    cid = await resolve_crew_id_for_group(session, group.id)
+    if cid is None:
+        return group, None
+    return group, QuotaScope("crew", cid)
+
+
+@router.callback_query(F.data == "adm:quota:crew")
+async def adm_quota_crew(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.ai_quota import format_quota_short, snapshot_for
+
+    async with SessionLocal() as session:
+        group, scope = await _group_crew_quota_scope(session)
+        if group is None:
+            await callback.answer("Сначала добавь бота в чат", show_alert=True)
+            return
+        if scope is None:
+            await callback.answer("Нет group-crew у чата", show_alert=True)
+            return
+        snap = await snapshot_for(session, scope)
+    text = (
+        f"{ui.b('Лимит ИИ тусовки')}\n"
+        f"Чат · {ui.esc(group.title or str(group.chat_id))}\n"
+        f"<code>{ui.esc(format_quota_short(snap))}</code>\n"
+        f"override · <code>{snap.override if snap.override is not None else 'дефолт'}</code>"
+    )
+    await safe_edit_text(
+        callback.message, text, reply_markup=admin_crew_quota_kb()
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:crew:set")
+async def adm_quota_crew_set_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_set_crew)
+    await callback.message.answer(
+        "Лимит месяца для тусовки — число (или <code>-</code> на дефолт).\n"
+        "/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:crew:grant")
+async def adm_quota_crew_grant_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(AdminSG.quota_grant_crew)
+    await callback.message.answer(
+        "+пакет тусовке — целое число (можно −).\n/cancel — отмена."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:quota:crew:clear")
+async def adm_quota_crew_clear(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.services.ai_quota import format_quota_short, set_month_limit
+
+    async with SessionLocal() as session:
+        _group, scope = await _group_crew_quota_scope(session)
+        if scope is None:
+            await callback.answer("Нет crew", show_alert=True)
+            return
+        snap = await set_month_limit(session, scope, None)
+    await callback.answer("Сброшено")
+    text = (
+        f"{ui.b('Лимит ИИ тусовки')}\n"
+        f"<code>{ui.esc(format_quota_short(snap))}</code>"
+    )
+    await safe_edit_text(
+        callback.message, text, reply_markup=admin_crew_quota_kb()
+    )
+
+
+@router.message(AdminSG.quota_set_crew)
+async def adm_quota_set_crew_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    from app.services.ai_quota import format_quota_short, set_month_limit
+
+    value: int | None
+    if raw in {"-", "default", "def", "null"}:
+        value = None
+    else:
+        try:
+            value = int(raw.replace("_", "").replace(" ", ""))
+        except ValueError:
+            await message.answer("Нужно число или -")
+            return
+    async with SessionLocal() as session:
+        _group, scope = await _group_crew_quota_scope(session)
+        if scope is None:
+            await message.answer("Нет group-crew")
+            return
+        snap = await set_month_limit(session, scope, value)
+    await state.clear()
+    await message.answer(f"Ок · {ui.esc(format_quota_short(snap))}")
+
+
+@router.message(AdminSG.quota_grant_crew)
+async def adm_quota_grant_crew_msg(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    if not await _full_admin(message.from_user.id, message.from_user.full_name or "Admin"):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"/cancel", "отмена", "Отмена"}:
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+    try:
+        amount = int(raw.replace("_", "").replace(" ", ""))
+    except ValueError:
+        await message.answer("Нужно целое число")
+        return
+    from app.services.ai_quota import format_quota_short, grant_pack
+
+    async with SessionLocal() as session:
+        _group, scope = await _group_crew_quota_scope(session)
+        if scope is None:
+            await message.answer("Нет group-crew")
+            return
+        snap = await grant_pack(
+            session, scope, amount, reason="admin_ui_hours"
+        )
+    await state.clear()
+    await message.answer(f"Пакет · {ui.esc(format_quota_short(snap))}")
 
 
 @router.callback_query(F.data.startswith("adm:nntoggle:"))

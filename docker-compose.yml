@@ -10,6 +10,9 @@ services:
       LOG_FILE: /data/logs/gymflex.log
       TZ: ${TIMEZONE:-Europe/Moscow}
       NN_URL: ${NN_URL:-http://nn:8000}
+    # Prefer stable Telegram DC over flaky DNS A-record (host IPv6 to TG is broken)
+    extra_hosts:
+      - "api.telegram.org:149.154.167.220"
     volumes:
       - ./data:/data
     networks:

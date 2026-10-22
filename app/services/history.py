@@ -66,7 +66,7 @@ async def get_athlete(session: AsyncSession, user_id: int):
 
 
 def athlete_label(user) -> str:
-    return f"{user.short_code} · {user.display_name}"
+    return (user.display_name or user.short_code or "?").strip()
 
 
 async def get_user_session(
@@ -346,13 +346,14 @@ def _unique_ints(values: list[int | None]) -> list[int]:
 
 
 def _format_set_line(s: SessionSet) -> str:
+    seg = format_segment(int(s.reps or 0), float(s.weight or 0))
     if (s.set_number or 0) > 0:
         label = f"#{s.set_number}"
         if s.drop_index:
             label += f".{s.drop_index}"
-        base = f"{label} {s.reps}×{s.weight:g}"
+        base = f"{label} {seg}"
     else:
-        base = f"{s.reps}×{s.weight:g}"
+        base = seg
     if s.rpe_1_10 is not None:
         base += f" · RPE{s.rpe_1_10}"
     return base
@@ -496,7 +497,7 @@ async def format_exercise_history(
     lines = [ui.label_exercise(exercise_name)]
     if pr["best_weight"] is not None and float(pr["best_weight"]) > 0:
         lines.append(
-            f"{ui.ICO_PR} PR: {pr['best_weight']:g} кг · лучший сет {pr['best_reps']}×{pr['best_set_weight']:g}"
+            f"{ui.ICO_PR} PR: {pr['best_weight']:g} кг · лучший сет {pr['best_set_weight']:g}×{pr['best_reps']}"
         )
     elif pr.get("best_reps") is not None:
         lines.append(f"{ui.ICO_PR} PR: {pr['best_reps']} повт")
@@ -580,7 +581,7 @@ def format_pr_line(pr: dict) -> str:
     return (
         f"PR: {pr['best_weight']:g} кг"
         + (
-            f", лучший сет {pr['best_reps']}×{pr['best_set_weight']:g}"
+            f", лучший сет {pr['best_set_weight']:g}×{pr['best_reps']}"
             if pr.get("best_reps") is not None
             else ""
         )
@@ -736,5 +737,5 @@ async def format_missing_today(
         f"{ui.ICO_FIRE} Ещё не залогировали · <b>{len(missing)}</b>:",
     ]
     for u in missing:
-        lines.append(f"· <b>{ui.esc(u.short_code)}</b> · {ui.esc(u.display_name)}")
+        lines.append(f"· <b>{ui.esc(u.display_name or u.short_code)}</b>")
     return "\n".join(lines)

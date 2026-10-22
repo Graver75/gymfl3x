@@ -1,0 +1,30 @@
+---
+description: After code changes, deploy to the remote server (never local Docker)
+alwaysApply: true
+---
+
+# Always deploy to the server
+
+After finishing substantive bot/code changes, **deploy to the remote server yourself** without waiting for the user to ask.
+
+## Do NOT run locally
+
+- Never `docker compose up` / rebuild on the local Windows machine for gymflex.
+- Local Docker Desktop is not the runtime — production is the remote server only.
+
+## Deploy (remote only)
+
+- Host: `45.84.227.236` (root)
+- Remote path: `/root/gymfl3x`
+- Pattern: SFTP upload changed files via paramiko (see `_ops/_deploy_*.py`), then on server:
+  `docker compose build bot && docker compose up -d bot`
+- Verify: remote `docker ps` / `docker logs` / quick `docker exec … import`
+
+Do **not** run `docker compose` on the local Windows machine for gymflex.
+If a local `gymflex-bot` container is accidentally running, **stop/remove it** — two pollers cause `TelegramConflictError` and fake «таймаут/провайдер» errors.
+
+## Rules
+
+- Deploy at end of turn when runtime code changed.
+- Skip only for pure docs/tests/plan-only turns.
+- Do not ask the user to type «пересобери» / «выложи».

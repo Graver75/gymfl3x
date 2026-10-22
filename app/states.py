@@ -55,7 +55,19 @@ class AdminSG(StatesGroup):
     set_backup_hour = State()
     set_backup_keep = State()
     set_tokenn_key = State()
+    set_tokenn_model = State()
+    persona_create_title = State()
+    persona_create_style = State()
+    persona_edit_style = State()
+    persona_edit_title = State()
+    quota_set_default_solo = State()
+    quota_set_default_crew = State()
+    quota_set_user = State()
+    quota_grant_user = State()
+    quota_set_crew = State()
+    quota_grant_crew = State()
     compose_chat = State()
+    ai_chat = State()
     edit_level_thresholds = State()
     soft_ask_title = State()
     soft_ask_instruction = State()
@@ -95,3 +107,8 @@ class ProposalSG(StatesGroup):
     photo_card = State()
     photo_field = State()
     blurb = State()
+
+
+class ExerciseSearchSG(StatesGroup):
+    query = State()
+    results = State()

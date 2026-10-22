@@ -19,7 +19,8 @@ logger = logging.getLogger("gymflex.coach_usage")
 # Gemini free RPD resets at midnight Pacific Time
 _PT = ZoneInfo("America/Los_Angeles")
 
-SETTING_TOKENN_LAST_REMAIN = "tokenn_last_remain_quota"
+SETTING_TOKENN_LAST_REMAIN = "tokenn_last_remain_quota"  # legacy global
+SETTING_TOKENN_LAST_REMAIN_PREFIX = "tokenn_last_remain_quota:"
 
 # Serialize remain_quota snapshots so parallel callers do not stamp the same delta
 _tokenn_quota_lock: asyncio.Lock | None = None
@@ -30,6 +31,10 @@ def _quota_lock() -> asyncio.Lock:
     if _tokenn_quota_lock is None:
         _tokenn_quota_lock = asyncio.Lock()
     return _tokenn_quota_lock
+
+
+def tokenn_remain_setting_key(key_fp: str) -> str:
+    return f"{SETTING_TOKENN_LAST_REMAIN_PREFIX}{key_fp}"
 
 
 LIVE_KIND = "live_set"
@@ -95,6 +100,7 @@ async def record_usage(
     kind: str | None = None,
     provider: str | None = None,
     user_id: int | None = None,
+    crew_id: int | None = None,
     user_label: str | None = None,
     duration_sec: float = 0.0,
     prompt_tokens: int = 0,
@@ -111,6 +117,7 @@ async def record_usage(
         provider=(provider or "")[:32] or None,
         kind=kind,
         user_id=user_id,
+        crew_id=crew_id,
         user_label=(user_label or "")[:64] or None,
         duration_sec=float(duration_sec or 0),
         prompt_tokens=int(prompt_tokens or 0),
@@ -326,12 +333,17 @@ def _remaining_actions(budget: int | None, avg: int, req_left: int) -> int | Non
 
 
 async def measure_tokenn_quota_cost(session: AsyncSession) -> tuple[int, int | None]:
-    """Fetch Tokenn remain_quota, return (cost_delta, new_remain).
+    """Fetch Tokenn remain_quota for the *active* key, return (cost_delta, new_remain).
 
     Locked so two callers cannot attribute the same balance drop twice.
-    Huge one-shot drops (balance sync / account switch) are ignored.
+    Remain is stored per key fingerprint so key failover does not fake a huge cost.
+    Huge one-shot drops (balance sync) are ignored.
     """
-    from app.services.llm_providers import PROVIDER_TOKENN, get_provider_spec
+    from app.services.llm_providers import (
+        PROVIDER_TOKENN,
+        get_provider_spec,
+        tokenn_key_fp,
+    )
     from app.services.openai_llm import fetch_remain_quota
 
     # Single LLM call never costs tens of millions of Tokenn units.
@@ -347,24 +359,39 @@ async def measure_tokenn_quota_cost(session: AsyncSession) -> tuple[int, int | N
         if remain is None:
             return 0, None
 
+        fp = tokenn_key_fp(spec.api_key)
+        per_key = tokenn_remain_setting_key(fp)
         cost = 0
-        row = await session.get(AppSetting, SETTING_TOKENN_LAST_REMAIN)
+        row = await session.get(AppSetting, per_key)
+        # Migrate legacy global remain once if it looks like the same key's snapshot
+        if row is None:
+            legacy = await session.get(AppSetting, SETTING_TOKENN_LAST_REMAIN)
+            if legacy and (legacy.value or "").strip().isdigit():
+                row = legacy
         if row and (row.value or "").strip().isdigit():
             prev = int(row.value.strip())
             if prev >= remain:
                 cost = prev - remain
                 if cost > _MAX_PLAUSIBLE_DELTA:
                     logger.warning(
-                        "tokenn quota delta=%s prev=%s remain=%s — treat as sync, not call cost",
+                        "tokenn quota delta=%s prev=%s remain=%s fp=%s — treat as sync",
                         cost,
                         prev,
                         remain,
+                        fp,
                     )
                     cost = 0
-        if row is None:
+        per_row = await session.get(AppSetting, per_key)
+        if per_row is None:
+            session.add(AppSetting(key=per_key, value=str(remain)))
+        else:
+            per_row.value = str(remain)
+        # Keep legacy in sync for older admin readers
+        legacy = await session.get(AppSetting, SETTING_TOKENN_LAST_REMAIN)
+        if legacy is None:
             session.add(AppSetting(key=SETTING_TOKENN_LAST_REMAIN, value=str(remain)))
         else:
-            row.value = str(remain)
+            legacy.value = str(remain)
         try:
             await session.commit()
         except Exception:
@@ -465,6 +492,7 @@ async def usage_snapshot(session: AsyncSession) -> dict[str, Any]:
     except Exception:
         logger.debug("Tokenn balance in snapshot failed", exc_info=True)
 
+    # Prefer Tokenn quota units (same scale as /balance) when balance is known.
     prefer_q = remain_quota is not None
     avgs = {
         b: _avg_cost_for_bucket(

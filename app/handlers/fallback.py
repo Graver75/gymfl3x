@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
 from app import ui_copy as ui
 from app.db.session import SessionLocal
@@ -12,10 +12,41 @@ from app.filters import PrivateChat
 from app.handlers.coach import dispatch_coach_chat
 from app.keyboards import main_menu
 from app.middlewares.menu_reset import MAIN_MENU_TEXTS
+from app.services.telegram_safe import safe_callback_answer
 from app.services.users import get_or_create_user
 
 router = Router(name="fallback")
 router.message.filter(PrivateChat())
+router.callback_query.filter(PrivateChat())
+
+
+@router.callback_query()
+async def stale_callback_fallback(callback: CallbackQuery, state: FSMContext) -> None:
+    """FSM-filtered buttons that match nothing used to spin forever.
+
+    Typical case: reply-menu cleared workout FSM, but old inline kb stays on screen.
+    """
+    data = (callback.data or "")[:64]
+    cur = await state.get_state()
+    if cur and str(cur).startswith("WorkoutSG:"):
+        # Usually a double tap / delayed tap on a screen that already moved on.
+        await safe_callback_answer(
+            callback,
+            "Экран уже обновился — жми кнопки в последнем сообщении.",
+        )
+        return
+    if data.startswith("wo:"):
+        await safe_callback_answer(
+            callback,
+            "Нажми «Тренировка» внизу — продолжим с того же места, подходы сохранены.",
+            show_alert=True,
+        )
+        return
+    await safe_callback_answer(
+        callback,
+        "Кнопка устарела — открой нужный раздел из меню.",
+        show_alert=True,
+    )
 
 
 @router.message(F.text)
@@ -44,14 +75,14 @@ async def unexpected_text_to_coach(message: Message, state: FSMContext) -> None:
             message.from_user.full_name or "Athlete",
         )
         if not user.onboarding_done:
-            await message.answer("Сначала пройди онбординг: нажми /start")
-            return
+            # Route free text into coach chat (AI onboarding)
+            pass
 
     await dispatch_coach_chat(
         message,
         state,
         text,
-        enter_chat_state=cur is None,
+        enter_chat_state=cur is None or not user.onboarding_done,
     )
 
 
@@ -83,7 +114,10 @@ async def restore_menu_fallback(message: Message, state: FSMContext) -> None:
             message.from_user.full_name or "Athlete",
         )
         if not user.onboarding_done:
-            await message.answer("Сначала пройди онбординг: нажми /start")
+            await message.answer(
+                "Сначала познакомься с тренером — просто напиши мне текстом "
+                "или нажми /start."
+            )
             return
         name = user.display_name
     await message.answer(

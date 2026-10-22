@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -27,6 +28,30 @@ from app.services.llm_providers import (
 )
 
 logger = logging.getLogger("gymflex.nn")
+
+
+@dataclass
+class CoachCallResult:
+    """Full coach call outcome (text + truncation signals)."""
+
+    text: str | None = None
+    finish_reason: str | None = None
+    output_tokens: int = 0
+    max_tokens: int | None = None
+    status: str = "error"
+    error: str | None = None
+
+    @property
+    def truncated(self) -> bool:
+        fr = (self.finish_reason or "").strip().upper()
+        if fr in {"LENGTH", "MAX_TOKENS", "MAX_TOKENS_REACHED"}:
+            return True
+        # Tokenn / some OpenAI-compat proxies hard-cap ~3k even if we ask for more
+        if self.output_tokens >= 2800:
+            return True
+        if self.max_tokens and self.output_tokens >= max(1, int(self.max_tokens) - 32):
+            return True
+        return False
 
 _STATUS_TTL_SEC = 45.0
 _status_cache: tuple[float, "NnStatus"] | None = None
@@ -75,6 +100,34 @@ def mark_live_cooldown(user_id: int) -> None:
     _live_cooldown[user_id] = time.monotonic() + float(
         settings.coach_live_cooldown_sec or 90
     )
+
+
+def peek_nn_status() -> NnStatus | None:
+    """Return cached status only — never hits network/DB. For workout hot paths."""
+    if _status_cache and time.monotonic() - _status_cache[0] < _STATUS_TTL_SEC:
+        return _status_cache[1]
+    return None
+
+
+async def coach_button_visible() -> bool:
+    """Show coach button without blocking on provider ping.
+
+    Uses TTL cache when fresh; otherwise assumes online if coach is enabled so
+    weight/reps keyboards stay snappy mid-workout.
+    """
+    cached = peek_nn_status()
+    if cached is not None:
+        return cached == NnStatus.online
+    settings = get_settings()
+    if not settings.nn_enabled:
+        return False
+    try:
+        if not await is_coach_enabled():
+            return False
+    except Exception:
+        return False
+    # Stale/missing cache: do not await ping_provider here (can stall buttons).
+    return True
 
 
 async def get_nn_status(*, force: bool = False) -> NnStatus:
@@ -216,22 +269,63 @@ async def request_coach(
     max_tokens: int | None = None,
     question: str | None = None,
     recent_screen: list[dict[str, Any]] | None = None,
+    group_chat_id: int | None = None,
 ) -> str | None:
     """Generate coach text via active LLM provider. Never raises."""
+    call = await request_coach_detailed(
+        kind=kind,
+        athlete=athlete,
+        focus=focus,
+        history=history,
+        user_id=user_id,
+        user_label=user_label,
+        locale=locale,
+        max_tokens=max_tokens,
+        question=question,
+        recent_screen=recent_screen,
+        group_chat_id=group_chat_id,
+    )
+    return call.text if call and call.status == "ok" else None
+
+
+async def request_coach_detailed(
+    *,
+    kind: str,
+    athlete: dict[str, Any],
+    focus: dict[str, Any] | None = None,
+    history: list[dict[str, str]] | None = None,
+    user_id: int | None = None,
+    user_label: str | None = None,
+    locale: str = "ru",
+    max_tokens: int | None = None,
+    question: str | None = None,
+    recent_screen: list[dict[str, Any]] | None = None,
+    group_chat_id: int | None = None,
+) -> CoachCallResult:
+    """Like request_coach, but also returns finish_reason / truncation flags."""
+    empty = CoachCallResult(status="error")
     settings = get_settings()
     if not settings.nn_enabled:
-        return None
+        return empty
     try:
         if not await is_coach_enabled():
-            return None
+            return empty
     except Exception:
-        return None
+        return empty
 
     pid = await get_active_provider_id()
     spec = get_provider_spec(pid)
     if spec is None or not provider_configured(spec):
-        return None
+        return empty
 
+    # Prefer explicit group_chat_id early for quota + persona
+    gcid_pre = group_chat_id
+    if gcid_pre is None and isinstance(athlete, dict):
+        raw_g = athlete.get("group_chat_id") or athlete.get("group_chat_db_id")
+        try:
+            gcid_pre = int(raw_g) if raw_g is not None else None
+        except (TypeError, ValueError):
+            gcid_pre = None
     try:
         async with SessionLocal() as session:
             exhausted, reason = await is_quota_exhausted(session)
@@ -248,12 +342,57 @@ async def request_coach(
                     quota_value=reason,
                 )
                 invalidate_status_cache()
-                return None
+                return CoachCallResult(
+                    status="error",
+                    error=f"soft_block:{reason}",
+                )
+            from app.services.ai_quota import check_quota, resolve_crew_id_for_group
+
+            crew_pre = await resolve_crew_id_for_group(session, gcid_pre)
+            ok_ai, ai_reason, _snap = await check_quota(
+                session,
+                kind=kind,
+                user_id=user_id,
+                group_chat_id=gcid_pre,
+                crew_id=crew_pre,
+            )
+            if not ok_ai:
+                await record_usage(
+                    session,
+                    status="error",
+                    kind=kind,
+                    provider=pid,
+                    user_id=user_id,
+                    crew_id=crew_pre,
+                    user_label=user_label,
+                    error=f"soft_block:{ai_reason}",
+                    quota_id="soft_block",
+                    quota_value=ai_reason,
+                )
+                invalidate_status_cache()
+                return CoachCallResult(
+                    status="error",
+                    error="soft_block:ai_quota",
+                )
     except Exception:
         logger.debug("Pre-flight quota check failed", exc_info=True)
 
     try:
-        athlete_json = json.dumps(athlete, ensure_ascii=False, default=str)
+        # Keep today/schedule at the front of serialized JSON (truncation cuts the tail).
+        payload = athlete
+        if isinstance(athlete, dict) and (
+            "today" in athlete or "schedule" in athlete
+        ):
+            head_keys = ("kind", "today", "schedule", "window_days", "user")
+            ordered: dict[str, Any] = {}
+            for k in head_keys:
+                if k in athlete:
+                    ordered[k] = athlete[k]
+            for k, v in athlete.items():
+                if k not in ordered:
+                    ordered[k] = v
+            payload = ordered
+        athlete_json = json.dumps(payload, ensure_ascii=False, default=str)
     except Exception:
         athlete_json = str(athlete)
     if len(athlete_json) > 28_000:
@@ -267,6 +406,15 @@ async def request_coach(
         question=question,
         recent_screen=recent_screen if kind == "chat" else None,
     )
+    # Calendar banner outside JSON — survives truncation and history noise
+    if isinstance(athlete, dict) and isinstance(athlete.get("today"), dict):
+        t = athlete["today"]
+        tpl = t.get("tpl") or ("отдых" if t.get("rest") else "?")
+        user_text = (
+            f"Календарь СЕЙЧАС (истина): {t.get('date')} · wd={t.get('wd')} · "
+            f"{tpl}. Это сегодня. НЕ путай с датой последней sessions[].\n"
+            + user_text
+        )
 
     soft_ask_id: int | None = None
     if user_id is not None:
@@ -298,7 +446,6 @@ async def request_coach(
     }:
         hist = []
     else:
-        # Delivery already sliced to admin limit; only compact long assistant turns
         asst_cap = 600 if kind == "chat" else 400
         trimmed: list[dict[str, str]] = []
         for turn in hist:
@@ -310,7 +457,6 @@ async def request_coach(
                 trimmed.append({"role": role, "content": content})
         hist = trimmed
 
-    # Larger completion budget for long coach digests (many exercises / group)
     tokens = max_tokens
     if tokens is None and kind == "week_plan":
         tokens = 4096
@@ -335,7 +481,10 @@ async def request_coach(
 
     from app.services.coach_prompts import resolve_system_prompt_for
 
-    system = await resolve_system_prompt_for(kind)
+    gcid = gcid_pre
+    system = await resolve_system_prompt_for(
+        kind, user_id=user_id, group_chat_id=gcid
+    )
     model_override = None
     if kind == "program_review":
         model_override = (settings.program_review_model or "").strip() or None
@@ -348,7 +497,6 @@ async def request_coach(
         model=model_override,
     )
 
-    # Log exactly what went to the model (no synthetic re-duplication)
     req_payload = user_text
     if hist:
         bits = []
@@ -378,12 +526,18 @@ async def request_coach(
                     quota_cost, _ = await measure_tokenn_quota_cost(session)
                 except Exception:
                     logger.debug("Tokenn quota cost measure failed", exc_info=True)
+            from app.services.ai_quota import GROUP_QUOTA_KINDS, resolve_crew_id_for_group
+
+            crew_log = None
+            if (kind or "") in GROUP_QUOTA_KINDS:
+                crew_log = await resolve_crew_id_for_group(session, gcid)
             await record_usage(
                 session,
                 status=result.status,
                 kind=kind,
                 provider=used_pid,
                 user_id=user_id,
+                crew_id=crew_log,
                 user_label=user_label,
                 duration_sec=result.duration_sec,
                 prompt_tokens=result.prompt_tokens,
@@ -400,7 +554,13 @@ async def request_coach(
 
     if result.status != "ok":
         invalidate_status_cache()
-        return None
+        return CoachCallResult(
+            status=result.status,
+            finish_reason=result.finish_reason,
+            output_tokens=result.output_tokens,
+            max_tokens=tokens,
+            error=result.error,
+        )
 
     text_out = (result.text or "").strip() or None
     if soft_ask_id is not None and user_id is not None and text_out:
@@ -421,4 +581,10 @@ async def request_coach(
     if kind == "live_set" and user_id is not None:
         mark_live_cooldown(user_id)
 
-    return text_out
+    return CoachCallResult(
+        text=text_out,
+        status="ok",
+        finish_reason=result.finish_reason,
+        output_tokens=result.output_tokens,
+        max_tokens=tokens,
+    )

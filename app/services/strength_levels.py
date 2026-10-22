@@ -1209,9 +1209,9 @@ def format_ranks_overall(
         ((uid, n) for uid, n in kings.items() if n > 0),
         key=lambda t: (-t[1], t[0]),
     )
-    code_by_id = {a.user_id: a.code for a, _ in scored}
+    name_by_id = {a.user_id: (a.name or a.code) for a, _ in scored}
     kings_line = " · ".join(
-        f"<b>{ui.esc(code_by_id.get(uid, '?'))}</b> ×{n}" for uid, n in kings_sorted[:8]
+        f"<b>{ui.esc(name_by_id.get(uid, '?'))}</b> ×{n}" for uid, n in kings_sorted[:8]
     )
 
     # Dominant badge per athlete (highest level they hold)
@@ -1233,7 +1233,7 @@ def format_ranks_overall(
     for i, (a, pts) in enumerate(scored, 1):
         you = "  <i>«ты»</i>" if a.user_id == viewer_id else ""
         lines.append(
-            f"{i}. {_top_badge(a)} <b>{ui.esc(a.code)}</b> — "
+            f"{i}. {_top_badge(a)} <b>{ui.esc(a.name or a.code)}</b> — "
             f"<code>{pts:.1f}</code> оч.{you}"
         )
 
@@ -1285,9 +1285,9 @@ def format_ranks_absolute(
         ((uid, n) for uid, n in kings.items() if n > 0),
         key=lambda t: (-t[1], t[0]),
     )
-    code_by_id = {a.user_id: a.code for a, _ in scored}
+    name_by_id = {a.user_id: (a.name or a.code) for a, _ in scored}
     kings_line = " · ".join(
-        f"<b>{ui.esc(code_by_id.get(uid, '?'))}</b> ×{n}" for uid, n in kings_sorted[:8]
+        f"<b>{ui.esc(name_by_id.get(uid, '?'))}</b> ×{n}" for uid, n in kings_sorted[:8]
     )
 
     def _top_badge(a: AthleteLevels) -> str:
@@ -1308,7 +1308,7 @@ def format_ranks_absolute(
     for i, (a, total) in enumerate(scored, 1):
         you = "  <i>«ты»</i>" if a.user_id == viewer_id else ""
         lines.append(
-            f"{i}. {_top_badge(a)} <b>{ui.esc(a.code)}</b> — "
+            f"{i}. {_top_badge(a)} <b>{ui.esc(a.name or a.code)}</b> — "
             f"<code>{total:.0f}</code> кг{you}"
         )
 
@@ -1388,7 +1388,7 @@ def format_ranks_by_exercise(
                 detail = f"{res.value:.2f}×BW"
             lines.append(
                 f"{place}. {level_emoji(res.level_index, label=res.level_label)} "
-                f"<b>{ui.esc(a.code)}</b> {ui.esc(res.level_label)} "
+                f"<b>{ui.esc(a.name or a.code)}</b> {ui.esc(res.level_label)} "
                 f"<code>{detail}</code>{you}"
             )
         if viewer_place and viewer_place > 4:
@@ -1401,7 +1401,7 @@ def format_ranks_by_exercise(
             )
             lines.append(
                 f"… {viewer_place}. {level_emoji(res.level_index, label=res.level_label)} "
-                f"<b>{ui.esc(t[2].code)}</b> <code>{detail}</code> <i>«ты»</i>"
+                f"<b>{ui.esc(t[2].name or t[2].code)}</b> <code>{detail}</code> <i>«ты»</i>"
             )
         lines.append("")
 
@@ -1463,7 +1463,7 @@ def format_ranks_titles(
             you = "*" if a.user_id == viewer_id else ""
             bits.append(
                 f"{level_emoji(res.level_index, label=res.level_label)}"
-                f"<b>{ui.esc(a.code)}</b>{you} {ui.esc(res.level_label)}"
+                f"<b>{ui.esc(a.name or a.code)}</b>{you} {ui.esc(res.level_label)}"
             )
         lines.append(" · ".join(bits) if bits else "—")
         lines.append("")

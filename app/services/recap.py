@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db.models import SessionSet, SessionStatus, WorkoutSession, WorkoutTemplate
 from app.services.progression import DIFFICULTY_LABELS, format_session_exercise
+from app.services.users import public_name
 from app import ui_copy as ui
 
 # Places 1–3 by score
@@ -32,9 +33,9 @@ def _exercise_score(rows: list[SessionSet]) -> tuple[float, float, int]:
 
 
 def _rank_sessions(sessions: list[WorkoutSession]) -> list[tuple[str, WorkoutSession, float]]:
-    """Return (medal_or_empty, session, volume) sorted by volume desc, then code."""
+    """Return (medal_or_empty, session, volume) sorted by volume desc, then name."""
     scored = [(ws, _session_volume(ws)) for ws in sessions]
-    scored.sort(key=lambda x: (-x[1], x[0].user.short_code))
+    scored.sort(key=lambda x: (-x[1], public_name(x[0].user).lower()))
     out: list[tuple[str, WorkoutSession, float]] = []
     for i, (ws, vol) in enumerate(scored):
         medal = _PODIUM[i] if i < len(_PODIUM) else ""
@@ -43,15 +44,15 @@ def _rank_sessions(sessions: list[WorkoutSession]) -> list[tuple[str, WorkoutSes
 
 
 def _rank_exercise_lines(
-    by_code: dict[str, tuple[str, tuple[float, float, int]]],
+    by_uid: dict[int, tuple[str, tuple[float, float, int]]],
 ) -> list[str]:
-    """by_code: code -> (line_without_medal, score). Return lines with per-exercise medals."""
+    """by_uid: user_id -> (line_without_medal, score). Return lines with per-exercise medals."""
     ranked = sorted(
-        by_code.items(),
-        key=lambda kv: (-kv[1][1][0], -kv[1][1][1], -kv[1][1][2], kv[0]),
+        by_uid.items(),
+        key=lambda kv: (-kv[1][1][0], -kv[1][1][1], -kv[1][1][2], kv[1][0].lower()),
     )
     lines: list[str] = []
-    for i, (code, (body, _score)) in enumerate(ranked):
+    for i, (_uid, (body, _score)) in enumerate(ranked):
         medal = _PODIUM[i] if i < len(_PODIUM) else ""
         if medal:
             lines.append(f"{medal} {body}")
@@ -91,8 +92,8 @@ async def build_group_recap(
 
     ranked = _rank_sessions(sessions)
 
-    # exercise_name -> code -> (display body without medal, score)
-    by_exercise: dict[str, dict[str, tuple[str, tuple[float, float, int]]]] = defaultdict(
+    # exercise_name -> user_id -> (display body without medal, score)
+    by_exercise: dict[str, dict[int, tuple[str, tuple[float, float, int]]]] = defaultdict(
         dict
     )
     order: list[str] = []
@@ -103,7 +104,7 @@ async def build_group_recap(
             order.append(ex.name)
 
     for _medal, ws, _vol in ranked:
-        code = ws.user.short_code
+        label = public_name(ws.user)
         grouped: dict[str, list[SessionSet]] = defaultdict(list)
         for sset in ws.sets:
             grouped[sset.exercise_name].append(sset)
@@ -111,16 +112,16 @@ async def build_group_recap(
             if name not in order:
                 order.append(name)
             diff = DIFFICULTY_LABELS[rows[-1].difficulty]
-            body = f"{code} {format_session_exercise(rows)} {diff}"
-            by_exercise[name][code] = (body, _exercise_score(rows))
+            body = f"{label} {format_session_exercise(rows)} {diff}"
+            by_exercise[name][int(ws.user_id)] = (body, _exercise_score(rows))
 
     lines = [f"{ui.ICO_RECAP} #{template.hashtag}", "Подиум по объёму:"]
     for medal, ws, vol in ranked:
-        code = ws.user.short_code
+        label = public_name(ws.user)
         if medal:
-            lines.append(f"{medal} {code} — {vol:g}")
+            lines.append(f"{medal} {label} — {vol:g}")
         else:
-            lines.append(f"• {code} — {vol:g}")
+            lines.append(f"• {label} — {vol:g}")
     lines.append("")
 
     for name in order:
@@ -242,6 +243,61 @@ async def build_personal_retrospective(
     return "\n".join(lines)
 
 
+def _sets_brief(rows: list[SessionSet]) -> dict[str, Any]:
+    """Sets as «кг×повт» (drops as ↘), best set by weight then reps, working set count."""
+    ordered = sorted(
+        rows, key=lambda s: (s.set_number or 0, s.drop_index or 0, s.id or 0)
+    )
+    parts: list[str] = []
+    for s in ordered:
+        piece = f"{float(s.weight or 0):g}×{int(s.reps or 0)}"
+        parts.append(f"↘{piece}" if (s.drop_index or 0) > 0 else piece)
+    top = max(ordered, key=lambda s: (float(s.weight or 0), int(s.reps or 0)), default=None)
+    return {
+        "sets": " · ".join(parts),
+        "top": f"{float(top.weight or 0):g}×{int(top.reps or 0)}" if top else None,
+        "sets_n": len({s.set_number for s in ordered if (s.drop_index or 0) == 0}),
+    }
+
+
+def _working_sets(rows: list[SessionSet]) -> list[tuple[float, int, bool]]:
+    """Per set_number: (main kg, main reps, had_drop), ordered by set number."""
+    by_set: dict[int, list[SessionSet]] = defaultdict(list)
+    for s in rows:
+        by_set[int(s.set_number or 0)].append(s)
+    out: list[tuple[float, int, bool]] = []
+    for _n, parts in sorted(by_set.items()):
+        parts.sort(key=lambda s: (s.drop_index or 0, s.id or 0))
+        main = parts[0]
+        had_drop = any((p.drop_index or 0) > 0 for p in parts)
+        out.append((float(main.weight or 0), int(main.reps or 0), had_drop))
+    return out
+
+
+def locked_new_weight(
+    cur_rows: list[SessionSet], prev_rows: list[SessionSet]
+) -> tuple[float, float] | None:
+    """(prev_max_kg, new_kg) if every set today was done at one heavier weight.
+
+    No drops, at least as many working sets as last time, and each set has at
+    least the reps of the matching set last time (10×12·10×12 → 15×12·15×12).
+    """
+    cur = _working_sets(cur_rows)
+    prev = _working_sets(prev_rows)
+    if not cur or not prev or any(drop for _kg, _r, drop in cur):
+        return None
+    weights = {kg for kg, _r, _d in cur}
+    if len(weights) != 1:
+        return None
+    new_kg = weights.pop()
+    prev_max = max(kg for kg, _r, _d in prev)
+    if new_kg <= 0 or new_kg <= prev_max or len(cur) < len(prev):
+        return None
+    if any(cur[i][1] < prev[i][1] for i in range(len(prev))):
+        return None
+    return prev_max, new_kg
+
+
 async def progress_vs_prev_same_template(
     session: AsyncSession,
     *,
@@ -265,7 +321,18 @@ async def progress_vs_prev_same_template(
         )
     ).scalar_one_or_none()
     if prev is None:
-        return {"prev": None, "session_vol_delta": None, "session_vol_pct": None, "lifts": []}
+        first: dict[str, list[SessionSet]] = defaultdict(list)
+        for s in current.sets:
+            first[s.exercise_name].append(s)
+        return {
+            "prev": None,
+            "session_vol_delta": None,
+            "session_vol_pct": None,
+            "lifts": [
+                {"name": n, "cur_sets": _sets_brief(r)["sets"], "new": True}
+                for n, r in list(first.items())[:12]
+            ],
+        }
 
     cur_vol = _session_volume(current)
     prev_vol = _session_volume(prev)
@@ -283,10 +350,14 @@ async def progress_vs_prev_same_template(
     for name, rows in cur_by.items():
         old = prev_by.get(name)
         cur_s = _exercise_score(rows)
+        cur_b = _sets_brief(rows)
         if not old:
             lifts.append(
                 {
                     "name": name,
+                    "cur_sets": cur_b["sets"],
+                    "cur_top": cur_b["top"],
+                    "cur_sets_n": cur_b["sets_n"],
                     "cur_vol": round(cur_s[0], 1),
                     "prev_vol": None,
                     "delta_pct": None,
@@ -295,11 +366,22 @@ async def progress_vs_prev_same_template(
             )
             continue
         old_s = _exercise_score(old)
+        old_b = _sets_brief(old)
         d = cur_s[0] - old_s[0]
         dp = round((d / old_s[0]) * 100, 1) if old_s[0] else None
+        locked = locked_new_weight(rows, old)
         lifts.append(
             {
                 "name": name,
+                "new_working_weight": (
+                    {"from_kg": locked[0], "to_kg": locked[1]} if locked else None
+                ),
+                "cur_sets": cur_b["sets"],
+                "prev_sets": old_b["sets"],
+                "cur_top": cur_b["top"],
+                "prev_top": old_b["top"],
+                "cur_sets_n": cur_b["sets_n"],
+                "prev_sets_n": old_b["sets_n"],
                 "cur_vol": round(cur_s[0], 1),
                 "prev_vol": round(old_s[0], 1),
                 "delta_vol": round(d, 1),

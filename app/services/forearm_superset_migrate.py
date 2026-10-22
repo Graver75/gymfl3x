@@ -521,7 +521,7 @@ async def find_superset_partner(
     session: AsyncSession,
     exercise: TemplateExercise,
 ) -> TemplateExercise | None:
-    """Other exercise in the same template sharing superset_pair_key."""
+    """Next exercise in the same template sharing superset_pair_key (circular)."""
     key = norm_pair_key(getattr(exercise, "superset_pair_key", None))
     if not key:
         return None
@@ -536,9 +536,16 @@ async def find_superset_partner(
         .scalars()
         .all()
     )
-    for sib in siblings:
-        if sib.id == exercise.id:
-            continue
-        if norm_pair_key(sib.superset_pair_key) == key:
-            return sib
-    return None
+    group = [
+        sib
+        for sib in siblings
+        if norm_pair_key(sib.superset_pair_key) == key
+    ]
+    if len(group) < 2:
+        return None
+    ids = [int(g.id) for g in group]
+    try:
+        i = ids.index(int(exercise.id))
+    except ValueError:
+        return None
+    return group[(i + 1) % len(group)]

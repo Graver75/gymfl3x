@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.athlete_features import build_athlete_snapshot
+
+
+def _coach_today() -> date:
+    """Calendar 'today' in bot timezone (not UTC-naive host date)."""
+    try:
+        from app.config import get_settings
+
+        tz_name = (get_settings().timezone or "Europe/Moscow").strip() or "Europe/Moscow"
+        return datetime.now(ZoneInfo(tz_name)).date()
+    except Exception:
+        return date.today()
+
 
 WINDOW_DAYS = {
     "session": 14,
@@ -52,8 +65,8 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
         "ex": row.get("exercise_name"),
         "n": row.get("set_number"),
         "d": row.get("drop_index"),
-        "reps": row.get("reps"),
         "kg": row.get("weight"),
+        "reps": row.get("reps"),
         "diff": row.get("difficulty"),
         "rpe": row.get("rpe_1_10"),
     }
@@ -64,7 +77,7 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
     if pair:
         out["ss"] = pair
     if row.get("bodyweight"):
-        out["bw"] = True
+        out["bodyweight"] = True
     if row.get("planned_kg") is not None:
         out["pkg"] = row.get("planned_kg")
     if row.get("planned_reps") is not None:
@@ -130,8 +143,22 @@ def _filter_session_to_exercises(
     return slim
 
 
+def _part_pair(s: dict[str, Any]) -> dict[str, Any]:
+    """One logged fragment as kg/reps pair (always both keys from the same set)."""
+    return {"kg": s.get("weight"), "reps": s.get("reps")}
+
+
 def _ex_volume(vals: dict[str, Any]) -> float:
     total = 0.0
+    parts = vals.get("parts")
+    if isinstance(parts, list) and parts and isinstance(parts[0], dict):
+        for p in parts:
+            try:
+                total += float(p.get("reps") or 0) * float(p.get("kg") or 0)
+            except (TypeError, ValueError):
+                pass
+        return total
+    # Legacy parallel arrays (if any remain)
     for reps, kg in zip(vals.get("reps") or [], vals.get("kg") or []):
         try:
             total += float(reps or 0) * float(kg or 0)
@@ -177,18 +204,15 @@ def _compact_session(
         by_ex: dict[str, dict[str, Any]] = {}
         for s in sets:
             name = s.get("exercise_name") or "?"
-            slot = by_ex.setdefault(name, {"reps": [], "kg": []})
-            if s.get("reps") is not None:
-                slot["reps"].append(s["reps"])
-            if s.get("weight") is not None:
-                slot["kg"].append(s["weight"])
+            slot = by_ex.setdefault(name, {"parts": []})
+            slot["parts"].append(_part_pair(s))
         ranked = sorted(by_ex.items(), key=lambda kv: -_ex_volume(kv[1]))[:2]
         if ranked:
             out["top"] = [
                 {
                     "ex": name,
                     "vol": round(_ex_volume(vals), 1),
-                    "parts": len(vals.get("reps") or []),
+                    "parts": len(vals.get("parts") or []),
                 }
                 for name, vals in ranked
             ]
@@ -206,20 +230,16 @@ def _compact_session(
         slot = by_ex.setdefault(
             name,
             {
-                "reps": [],
-                "kg": [],
+                "parts": [],
                 "diff": None,
                 "rpe": [],
                 "m": s.get("machine_name"),
                 "ss": s.get("superset_pair_key"),
-                "bw": bool(s.get("bodyweight")),
+                "bodyweight": bool(s.get("bodyweight")),
                 "set_keys": set(),
             },
         )
-        if s.get("reps") is not None:
-            slot["reps"].append(s["reps"])
-        if s.get("weight") is not None:
-            slot["kg"].append(s["weight"])
+        slot["parts"].append(_part_pair(s))
         if s.get("difficulty"):
             slot["diff"] = s["difficulty"]
         if s.get("rpe_1_10") is not None:
@@ -229,16 +249,14 @@ def _compact_session(
         if s.get("superset_pair_key") and not slot.get("ss"):
             slot["ss"] = s["superset_pair_key"]
         if s.get("bodyweight"):
-            slot["bw"] = True
+            slot["bodyweight"] = True
         slot["set_keys"].add(s.get("set_number"))
     out["by_ex"] = []
     for name, vals in by_ex.items():
         row: dict[str, Any] = {
             "ex": name,
             "sets": len(vals["set_keys"]),
-            "parts": len(vals["reps"]),
-            "reps": vals["reps"],
-            "kg": vals["kg"],
+            "parts": vals["parts"],
             "diff": vals["diff"],
             "rpe_avg": (
                 round(sum(vals["rpe"]) / len(vals["rpe"]), 1) if vals["rpe"] else None
@@ -248,8 +266,8 @@ def _compact_session(
             row["m"] = vals["m"]
         if vals.get("ss"):
             row["ss"] = vals["ss"]
-        if vals.get("bw"):
-            row["bw"] = True
+        if vals.get("bodyweight"):
+            row["bodyweight"] = True
         out["by_ex"].append(row)
     return out
 
@@ -270,23 +288,45 @@ async def _week_schedule(
 ) -> list[dict[str, Any]]:
     from app.services.reminders import get_template_for_weekday
 
-    today = date.today()
+    today = _coach_today()
     monday = today - timedelta(days=today.weekday())
     rows: list[dict[str, Any]] = []
     for offset in range(7):
         day = monday + timedelta(days=offset)
         tpl = await get_template_for_weekday(
-            session, day.weekday(), crew_id=crew_id
+            session, day.weekday(), crew_id=crew_id, on_date=day
         )
-        rows.append(
-            {
-                "wd": day.weekday(),
-                "date": day.isoformat(),
-                "tpl": tpl.name if tpl else None,
-                "tpl_id": tpl.id if tpl else None,
-            }
-        )
+        row: dict[str, Any] = {
+            "wd": day.weekday(),
+            "date": day.isoformat(),
+            "tpl": tpl.name if tpl else None,
+            "tpl_id": tpl.id if tpl else None,
+        }
+        if day == today:
+            row["today"] = True
+        rows.append(row)
     return rows
+
+
+def _today_block(schedule: list[dict[str, Any]]) -> dict[str, Any]:
+    """Explicit today pointer so the model does not confuse last session with today."""
+    today = _coach_today()
+    for row in schedule:
+        if row.get("today") or row.get("date") == today.isoformat():
+            return {
+                "date": row.get("date") or today.isoformat(),
+                "wd": row.get("wd", today.weekday()),
+                "tpl": row.get("tpl"),
+                "tpl_id": row.get("tpl_id"),
+                "rest": not bool(row.get("tpl")),
+            }
+    return {
+        "date": today.isoformat(),
+        "wd": today.weekday(),
+        "tpl": None,
+        "tpl_id": None,
+        "rest": True,
+    }
 
 
 async def build_coach_context(
@@ -421,6 +461,7 @@ async def build_coach_context(
             if not (
                 st.get("working_weight")
                 or st.get("suggested_weight")
+                or st.get("pinned_weight")
                 or st.get("hard_streak")
                 or st.get("current_note")
             ):
@@ -436,7 +477,8 @@ async def build_coach_context(
                     else {}
                 ),
                 **({"ss": st["superset_pair_key"]} if st.get("superset_pair_key") else {}),
-                **({"bw": True} if st.get("bodyweight") else {}),
+                **({"bodyweight": True} if st.get("bodyweight") else {}),
+                **({"pw": st["pinned_weight"]} if st.get("pinned_weight") else {}),
                 "ww": st.get("working_weight"),
                 "sw": st.get("suggested_weight"),
                 "last_reps": st.get("last_reps"),
@@ -497,18 +539,15 @@ async def build_coach_context(
 
     live_bw = bool((live or {}).get("bw") or (live or {}).get("bodyweight")) if live else False
     if live_bw:
-        focus["bw"] = True
         focus["bodyweight"] = True
     elif focus_exercise_id is not None:
         for st in snap.get("exercise_state") or []:
             if st.get("exercise_id") == focus_exercise_id and st.get("bodyweight"):
-                focus["bw"] = True
                 focus["bodyweight"] = True
                 break
     elif focus_exercise_name:
         for st in snap.get("exercise_state") or []:
             if st.get("exercise_name") == focus_exercise_name and st.get("bodyweight"):
-                focus["bw"] = True
                 focus["bodyweight"] = True
                 break
 
@@ -522,10 +561,12 @@ async def build_coach_context(
         phase_ru = str(raw_phase) if raw_phase else None
 
     user_out: dict[str, Any] = {
+        "name": user.get("display_name"),
         "phase": phase_ru,
         "log_level": user.get("log_level"),
-        "bw": user.get("body_weight"),
+        "body_kg": user.get("body_weight"),
         "exp_m": user.get("experience_months"),
+        # short_code kept for disambiguation only — address athletes by name in replies
         "code": user.get("short_code"),
         "sex": user.get("sex"),
         "age": user.get("age"),
@@ -657,7 +698,9 @@ async def build_coach_context(
             ]
     if kind in WEEKLY_KINDS:
         crew_id = snap.get("active_crew_id")
-        out["schedule"] = await _week_schedule(session, crew_id=crew_id)
+        schedule = await _week_schedule(session, crew_id=crew_id)
+        out["schedule"] = schedule
+        out["today"] = _today_block(schedule)
     if live:
         out["live"] = live
     # live_set: slim calibration for current exercise
@@ -706,6 +749,18 @@ async def build_coach_context(
         mems = await list_memories(session, user_id)
         if mems:
             out["memory"] = mems
+    # Put calendar first: athlete JSON is hard-truncated ~28k from the end,
+    # and models otherwise confuse last session with "today".
+    if "today" in out or "schedule" in out:
+        head_keys = ("kind", "today", "schedule", "window_days", "user")
+        ordered: dict[str, Any] = {}
+        for k in head_keys:
+            if k in out:
+                ordered[k] = out[k]
+        for k, v in out.items():
+            if k not in ordered:
+                ordered[k] = v
+        out = ordered
     return out
 
 
@@ -759,15 +814,26 @@ async def _build_standards_block(
                 break
             for row in ws.get("by_ex") or []:
                 if row.get("ex") == name:
-                    reps = row.get("reps") or []
-                    kgs = row.get("kg") or []
-                    for i, r in enumerate(reps):
-                        parts.append(
-                            {
-                                "reps": r,
-                                "weight": kgs[i] if i < len(kgs) else 0,
-                            }
-                        )
+                    parts_list = row.get("parts") or []
+                    if parts_list and isinstance(parts_list[0], dict):
+                        for p in parts_list:
+                            parts.append(
+                                {
+                                    "reps": p.get("reps") or 0,
+                                    "weight": p.get("kg") or 0,
+                                }
+                            )
+                    else:
+                        # Legacy parallel arrays
+                        reps = row.get("reps") or []
+                        kgs = row.get("kg") or []
+                        for i, r in enumerate(reps):
+                            parts.append(
+                                {
+                                    "reps": r,
+                                    "weight": kgs[i] if i < len(kgs) else 0,
+                                }
+                            )
             if parts:
                 break
         if not parts:

@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     qwen_model: str = Field(default="qwen-flash", alias="QWEN_MODEL")
     # Tokenn gateway (OpenAI-compatible Gemini proxy)
     tokenn_api_key: str = Field(default="", alias="TOKENN_API_KEY")
+    # Extra Tokenn keys (comma/newline); pooled with TOKENN_API_KEY for quota failover
+    tokenn_api_keys: str = Field(default="", alias="TOKENN_API_KEYS")
     tokenn_base_url: str = Field(
         default="https://api.tokenn.pro/v1", alias="TOKENN_BASE_URL"
     )
@@ -62,6 +64,10 @@ class Settings(BaseSettings):
     week_digest_weekday: int = Field(default=6, alias="WEEK_DIGEST_WEEKDAY")  # 0=Mon..6=Sun
     # Earliest day for attendance / schedule math (YYYY-MM-DD). Empty → min(User.created_at).
     bot_epoch_date: str | None = Field(default=None, alias="BOT_EPOCH_DATE")
+    # Native function calling; empty = auto (try, fall back to GF_ACTION on failure)
+    # comma list of provider ids that support tools, or "0"/"off" to disable all
+    coach_tools_providers: str = Field(default="", alias="COACH_TOOLS_PROVIDERS")
+    agent_max_steps: int = Field(default=24, alias="AGENT_MAX_STEPS")
 
     @field_validator("admin_telegram_ids", mode="before")
     @classmethod

@@ -54,11 +54,21 @@ async def append_dialog_turn(
     await session.flush()
 
 
-async def clear_dialog(session: AsyncSession, user_id: int) -> int:
-    result = await session.execute(
-        delete(NnDialogMessage).where(NnDialogMessage.user_id == user_id)
-    )
-    await session.commit()
+async def clear_dialog(
+    session: AsyncSession,
+    user_id: int,
+    *,
+    kind: str | None = None,
+    commit: bool = True,
+) -> int:
+    q = delete(NnDialogMessage).where(NnDialogMessage.user_id == user_id)
+    if kind:
+        q = q.where(NnDialogMessage.kind == kind)
+    result = await session.execute(q)
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return int(result.rowcount or 0)
 
 

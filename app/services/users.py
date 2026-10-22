@@ -103,6 +103,17 @@ def default_short_code(name: str) -> str:
     return (cleaned[:1] or "?").upper()
 
 
+def public_name(user: User | None, *, fallback: str = "?") -> str:
+    """Human-facing label for digests / AI / group pings (prefer display name)."""
+    if user is None:
+        return fallback
+    name = (getattr(user, "display_name", None) or "").strip()
+    if name:
+        return name[:64]
+    code = (getattr(user, "short_code", None) or "").strip()
+    return code[:32] or fallback
+
+
 def _default_code(name: str) -> str:
     return default_short_code(name)
 

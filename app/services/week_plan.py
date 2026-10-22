@@ -18,14 +18,18 @@ from app import ui_copy as ui
 from app.config import get_settings
 from app.db.models import (
     AppSetting,
+    SessionSet,
+    SessionStatus,
     TemplateExercise,
     User,
     UserExerciseState,
     UserExerciseWeekPlan,
+    WorkoutSession,
 )
 from app.db.session import SessionLocal
 from app.services.coach_context import build_coach_context
-from app.services.nn_client import NnStatus, get_nn_status, request_coach
+from app.services.coach_usage import is_quota_exhausted
+from app.services.nn_client import NnStatus, get_nn_status, request_coach_detailed
 from app.services.reminders import get_template_for_weekday
 
 logger = logging.getLogger("gymflex.week_plan")
@@ -61,31 +65,153 @@ def _hidden_reason_label(reason: object) -> str:
     return _REASON_RU.get(raw, raw)
 
 
+_ATHLETE_ERR_RU = {
+    "no_exercises": "нет упражнений в расписании",
+    "llm_empty": "ИИ не ответил",
+    "json_parse": "ответ не разобрать",
+    "bad_schema": "неверный формат ответа",
+    "no_sets_saved": "подходы не сохранились",
+    "missing_ex": "не все упражнения порции",
+    "truncated": "ответ обрезан (~3k лимит провайдера)",
+    "nn_offline": "ИИ офлайн",
+    "429": "лимит запросов",
+    "soft_block:rpm": "лимит частоты (RPM)",
+    "soft_block:rpd": "дневной лимит запросов",
+    "rpm": "лимит частоты (RPM)",
+    "rpd": "дневной лимит запросов",
+    "unknown": "причина неизвестна",
+}
+
+
+def athlete_error_label(err: object) -> str:
+    """Russian label for per-athlete week_plan error codes (incl. «chunkN:code»)."""
+    raw = str(err or "").strip()
+    if not raw:
+        return _ATHLETE_ERR_RU["unknown"]
+    if raw.startswith("soft_block:"):
+        return _ATHLETE_ERR_RU.get(raw, raw)
+    m = re.fullmatch(r"chunk(\d+):(\w+)(?::(.*))?", raw)
+    if m:
+        code = m.group(2)
+        extra = (m.group(3) or "").strip()
+        if code == "soft_block":
+            key = f"soft_block:{extra}" if extra else "soft_block:rpm"
+            return f"порц.{m.group(1)} {_ATHLETE_ERR_RU.get(key, key)}"
+        base = _ATHLETE_ERR_RU.get(code, code)
+        if extra and code == "missing_ex":
+            return f"порц.{m.group(1)} {base} ({extra})"
+        return f"порц.{m.group(1)} {base}"
+    return _ATHLETE_ERR_RU.get(raw, raw)
+
+
+def _short_ex_name(name: object, *, limit: int = 24) -> str:
+    s = str(name or "").strip()
+    if len(s) <= limit:
+        return s
+    cut = s[: limit - 1].rsplit(" ", 1)[0]
+    return (cut or s[: limit - 1]) + "…"
+
+
+def _fmt_int_ranges(values: list[str]) -> str:
+    """'1,2,3,5,6' → '1–3, 5–6'."""
+    nums: list[int] = []
+    for v in values:
+        try:
+            nums.append(int(str(v).strip()))
+        except (TypeError, ValueError):
+            continue
+    if not nums:
+        return ", ".join(values)
+    nums = sorted(set(nums))
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        ranges.append(str(start) if start == prev else f"{start}–{prev}")
+        start = prev = n
+    ranges.append(str(start) if start == prev else f"{start}–{prev}")
+    return ", ".join(ranges)
+
+
+def _compact_warning_labels(errs: list[object]) -> str:
+    """Collapse chunk1:truncated, chunk2:missing_ex:26 into one short Russian line."""
+    trunc: list[str] = []
+    missing: list[str] = []
+    empty: list[str] = []
+    other: list[str] = []
+    for e in errs:
+        raw = str(e or "").strip()
+        m = re.fullmatch(r"chunk(\d+):(\w+)(?::(.*))?", raw)
+        if not m:
+            other.append(athlete_error_label(raw))
+            continue
+        n, code, extra = m.group(1), m.group(2), (m.group(3) or "").strip()
+        if code == "truncated":
+            trunc.append(n)
+        elif code == "missing_ex":
+            missing.extend(x for x in extra.split(",") if x)
+        elif code in {"llm_empty", "json_parse", "bad_schema", "no_sets_saved"}:
+            empty.append(n)
+        else:
+            other.append(athlete_error_label(raw))
+    parts: list[str] = []
+    if trunc:
+        parts.append(f"обрезан {_fmt_int_ranges(trunc)}")
+    if missing:
+        parts.append(f"нет id {_fmt_int_ranges(missing)}")
+    if empty:
+        parts.append(f"пусто {_fmt_int_ranges(empty)}")
+    parts.extend(other)
+    return " · ".join(parts) if parts else _ATHLETE_ERR_RU["unknown"]
+
+
+def history_problems(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per-athlete issues of a batch for run history: skipped, failed, partial."""
+    out: list[dict[str, Any]] = []
+    for code in report.get("skipped") or []:
+        out.append({"code": code, "kind": "skip", "error": "no_exercises"})
+    for r in report.get("results") or []:
+        code = r.get("code") or r.get("user_id")
+        if not r.get("ok"):
+            out.append({"code": code, "kind": "fail", "error": r.get("error")})
+        elif r.get("warnings"):
+            out.append({"code": code, "kind": "partial", "error": list(r["warnings"])})
+    return out
+
+
+def _format_problem_line(p: dict[str, Any]) -> str:
+    mark = {"skip": "⏭", "fail": "❌", "partial": "⚠️"}.get(p.get("kind"), "•")
+    code = ui.esc(str(p.get("code") or "?"))
+    err = p.get("error")
+    if isinstance(err, list):
+        label = _compact_warning_labels(err)
+    else:
+        label = athlete_error_label(err)
+    return f"{mark}  <b>{code}</b>  —  {ui.esc(label)}"
+
+
 def format_hidden_hist_entry(h: dict[str, Any], *, full: bool = False) -> str:
     """One history row for hidden-AI admin screens."""
     at = ui.format_user_datetime(h.get("at"))
-    if h.get("skipped"):
-        mark = "⏭"
-    elif h.get("ok"):
-        mark = "✅"
-    else:
-        mark = "❌"
     scope = _hidden_scope_label(h.get("scope"))
     job = h.get("job") or "week_plan"
     if job == "program_review":
+        if h.get("skipped"):
+            mark = "⏭"
+        elif h.get("ok"):
+            mark = "✅"
+        else:
+            mark = "❌"
         reason = _hidden_reason_label(h.get("reason") or h.get("error"))
-        fp = str(h.get("fingerprint") or "").strip()
-        head = f"{mark} <code>{ui.esc(at)}</code> · <b>программа</b> · {ui.esc(scope)}"
-        bits: list[str] = []
+        lines = [
+            f"{mark}  <b>программа</b>  ·  {ui.esc(scope)}",
+            f"<code>{ui.esc(at)}</code>",
+        ]
         if reason:
-            bits.append(ui.esc(reason))
-        if full and fp:
-            bits.append(f"fp <code>{ui.esc(fp[:12])}</code>")
-        elif not reason and fp:
-            bits.append(f"fp <code>{ui.esc(fp[:8])}</code>")
-        if bits:
-            return f"{head}\n   {' · '.join(bits)}"
-        return head
+            lines.append(ui.esc(reason))
+        return "\n".join(lines)
 
     ok_a = h.get("ok_athletes", "?")
     n_a = h.get("athletes", "?")
@@ -101,22 +227,60 @@ def format_hidden_hist_entry(h: dict[str, Any], *, full: bool = False) -> str:
     elif total_n > 0 and ok_n >= total_n:
         mark = "✅"
     elif ok_n > 0:
-        mark = "⚠️"  # partial — not all athletes finished OK
+        mark = "⚠️"
     else:
         mark = "❌"
-    head = f"{mark} <code>{ui.esc(at)}</code> · <b>прогноз</b> · {ui.esc(scope)}"
     if target not in (None, "", "?"):
-        detail = f"{ok_a}/{n_a} атл. · +{saved}/{target} упр."
+        detail = f"{ok_a}/{n_a} атл  ·  +{saved}/{target} упр"
     else:
-        detail = f"{ok_a}/{n_a} атл. · +{saved} упр."
-    if full:
-        week = ui.format_user_date(h.get("week_start"))
-        if week and week != "—":
-            detail = f"неделя {ui.esc(week)} · {detail}"
-        err = _hidden_reason_label(h.get("error") or h.get("reason"))
-        if err:
-            detail = f"{detail} · {ui.esc(err)}"
-    return f"{head}\n   {detail}"
+        detail = f"{ok_a}/{n_a} атл  ·  +{saved} упр"
+    err = h.get("error") or h.get("reason")
+    if err:
+        detail = f"{detail}  ·  {ui.esc(athlete_error_label(err))}"
+    lines = [
+        f"{mark}  <b>прогноз</b>  ·  {ui.esc(scope)}",
+        f"<code>{ui.esc(at)}</code>  ·  {detail}",
+    ]
+    problems = h.get("problems") or []
+    limit = 8 if full else 4
+    if problems:
+        body = [_format_problem_line(p) for p in problems[:limit]]
+        if len(problems) > limit:
+            body.append(f"<i>…ещё {len(problems) - limit}</i>")
+        lines.append("<blockquote>" + "\n".join(body) + "</blockquote>")
+    return "\n".join(lines)
+
+
+def _fit_telegram_html(lines: list[str], *, limit: int = 3800) -> str:
+    """Drop trailing history/problem blocks instead of cutting mid-sentence."""
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    # Peel from the end: blank lines, then whole hist entries / problem blocks
+    work = list(lines)
+    while work and len("\n".join(work)) > limit:
+        # Prefer dropping a trailing history entry (after «История»)
+        try:
+            hist_i = next(i for i, ln in enumerate(work) if ln == "<b>История</b>")
+        except StopIteration:
+            hist_i = -1
+        if hist_i >= 0 and len(work) > hist_i + 1:
+            work.pop()
+            while work and work[-1] == "":
+                work.pop()
+            # If only the header left, drop it too
+            if work and work[-1] == "<b>История</b>":
+                work.pop()
+                while work and work[-1] == "":
+                    work.pop()
+            continue
+        work.pop()
+    text = "\n".join(work)
+    if len(text) <= limit:
+        return text
+    # Last resort: cut at last newline under limit
+    cut = text[:limit].rsplit("\n", 1)[0]
+    return (cut or text[: limit - 1]) + "…"
 
 
 def format_hidden_status_html(*, history: list[dict[str, Any]] | None = None) -> str:
@@ -133,35 +297,26 @@ def format_hidden_status_html(*, history: list[dict[str, Any]] | None = None) ->
             if run.get("phase") in {"prepare", "llm", "save"}
             else "week_plan"
         )
-        job_title = (
-            "разбор программы" if job == "program_review" else "прогноз недели"
-        )
-        lines.append("🟢 <b>Выполняется</b>")
-        lines.append(
-            f"с {ui.esc(started)} · {ui.esc(scope)} · {ui.esc(job_title)}"
-        )
+        job_title = "программа" if job == "program_review" else "прогноз"
+        lines.append(f"🟢  <b>Выполняется</b>  ·  {ui.esc(job_title)}")
+        lines.append(f"<i>{ui.esc(started)}  ·  {ui.esc(scope)}</i>")
         lines.extend(_format_live_progress_lines(run, job=job))
     else:
-        lines.append("⚪ <b>Свободно</b> · ничего не крутится")
-    lines.append("")
-    lines.append("<b>Как устроено</b>")
-    lines.append("• результат — в БД / карточке, не в чат атлетам")
-    lines.append("• форс → полный отчёт тебе в личку")
-    lines.append("• авто — вместе с недельным дайджестом")
-    lines.append("• программа — только если fingerprint изменился")
+        lines.append("⚪  <b>Свободно</b>")
+        lines.append("")
+        lines.append("<b>Как устроено</b>")
+        lines.append("• результат — в БД / карточке")
+        lines.append("• форс → краткий отчёт тебе")
+        lines.append("• авто — с недельным дайджестом")
     hist = history or []
+    hist_n = 2 if run else 4
     if hist:
         lines.append("")
         lines.append("<b>История</b>")
-        for h in hist[:8]:
-            lines.append(format_hidden_hist_entry(h))
+        for h in hist[:hist_n]:
             lines.append("")
-        while lines and lines[-1] == "":
-            lines.pop()
-    else:
-        lines.append("")
-        lines.append("<i>История пока пуста.</i>")
-    return "\n".join(lines)
+            lines.append(format_hidden_hist_entry(h))
+    return _fit_telegram_html(lines)
 
 
 def monday_of(d: date) -> date:
@@ -269,6 +424,39 @@ def parse_gf_next(text: str) -> tuple[str, dict[str, Any] | None, bool]:
         return text, None, False
     clean = "\n".join(kept).strip()
     return clean, suggest, explicit_none
+
+
+def sanitize_gf_suggest(
+    suggest: dict[str, Any] | None,
+    *,
+    bodyweight: bool = False,
+) -> dict[str, Any] | None:
+    """Drop / fix implausible GF_NEXT tips (kg↔reps swap, kg on bodyweight)."""
+    if not suggest:
+        return None
+    try:
+        kg = float(suggest.get("kg"))
+        reps = int(suggest.get("reps"))
+    except (TypeError, ValueError):
+        return None
+    if bodyweight:
+        out = dict(suggest)
+        out["kg"] = 0.0
+        if reps < 1:
+            return None
+        out["reps"] = reps
+        return out
+    if kg < 0 or reps < 1:
+        return None
+    # Classic swap: tiny weight with huge reps looks like 12kg×80 instead of 80×12
+    if reps >= 30 and 0 < kg < float(reps):
+        return None
+    if kg > 500 or reps > 100:
+        return None
+    out = dict(suggest)
+    out["kg"] = kg
+    out["reps"] = reps
+    return out
 
 
 def planned_target_from_fsm(
@@ -427,8 +615,11 @@ def _salvage_exercises(raw: str) -> list[dict[str, Any]]:
     return out
 
 
-EXERCISE_CHUNK = 4
-WEEK_PLAN_MAX_TOKENS = 6144
+# Provider hard-caps completion ~3k tokens — 2 exercises keep JSON under the ceiling.
+EXERCISE_CHUNK = 2
+WEEK_PLAN_MAX_TOKENS = 8192
+# Tokenn/OpenAI-compat often hard-caps completion near 3k regardless of max_tokens
+_PROVIDER_OUT_SOFT_CAP = 2800
 SETTING_LAST_PREVIEW = "hidden_week_plan_last_preview"
 SETTING_RUN_HISTORY = "hidden_week_plan_run_history"
 PREVIEW_CHUNK = 3500
@@ -520,16 +711,16 @@ def _format_live_progress_lines(run: dict[str, Any], *, job: str) -> list[str]:
     if job == "program_review":
         phase = str(run.get("phase") or "prepare")
         labels = {
-            "prepare": "сборка программы",
-            "llm": "ждём ответ ИИ…",
-            "save": "сохраняю результат",
+            "prepare": "сборка",
+            "llm": "ждём ИИ…",
+            "save": "сохраняю",
         }
         step = {"prepare": 1, "llm": 2, "save": 3}.get(phase, 1)
         frac = step / 3
         bar = _progress_bar(frac)
         pct = int(round(frac * 100))
-        out.append(f"<code>{bar}</code>  {pct}%")
-        out.append(f"шаг {step}/3 · {ui.esc(labels.get(phase, phase))}")
+        out.append(f"<code>{bar}</code>  <b>{pct}%</b>")
+        out.append(f"шаг {step}/3  ·  {ui.esc(labels.get(phase, phase))}")
         return out
 
     total = int(run.get("total_athletes") or 0)
@@ -540,6 +731,15 @@ def _format_live_progress_lines(run: dict[str, Any], *, job: str) -> list[str]:
     cur_code = run.get("current_code")
     chunk = run.get("chunk")
     chunks_total = run.get("chunks_total")
+    phase = str(run.get("phase") or "")
+    phase_ru = {
+        "athletes": "список атлетов",
+        "athlete": "подготовка",
+        "llm": "ждём ИИ…",
+        "retry": "добивка",
+        "save": "пишу в БД",
+        "recover": "добивка одиночных",
+    }.get(phase, phase)
 
     frac_athletes = float(done)
     if cur_code and chunks_total:
@@ -553,33 +753,46 @@ def _format_live_progress_lines(run: dict[str, Any], *, job: str) -> list[str]:
         frac = 1.0
     bar = _progress_bar(frac)
     pct = int(round(frac * 100))
-    out.append(f"<code>{bar}</code>  {pct}%")
-
+    eta = _eta_label(run.get("started_at"), frac_athletes, denom if total else 0)
+    top = f"<code>{bar}</code>  <b>{pct}%</b>"
     if total > 0:
-        left = max(0, total - done - (1 if cur_code else 0))
-        out.append(
-            f"<b>{done}/{total}</b> атл. готово"
-            + (f" · осталось <b>{left}</b>" if left or cur_code else "")
-        )
-    else:
-        out.append("считаю атлетов…")
+        top += f"  ·  <b>{done}/{total}</b>"
+    if eta:
+        top += f"  ·  {eta}"
+    out.append(top)
 
     if cur_code:
-        chunk_s = ""
-        if chunk and chunks_total:
-            chunk_s = f" · чанк {int(chunk)}/{int(chunks_total)}"
-        out.append(f"сейчас · <b>{ui.esc(str(cur_code))}</b>{chunk_s}")
+        bits = [f"▶ <b>{ui.esc(str(cur_code))}</b>"]
+        if chunks_total:
+            bits.append(f"порция <b>{int(chunk or 0)}/{int(chunks_total)}</b>")
+        if phase_ru:
+            bits.append(ui.esc(phase_ru))
+        out.append("  ·  ".join(bits))
+        names = run.get("chunk_exercises") or []
+        if names:
+            shown = " · ".join(ui.esc(_short_ex_name(n)) for n in names[:4])
+            out.append(f"<i>{shown}</i>")
 
-    bits: list[str] = []
+    stats: list[str] = []
     if ok_n or fail_n:
-        bits.append(f"ок {ok_n}" + (f" · fail {fail_n}" if fail_n else ""))
+        stats.append(f"ок {ok_n}" + (f" / ✗ {fail_n}" if fail_n else ""))
     if saved:
-        bits.append(f"+{saved} упр.")
-    eta = _eta_label(run.get("started_at"), frac_athletes, denom if total else 0)
-    if eta:
-        bits.append(f"⏱ {eta}")
-    if bits:
-        out.append(" · ".join(bits))
+        stats.append(f"+{saved} упр")
+    if stats:
+        out.append("  ·  ".join(stats))
+
+    done_codes = run.get("done_codes") or []
+    if done_codes:
+        out.append("✓  " + " · ".join(ui.esc(str(x)) for x in done_codes[:8]))
+
+    queue = run.get("queue") or []
+    if queue:
+        out.append("→  " + " · ".join(ui.esc(str(x)) for x in queue[:8]))
+
+    problems = run.get("problems") or []
+    if problems:
+        body = [_format_problem_line(p) for p in problems[:5]]
+        out.append("<blockquote>" + "\n".join(body) + "</blockquote>")
     return out
 
 
@@ -685,7 +898,7 @@ def format_plan_card_html(plan: UserExerciseWeekPlan) -> str:
         lines.append(
             f"· подход {s['n']}: <b>{s['kg']:g}×{s['reps']}</b>{rpe_s}"
         )
-    advice = (plan.advice or "").strip()
+    advice = ui.sanitize_coach_user_text((plan.advice or "").strip())
     if advice:
         lines.append("")
         lines.append(html_mod.escape(advice))
@@ -752,6 +965,395 @@ async def _upsert_plan(
                 )
 
 
+async def _wait_rpm_slot(*, max_wait_sec: float = 180.0) -> str | None:
+    """Block until soft RPM gate clears. Returns remaining block reason or None."""
+    deadline = asyncio.get_running_loop().time() + max_wait_sec
+    while True:
+        async with SessionLocal() as session:
+            exhausted, reason = await is_quota_exhausted(session)
+        if not exhausted:
+            return None
+        if reason != "rpm":
+            return reason
+        if asyncio.get_running_loop().time() >= deadline:
+            return "rpm"
+        await asyncio.sleep(5.0)
+
+
+def _slim_week_plan_ctx(ctx: dict[str, Any], chunk_ids: set[int]) -> dict[str, Any]:
+    """Keep only data needed for this chunk — smaller prompt → shorter answers."""
+    out: dict[str, Any] = {
+        "user": ctx.get("user"),
+        "kind": "week_plan",
+    }
+    for key in ("window_days", "generated_at", "active_crew_id"):
+        if key in ctx:
+            out[key] = ctx[key]
+
+    # States / plans / adherence for chunk exercises only
+    states = ctx.get("exercise_state") or ctx.get("states") or []
+    if isinstance(states, list):
+        slim_states = []
+        for st in states:
+            if not isinstance(st, dict):
+                continue
+            eid = st.get("exercise_id") or st.get("ex_id") or st.get("id")
+            try:
+                if int(eid) in chunk_ids:
+                    slim_states.append(st)
+            except (TypeError, ValueError):
+                continue
+        if slim_states:
+            out["exercise_state"] = slim_states
+
+    for key in ("week_plans", "plan_adherence", "plan_calibration"):
+        block = ctx.get(key)
+        if isinstance(block, list):
+            slim = []
+            for row in block:
+                if not isinstance(row, dict):
+                    continue
+                eid = row.get("exercise_id") or row.get("ex_id")
+                try:
+                    if eid is not None and int(eid) in chunk_ids:
+                        slim.append(row)
+                except (TypeError, ValueError):
+                    continue
+            if slim:
+                out[key] = slim
+        elif isinstance(block, dict) and key == "plan_calibration":
+            by_ex = block.get("by_exercise") or {}
+            if isinstance(by_ex, dict):
+                slim_by = {
+                    str(k): v
+                    for k, v in by_ex.items()
+                    if str(k).isdigit() and int(k) in chunk_ids
+                }
+                if slim_by:
+                    out[key] = {**block, "by_exercise": slim_by}
+
+    # Recent sessions: only sets for chunk exercises, last few sessions
+    sessions = ctx.get("sessions") or []
+    if isinstance(sessions, list):
+        slim_sessions = []
+        for sess in sessions[:8]:
+            if not isinstance(sess, dict):
+                continue
+            by_ex = sess.get("by_ex") or []
+            if isinstance(by_ex, list):
+                kept = []
+                for row in by_ex:
+                    if not isinstance(row, dict):
+                        continue
+                    eid = row.get("ex_id") or row.get("exercise_id") or row.get("id")
+                    try:
+                        if int(eid) in chunk_ids:
+                            kept.append(row)
+                    except (TypeError, ValueError):
+                        continue
+                if kept:
+                    slim_sessions.append(
+                        {
+                            k: sess.get(k)
+                            for k in ("id", "date", "day", "template", "rpe")
+                            if k in sess
+                        }
+                        | {"by_ex": kept}
+                    )
+            else:
+                slim_sessions.append(sess)
+        if slim_sessions:
+            out["sessions"] = slim_sessions[:6]
+
+    standards = ctx.get("standards") or []
+    if isinstance(standards, list):
+        slim_std = []
+        for row in standards:
+            if not isinstance(row, dict):
+                continue
+            eid = row.get("exercise_id") or row.get("ex_id")
+            try:
+                if eid is not None and int(eid) in chunk_ids:
+                    slim_std.append(row)
+            except (TypeError, ValueError):
+                continue
+        if slim_std:
+            out["standards"] = slim_std
+
+    return out
+
+
+def _norm_key(s: str | None) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("ё", "е").lower()).strip()
+
+
+async def last_logged_sets(
+    session: AsyncSession, user_id: int, exs: list[TemplateExercise]
+) -> dict[int, list[dict[str, Any]]]:
+    """Per template exercise: main sets of the athlete's latest session on it.
+
+    Matches by exercise name, or by another exercise on the same machine
+    («Хаммер плечи» ↔ «Hammer Strength плечи»). Empty → never done.
+    """
+    names_by_machine: dict[str, set[str]] = {}
+    for ex in exs:
+        m = _norm_key(ex.machine_name)
+        if m:
+            names_by_machine.setdefault(m, set()).add(ex.name)
+    all_names = {ex.name for ex in exs}
+    for names in names_by_machine.values():
+        all_names |= names
+    rows = (
+        await session.execute(
+            select(SessionSet, WorkoutSession.session_date)
+            .join(WorkoutSession, WorkoutSession.id == SessionSet.session_id)
+            .where(
+                WorkoutSession.user_id == user_id,
+                WorkoutSession.status == SessionStatus.finished,
+                SessionSet.exercise_name.in_(all_names),
+            )
+        )
+    ).all()
+    by_name: dict[str, dict[date, list[SessionSet]]] = {}
+    for ss, d in rows:
+        by_name.setdefault(ss.exercise_name, {}).setdefault(d, []).append(ss)
+
+    out: dict[int, list[dict[str, Any]]] = {}
+    for ex in exs:
+        names = {ex.name} | names_by_machine.get(_norm_key(ex.machine_name), set())
+        days = [(d, sets) for n in names for d, sets in (by_name.get(n) or {}).items()]
+        if not days:
+            out[ex.id] = []
+            continue
+        _d, sets = max(days, key=lambda x: x[0])
+        by_set: dict[int, list[SessionSet]] = {}
+        for s in sets:
+            by_set.setdefault(int(s.set_number or 0), []).append(s)
+        main: list[dict[str, Any]] = []
+        for _n, parts in sorted(by_set.items()):
+            parts.sort(key=lambda s: (s.drop_index or 0, s.id or 0))
+            main.append(
+                {
+                    "kg": float(parts[0].weight or 0),
+                    "reps": int(parts[0].reps or 0),
+                    "drop": any((p.drop_index or 0) > 0 for p in parts),
+                }
+            )
+        out[ex.id] = main
+    return out
+
+
+def _round_down(kg: float) -> float:
+    step = 2.5 if kg >= 10 else 0.5
+    return max(step, (kg // step) * step)
+
+
+def guard_plan_sets(
+    ex: TemplateExercise,
+    sets: list[dict[str, Any]],
+    last: list[dict[str, Any]],
+    pinned: float | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Bring an LLM plan in line with the program and the athlete's facts.
+
+    · number of sets = program target_sets;
+    · pinned working weight → every set is exactly that kg;
+    · no drop below last time's working weight if last time was clean
+      (no drop-sets, every set ≥ minimum reps); otherwise at most −30 %.
+    Returns (sets, replacement advice when weight was corrected).
+    """
+    target = int(ex.target_sets or 0)
+    if target > 0 and sets:
+        sets = [dict(s) for s in sets[:target]]
+        while len(sets) < target:
+            sets.append({**sets[-1], "n": len(sets) + 1})
+        for i, s in enumerate(sets, 1):
+            s["n"] = i
+    if pinned is not None and not ex.bodyweight and sets:
+        if all(abs(s["kg"] - pinned) < 0.01 for s in sets):
+            return sets, None
+        for s in sets:
+            s["kg"] = float(pinned)
+        return sets, f"Рабочий вес закреплён: {pinned:g} кг — прогрессируй повторами."
+    if ex.bodyweight or not last or not sets:
+        return sets, None
+    last_kg = max(s["kg"] for s in last)
+    if last_kg <= 0:
+        return sets, None
+    lo = int(ex.target_reps_min or 1)
+    clean = all(not s["drop"] and s["reps"] >= lo for s in last)
+    floor = last_kg if clean else _round_down(last_kg * 0.7)
+    if all(s["kg"] >= floor for s in sets):
+        return sets, None
+    for s in sets:
+        s["kg"] = max(s["kg"], floor)
+    if clean:
+        note = (
+            f"Держи не меньше {last_kg:g} кг — прошлый раз все подходы были чистыми."
+        )
+    else:
+        note = f"Прошлый раз было тяжело ({last_kg:g} кг) — сбрось максимум до {floor:g} кг."
+    return sets, note
+
+
+async def _persist_chunk_items(
+    session: AsyncSession,
+    *,
+    user: User,
+    week_start: date,
+    items: list[Any],
+    allowed: set[int],
+    chunk_ids: set[int],
+    by_id: dict[int, TemplateExercise] | None = None,
+    last: dict[int, list[dict[str, Any]]] | None = None,
+    pins: dict[int, float] | None = None,
+) -> set[int]:
+    """Upsert valid exercise plans from one LLM response. Returns saved ids."""
+    saved_ids: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ex_id = int(item.get("exercise_id"))
+        except (TypeError, ValueError):
+            continue
+        if ex_id not in allowed or ex_id not in chunk_ids:
+            continue
+        sets_raw = item.get("sets") or []
+        sets: list[dict[str, Any]] = []
+        if isinstance(sets_raw, list):
+            for s in sets_raw:
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    n = int(s.get("n") or s.get("set") or 0)
+                    kg = float(s.get("kg") or s.get("weight") or 0)
+                    reps = int(s.get("reps") or 0)
+                    rpe = int(s.get("rpe") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if n < 1 or kg < 0 or reps <= 0:
+                    continue
+                row: dict[str, Any] = {"n": n, "kg": kg, "reps": reps}
+                if 1 <= rpe <= 10:
+                    row["rpe"] = rpe
+                sets.append(row)
+        sets = sorted(sets, key=lambda x: x["n"])
+        if not sets:
+            continue
+        advice = item.get("advice")
+        advice_s = ui.sanitize_coach_user_text(str(advice))[:280] if advice else None
+        ex = (by_id or {}).get(ex_id)
+        if ex is not None:
+            sets, note = guard_plan_sets(
+                ex, sets, (last or {}).get(ex_id) or [], (pins or {}).get(ex_id)
+            )
+            if note:
+                logger.info(
+                    "week_plan guard user=%s ex=%s: %s", user.short_code, ex.name, note
+                )
+                advice_s = note
+        await _upsert_plan(
+            session,
+            user_id=user.id,
+            exercise_id=ex_id,
+            week_start=week_start,
+            advice=advice_s,
+            sets=sets,
+            usage_log_id=None,
+        )
+        saved_ids.add(ex_id)
+    if saved_ids:
+        await session.commit()
+    return saved_ids
+
+
+async def _call_week_plan_chunk(
+    *,
+    user: User,
+    week_start: date,
+    ctx: dict[str, Any],
+    chunk: list[TemplateExercise],
+    machines: dict[str, str | None],
+    chunk_i: int,
+    n_chunks: int,
+    micro: bool = False,
+) -> tuple[Any, list[dict[str, Any]] | None, str | None]:
+    """LLM call for one chunk. Returns (call, exercise_items|None, error_code|None)."""
+    chunk_ids = {ex.id for ex in chunk}
+    slim_ctx = _slim_week_plan_ctx(ctx, chunk_ids)
+    short = (
+        "МИНИ: один exercise_id, advice ≤1 предложение (≤100 символов), "
+        "компактный JSON без markdown."
+        if micro
+        else (
+            f"JSON строго по {len(chunk)} id из target_exercises "
+            f"({sorted(chunk_ids)}). advice ≤1 короткое предложение. Без markdown."
+        )
+    )
+    payload = {
+        **slim_ctx,
+        "kind": "week_plan",
+        "week_start": week_start.isoformat(),
+        "target_exercises": _target_exercises_payload(chunk, machines=machines),
+        "chunk": f"{chunk_i}/{n_chunks}",
+        "instruction": short,
+    }
+    rpm_block = await _wait_rpm_slot()
+    if rpm_block:
+        return None, None, f"soft_block:{rpm_block}"
+
+    call = await request_coach_detailed(
+        kind="week_plan",
+        athlete=payload,
+        focus={"week_start": week_start.isoformat()},
+        history=[],
+        user_id=user.id,
+        user_label=user.display_name or user.short_code,
+        max_tokens=WEEK_PLAN_MAX_TOKENS,
+    )
+    raw = call.text if call.status == "ok" else None
+    need_retry = (not raw) or (not extract_json_object(raw or "")) or call.truncated
+    if need_retry:
+        set_week_plan_progress(phase="retry")
+        rpm_block = await _wait_rpm_slot()
+        if not rpm_block:
+            call_retry = await request_coach_detailed(
+                kind="week_plan",
+                athlete={
+                    **payload,
+                    "retry": True,
+                    "hint": (
+                        "КРИТИЧНО короче: только JSON, advice 1 предложение ≤80 символов, "
+                        f"ровно id {sorted(chunk_ids)}, никаких других."
+                    ),
+                },
+                focus={"week_start": week_start.isoformat()},
+                history=[],
+                user_id=user.id,
+                user_label=user.display_name or user.short_code,
+                max_tokens=WEEK_PLAN_MAX_TOKENS,
+            )
+            if call_retry.status == "ok" and call_retry.text:
+                raw = call_retry.text
+                call = call_retry
+
+    if not raw:
+        if call and call.error and str(call.error).startswith("soft_block:"):
+            return call, None, str(call.error)
+        return call, None, "llm_empty"
+
+    parsed = extract_json_object(raw)
+    if not parsed:
+        return call, None, "truncated" if call.truncated else "json_parse"
+    items = parsed.get("exercises")
+    if not isinstance(items, list):
+        return call, None, "bad_schema"
+    # Attach raw for caller preview
+    call._week_plan_raw = raw  # type: ignore[attr-defined]
+    return call, items, None
+
+
 async def run_week_plan_for_user(
     session: AsyncSession,
     user: User,
@@ -776,12 +1378,44 @@ async def run_week_plan_for_user(
             "saved": 0,
         }
 
+    last = await last_logged_sets(session, user.id, exs)
+    from app.services.working_weight import pinned_weights
+
+    pins = await pinned_weights(session, user.id, [ex.id for ex in exs])
+    never_done = [
+        ex for ex in exs if not ex.bodyweight and not last.get(ex.id) and ex.id not in pins
+    ]
+    if never_done:
+        # No history → any kg would be invented; no plan, athlete picks the weight.
+        stale = (
+            await session.execute(
+                select(UserExerciseWeekPlan).where(
+                    UserExerciseWeekPlan.user_id == user.id,
+                    UserExerciseWeekPlan.week_start == week_start,
+                    UserExerciseWeekPlan.exercise_id.in_([ex.id for ex in never_done]),
+                )
+            )
+        ).scalars().all()
+        for row in stale:
+            await session.delete(row)
+        if stale:
+            await session.commit()
+        exs = [ex for ex in exs if ex not in never_done]
+    if not exs:
+        return {
+            "user_id": user.id,
+            "code": user.short_code,
+            "ok": True,
+            "saved": 0,
+            "skipped_no_history": len(never_done),
+        }
+
     ctx = await build_coach_context(session, user.id, kind="week_plan")
     allowed = {ex.id for ex in exs}
-    saved_total = 0
+    by_id = {ex.id: ex for ex in exs}
+    saved_ids: set[int] = set()
     raw_parts: list[str] = []
     errors: list[str] = []
-    n_chunks = (len(exs) + EXERCISE_CHUNK - 1) // EXERCISE_CHUNK
 
     from app.services.archive import name_key, resolve_machine_for_name
 
@@ -794,114 +1428,118 @@ async def run_week_plan_for_user(
             session, ex.name
         )
 
-    for i in range(0, len(exs), EXERCISE_CHUNK):
-        chunk = exs[i : i + EXERCISE_CHUNK]
-        chunk_i = i // EXERCISE_CHUNK + 1
-        set_week_plan_progress(
-            current_code=user.short_code,
-            chunk=chunk_i,
-            chunks_total=n_chunks,
-        )
-        payload = {
-            **ctx,
-            "kind": "week_plan",
-            "week_start": week_start.isoformat(),
-            "target_exercises": _target_exercises_payload(chunk, machines=machines),
-            "chunk": f"{chunk_i}/{n_chunks}",
-        }
-        raw = await request_coach(
-            kind="week_plan",
-            athlete=payload,
-            focus={"week_start": week_start.isoformat()},
-            history=[],
-            user_id=user.id,
-            user_label=user.short_code,
-            max_tokens=WEEK_PLAN_MAX_TOKENS,
-        )
-        if not raw:
-            errors.append(f"chunk{chunk_i}:llm_empty")
-            continue
-        parsed = extract_json_object(raw)
-        if not parsed:
-            # One retry — И often truncates verbose JSON mid-object
-            raw_retry = await request_coach(
-                kind="week_plan",
-                athlete={
-                    **payload,
-                    "retry": True,
-                    "hint": "Ответ короче: advice ≤2 предложения, только JSON, "
-                    "только exercise_id из target_exercises этого chunk.",
-                },
-                focus={"week_start": week_start.isoformat()},
-                history=[],
-                user_id=user.id,
-                user_label=user.short_code,
-                max_tokens=WEEK_PLAN_MAX_TOKENS,
-            )
-            if raw_retry:
-                raw = raw_retry
-                parsed = extract_json_object(raw)
-        raw_parts.append(raw)
-        if not parsed:
-            errors.append(f"chunk{chunk_i}:json_parse")
-            continue
-        items = parsed.get("exercises")
-        if not isinstance(items, list):
-            errors.append(f"chunk{chunk_i}:bad_schema")
-            continue
-        # Keep only ids from this chunk (model sometimes dumps the whole week)
-        chunk_allowed = {ex.id for ex in chunk}
-        chunk_saved = 0
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            try:
-                ex_id = int(item.get("exercise_id"))
-            except (TypeError, ValueError):
-                continue
-            if ex_id not in allowed or ex_id not in chunk_allowed:
-                continue
-            sets_raw = item.get("sets") or []
-            sets: list[dict[str, Any]] = []
-            if isinstance(sets_raw, list):
-                for s in sets_raw:
-                    if not isinstance(s, dict):
-                        continue
-                    try:
-                        n = int(s.get("n") or s.get("set") or 0)
-                        kg = float(s.get("kg") or s.get("weight") or 0)
-                        reps = int(s.get("reps") or 0)
-                        rpe = int(s.get("rpe") or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    if n < 1 or kg <= 0 or reps <= 0:
-                        continue
-                    row: dict[str, Any] = {"n": n, "kg": kg, "reps": reps}
-                    if 1 <= rpe <= 10:
-                        row["rpe"] = rpe
-                    sets.append(row)
-            sets = sorted(sets, key=lambda x: x["n"])
-            if not sets:
-                continue
-            advice = item.get("advice")
-            advice_s = str(advice).strip()[:1200] if advice else None
-            await _upsert_plan(
-                session,
-                user_id=user.id,
-                exercise_id=ex_id,
-                week_start=week_start,
-                advice=advice_s,
-                sets=sets,
-                usage_log_id=None,
-            )
-            chunk_saved += 1
-            saved_total += 1
-        # Release write locks between LLM chunks (SQLite + concurrent live_set)
-        if chunk_saved:
-            await session.commit()
-        elif items:
-            errors.append(f"chunk{chunk_i}:no_sets_saved")
+    primary: list[list[TemplateExercise]] = [
+        exs[i : i + EXERCISE_CHUNK] for i in range(0, len(exs), EXERCISE_CHUNK)
+    ]
+    # Estimate total steps: primary + possible micro recoveries
+    n_chunks = len(primary) + len(exs)
 
+    async def _run_batches(
+        batches: list[list[TemplateExercise]],
+        *,
+        start_i: int,
+        micro: bool,
+        phase: str,
+    ) -> None:
+        nonlocal saved_ids
+        for offset, chunk in enumerate(batches):
+            # Skip already saved (recovery may re-list)
+            chunk = [ex for ex in chunk if ex.id not in saved_ids]
+            if not chunk:
+                continue
+            chunk_i = start_i + offset
+            set_week_plan_progress(
+                current_code=user.short_code,
+                chunk=chunk_i,
+                chunks_total=n_chunks,
+                athlete_ex_total=len(exs),
+                chunk_exercises=[ex.name for ex in chunk],
+                phase=phase,
+            )
+            call, items, err = await _call_week_plan_chunk(
+                user=user,
+                week_start=week_start,
+                ctx=ctx,
+                chunk=chunk,
+                machines=machines,
+                chunk_i=chunk_i,
+                n_chunks=n_chunks,
+                micro=micro,
+            )
+            raw = getattr(call, "_week_plan_raw", None) if call else None
+            if raw:
+                raw_parts.append(raw)
+            if err or not items:
+                errors.append(f"chunk{chunk_i}:{err or 'llm_empty'}")
+                continue
+            set_week_plan_progress(phase="save")
+            got = await _persist_chunk_items(
+                session,
+                user=user,
+                week_start=week_start,
+                items=items,
+                allowed=allowed,
+                chunk_ids={ex.id for ex in chunk},
+                by_id=by_id,
+                last=last,
+                pins=pins,
+            )
+            saved_ids |= got
+            missing = sorted({ex.id for ex in chunk} - got)
+            if missing:
+                # Only keep as warning if not recovered later
+                errors.append(
+                    f"chunk{chunk_i}:missing_ex:{','.join(str(x) for x in missing)}"
+                )
+                if call and call.truncated:
+                    errors.append(f"chunk{chunk_i}:truncated")
+
+    await _run_batches(primary, start_i=1, micro=False, phase="llm")
+
+    # Recover missing exercises one-by-one (provider ~3k ceiling)
+    missing_exs = [by_id[i] for i in sorted(allowed - saved_ids) if i in by_id]
+    if missing_exs:
+        set_week_plan_progress(phase="recover")
+        # Clear provisional missing/truncated warnings — recovery may finish them
+        errors = [
+            e
+            for e in errors
+            if not (
+                e.endswith(":truncated")
+                or ":missing_ex:" in e
+                or e.endswith(":llm_empty")
+                or e.endswith(":json_parse")
+                or e.endswith(":bad_schema")
+                or e.endswith(":no_sets_saved")
+            )
+        ]
+        micro_batches = [[ex] for ex in missing_exs]
+        await _run_batches(
+            micro_batches,
+            start_i=len(primary) + 1,
+            micro=True,
+            phase="recover",
+        )
+        # Second micro pass for stubborn leftovers
+        still = [by_id[i] for i in sorted(allowed - saved_ids) if i in by_id]
+        if still:
+            await _run_batches(
+                [[ex] for ex in still],
+                start_i=len(primary) + len(missing_exs) + 1,
+                micro=True,
+                phase="recover",
+            )
+
+    final_missing = sorted(allowed - saved_ids)
+    # Drop transient noise; keep soft_block + unresolved missing only
+    soft = [e for e in errors if ":soft_block:" in e]
+    errors = list(soft)
+    if final_missing:
+        errors.append(
+            f"chunk0:missing_ex:{','.join(str(x) for x in final_missing)}"
+        )
+
+    saved_total = len(saved_ids)
     full_raw = "\n\n---\n\n".join(raw_parts)
     if saved_total > 0:
         return {
@@ -955,6 +1593,15 @@ async def run_week_plan_batch(
         user_ids = [u.id for u in users]
 
     results: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    target_n = 0
+    # Prefer short_code for queue display; fall back to id
+    code_by_id: dict[int, str] = {}
+    async with SessionLocal() as session:
+        for uid in user_ids:
+            u = await session.get(User, uid)
+            if u:
+                code_by_id[uid] = u.short_code or str(uid)
     set_week_plan_progress(
         job="week_plan",
         total_athletes=len(user_ids),
@@ -965,9 +1612,16 @@ async def run_week_plan_batch(
         current_code=None,
         chunk=None,
         chunks_total=None,
+        chunk_exercises=None,
+        athlete_ex_total=None,
+        done_codes=[],
+        queue=[code_by_id.get(uid, str(uid)) for uid in user_ids],
         phase="athletes",
     )
-    for uid in user_ids:
+    for idx, uid in enumerate(user_ids):
+        remaining = [
+            code_by_id.get(x, str(x)) for x in user_ids[idx + 1 :]
+        ]
         async with SessionLocal() as session:
             user = await session.get(User, uid)
             if not user:
@@ -988,11 +1642,23 @@ async def run_week_plan_batch(
                     }
                 )
                 continue
+            if not exs:
+                skipped.append(user.short_code or str(uid))
+                set_week_plan_progress(
+                    total_athletes=len(user_ids) - len(skipped),
+                    queue=remaining,
+                    problems=history_problems({"skipped": skipped, "results": results}),
+                )
+                continue
+            target_n += len(exs)
             n_chunks = (len(exs) + EXERCISE_CHUNK - 1) // EXERCISE_CHUNK
             set_week_plan_progress(
                 current_code=user.short_code,
                 chunk=0,
                 chunks_total=n_chunks or None,
+                athlete_ex_total=len(exs),
+                chunk_exercises=None,
+                queue=remaining,
                 phase="athlete",
             )
             try:
@@ -1014,6 +1680,13 @@ async def run_week_plan_batch(
             ok_n = sum(1 for r in results if r.get("ok"))
             fail_n = sum(1 for r in results if not r.get("ok"))
             saved_n = sum(int(r.get("saved") or 0) for r in results)
+            done_codes = []
+            for r in results:
+                code = r.get("code") or r.get("user_id")
+                if r.get("ok"):
+                    done_codes.append(f"{code} +{r.get('saved') or 0}")
+                else:
+                    done_codes.append(f"{code} ✗")
             set_week_plan_progress(
                 done_athletes=len(results),
                 ok_athletes=ok_n,
@@ -1022,6 +1695,11 @@ async def run_week_plan_batch(
                 current_code=None,
                 chunk=None,
                 chunks_total=None,
+                chunk_exercises=None,
+                athlete_ex_total=None,
+                done_codes=done_codes,
+                queue=remaining,
+                problems=history_problems({"skipped": skipped, "results": results}),
             )
 
     ok_n = sum(1 for r in results if r.get("ok"))
@@ -1031,8 +1709,9 @@ async def run_week_plan_batch(
         "week_start": ws.isoformat(),
         "athletes": len(results),
         "ok_athletes": ok_n,
+        "skipped": skipped,
         "exercises_saved": saved_n,
-        "target_exercise_n": saved_n,
+        "target_exercise_n": target_n,
         "results": results,
     }
 
@@ -1049,19 +1728,21 @@ def format_batch_summary(report: dict[str, Any], *, max_preview: int = 800) -> s
         f"Атлетов: {report.get('ok_athletes', 0)}/{report.get('athletes', 0)} ок",
         f"Упражнений записано: {report.get('exercises_saved', 0)} "
         f"(целевых в шаблонах: {report.get('target_exercise_n', 0)})",
-        "",
-        "Полный raw — кнопками «📜 Превью» ниже (не обрезается).",
     ]
+    for code in report.get("skipped") or []:
+        lines.append(f"· {code}: пропущен — {athlete_error_label('no_exercises')}")
     for r in report.get("results") or []:
         code = r.get("code") or r.get("user_id")
         if r.get("ok"):
             warn = r.get("warnings")
-            extra = f" (warn: {', '.join(warn)})" if warn else ""
+            extra = (
+                f" (часть не вышла: {'; '.join(athlete_error_label(w) for w in warn)})"
+                if warn
+                else ""
+            )
             lines.append(f"· {code}: +{r.get('saved')} упр.{extra}")
         else:
-            lines.append(f"· {code}: FAIL ({r.get('error')})")
-            if r.get("raw_preview"):
-                lines.append("  → есть raw, раскрой превью")
+            lines.append(f"· {code}: ошибка — {athlete_error_label(r.get('error'))}")
     text = "\n".join(lines)
     if len(text) > 3500:
         text = text[:3490] + "…"
@@ -1115,7 +1796,7 @@ def preview_athlete_raw(store: dict[str, Any], user_id: int) -> tuple[str, str]:
     for a in store.get("athletes") or []:
         if int(a.get("user_id") or 0) == int(user_id):
             code = a.get("code") or str(user_id)
-            status = "OK" if a.get("ok") else f"FAIL ({a.get('error')})"
+            status = "OK" if a.get("ok") else f"ошибка — {athlete_error_label(a.get('error'))}"
             raw = a.get("raw") or "—"
             return f"{code} · {status}", str(raw)
     return str(user_id), "Нет сохранённого превью"
@@ -1178,7 +1859,7 @@ async def format_saved_plans_detail(
             rpe = s.get("rpe")
             rpe_s = f" @RPE{rpe}" if rpe else ""
             lines.append(f"  {s['n']}: {s['kg']:g}×{s['reps']}{rpe_s}")
-        advice = (plan.advice or "").strip()
+        advice = ui.sanitize_coach_user_text((plan.advice or "").strip())
         if advice:
             lines.append(f"  Совет: {advice}")
     return "\n".join(lines)
@@ -1258,6 +1939,7 @@ async def maybe_run_scheduled_week_plan(bot: Bot | None = None) -> None:
                         "ok_athletes": report.get("ok_athletes"),
                         "saved": report.get("exercises_saved"),
                         "target": report.get("target_exercise_n"),
+                        "problems": history_problems(report) or None,
                         "week_start": report.get("week_start"),
                         "error": report.get("error"),
                     },
@@ -1320,6 +2002,7 @@ async def force_week_plan(
                         "ok_athletes": report.get("ok_athletes"),
                         "saved": report.get("exercises_saved"),
                         "target": report.get("target_exercise_n"),
+                        "problems": history_problems(report) or None,
                         "week_start": report.get("week_start"),
                         "error": report.get("error"),
                     },
@@ -1332,57 +2015,21 @@ async def force_week_plan(
 
     summary = format_batch_summary(report)
 
-    week_raw = report.get("week_start")
-    try:
-        week_start = date.fromisoformat(str(week_raw)) if week_raw else target_week_start()
-    except ValueError:
-        week_start = target_week_start()
-
-    user_ids: list[int] | None = None
-    if only_user_id is not None:
-        user_ids = [only_user_id]
-    else:
-        user_ids = [
-            int(r["user_id"])
-            for r in (report.get("results") or [])
-            if r.get("user_id") is not None
-        ] or None
-
     async with SessionLocal() as session:
         await save_last_force_preview(session, report)
-        detail = await format_saved_plans_detail(
-            session, week_start=week_start, user_ids=user_ids
-        )
 
-    raw_bits: list[str] = []
-    for r in report.get("results") or []:
-        preview = r.get("raw_preview")
-        if not preview:
-            continue
-        code = r.get("code") or r.get("user_id")
-        tag = "OK" if r.get("ok") else "FAIL"
-        raw_bits.append(f"--- {code} [{tag}] raw ---\n{preview}")
-    raw_block = "\n\n".join(raw_bits[:5])
-
+    # Only a short summary into chat — no raw dump / full plan flood.
+    # Detail stays in DB; «📜 Превью» on demand; request logs in «Запросы ИИ».
     header = "🤫 Результат скрытого job: Прогноз недели"
     n = await send_admin_result_messages(
         bot,
         admin_telegram_id,
         f"{header}\n\n{summary}",
-        detail,
     )
-    if raw_block:
-        for chunk in _chunk_text(raw_block):
-            try:
-                await bot.send_message(admin_telegram_id, ui.pre(chunk))
-                n += 1
-            except Exception:
-                logger.exception("failed to DM week_plan raw chunk")
     panel = (
         f"{summary}\n\n"
-        f"Полный результат отправлен в личку ({n} сообщ.).\n"
-        "Кнопки «📜 Превью» — раскрыть raw без обрезки.\n"
-        "Сырой request/response — также в «Запросы ИИ» (kind=week_plan)."
+        f"Краткий итог отправлен в личку ({n} сообщ.).\n"
+        "Планы в БД; при необходимости — «📜 Превью» или «Запросы ИИ»."
     )
     if len(panel) > 3500:
         panel = panel[:3490] + "…"

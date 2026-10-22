@@ -6,6 +6,7 @@ from aiogram import Router
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import ErrorEvent
 
+from app.db.session import SessionLocal
 from app.services.telegram_safe import is_benign_telegram_error, safe_callback_answer
 
 router = Router(name="errors")
@@ -22,6 +23,15 @@ async def on_error(event: ErrorEvent) -> bool:
         return True
 
     logger.exception("Unhandled update error: %s", exc, exc_info=exc)
+
+    try:
+        from app.services.bot_errors import record_bot_error
+
+        async with SessionLocal() as session:
+            await record_bot_error(session, exc=exc, update=event.update)
+    except Exception:
+        logger.exception("bot_error persist failed")
+
     update = event.update
     try:
         if update.callback_query:

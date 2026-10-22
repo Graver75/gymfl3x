@@ -82,8 +82,6 @@ async def _coach_home_text(status: NnStatus, *, turns: int = 0) -> str:
 async def _user_and_turns(telegram_id: int, full_name: str):
     async with SessionLocal() as session:
         user = await get_or_create_user(session, telegram_id, full_name)
-        if not user.onboarding_done:
-            return None
         turns = await dialog_turn_count(session, user.id)
         return user, turns
 
@@ -97,10 +95,19 @@ async def coach_menu_msg(message: Message, state: FSMContext) -> None:
         message.from_user.id, message.from_user.full_name or "Athlete"
     )
     if got is None:
-        await message.answer("Сначала /start — нужно пройти онбординг.")
+        await message.answer("Не удалось открыть профиль.")
         return
     user, turns = got
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
+    if not user.onboarding_done and status == NnStatus.online:
+        await state.set_state(CoachSG.chatting)
+        await state.update_data(chat_last_ts=0)
+        await message.answer(
+            f"{ui.BTN_COACH_CHAT}\n"
+            "Напиши тренеру — он поможет познакомиться и собрать программу.",
+            reply_markup=coach_chat_kb(),
+        )
+        return
     await message.answer(
         await _coach_home_text(status, turns=turns),
         reply_markup=main_menu(user=user),
@@ -118,21 +125,19 @@ async def coach_menu_cb(callback: CallbackQuery, state: FSMContext) -> None:
         return
     from aiogram.exceptions import TelegramBadRequest
 
+    await callback.answer()
     await state.clear()
     got = await _user_and_turns(
         callback.from_user.id, callback.from_user.full_name or "Athlete"
     )
     turns = got[1] if got else 0
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     text = await _coach_home_text(status, turns=turns)
     kb = _menu_kb(online=status == NnStatus.online, turns=turns)
     try:
         await callback.message.edit_text(text, reply_markup=kb)
-        await callback.answer(f"Статус: {status_label(status)}")
     except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc):
-            await callback.answer(f"Статус: {status_label(status)} (без изменений)")
-        else:
+        if "message is not modified" not in str(exc):
             raise
 
 
@@ -140,7 +145,7 @@ async def coach_menu_cb(callback: CallbackQuery, state: FSMContext) -> None:
 async def coach_chat_enter(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
         return
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     if status != NnStatus.online:
         got = await _user_and_turns(
             callback.from_user.id, callback.from_user.full_name or "Athlete"
@@ -188,7 +193,7 @@ async def dispatch_coach_chat(
         await message.answer(f"Подожди ещё {wait} с перед следующим вопросом.")
         return False
 
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     if status != NnStatus.online:
         await message.answer(
             f"{format_nn_status_line(status)}\nЧат недоступен — нейросеть офлайн."
@@ -201,12 +206,16 @@ async def dispatch_coach_chat(
             message.from_user.id,
             message.from_user.full_name or "Athlete",
         )
-        if not user.onboarding_done:
-            await message.answer("Сначала /start — нужно пройти онбординг.")
-            if enter_chat_state:
-                await state.clear()
-            return False
         user_id = user.id
+        if not user.onboarding_done:
+            # Allow chat for AI onboarding; ensure solo crew exists
+            try:
+                from app.services.crew import ensure_solo_crew
+
+                await ensure_solo_crew(session, user)
+                await session.commit()
+            except Exception:
+                pass
 
     if enter_chat_state:
         await state.set_state(CoachSG.chatting)
@@ -223,7 +232,7 @@ async def dispatch_coach_chat(
     except Exception:
         recent_screen = []
 
-    waiting = await message.answer(f"{ui.ICO_NN} Думаю…")
+    waiting = await message.answer(f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · старт…")
     asyncio.create_task(
         run_coach_and_reply(
             bot=message.bot,
@@ -238,26 +247,30 @@ async def dispatch_coach_chat(
     return True
 
 
-@router.message(CoachSG.chatting, F.text)
+@router.message(
+    CoachSG.chatting,
+    F.text,
+    ~F.text.in_(
+        {
+            ui.BTN_WORKOUT,
+            ui.BTN_TODAY,
+            ui.BTN_HISTORY,
+            ui.BTN_PROGRAM,
+            ui.BTN_PROFILE,
+            ui.BTN_COACH,
+            ui.BTN_TENNIS,
+            ui.BTN_ADMIN,
+            ui.BTN_ADM_CHAT_MENU,
+            ui.BTN_SETTINGS,
+        }
+    ),
+)
 async def coach_chat_message(message: Message, state: FSMContext) -> None:
+    # Menu taps must not match here — otherwise they are swallowed and
+    # admin_home / workout / … never run (first «Админка» press looks dead).
     if message.from_user is None or not (message.text or "").strip():
         return
     text = message.text.strip()
-    if text in {
-        ui.BTN_WORKOUT,
-        ui.BTN_TODAY,
-        ui.BTN_HISTORY,
-        ui.BTN_PROGRAM,
-        ui.BTN_PROFILE,
-        ui.BTN_COACH,
-        ui.BTN_TENNIS,
-        ui.BTN_ADMIN,
-        ui.BTN_SETTINGS,
-    }:
-        # ClearStateOnMenu already cleared FSM; ignore here if somehow still set
-        await state.clear()
-        return
-
     await dispatch_coach_chat(message, state, text, enter_chat_state=False)
 
 
@@ -304,7 +317,7 @@ async def coach_clear_ok(callback: CallbackQuery) -> None:
             callback.from_user.full_name or "Athlete",
         )
         deleted = await clear_dialog(session, user.id)
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     await callback.message.edit_text(
         f"Диалог очищен ({deleted} реплик).\n\n"
         + await _coach_home_text(status, turns=0),
@@ -322,7 +335,7 @@ async def _start_kind(callback: CallbackQuery, kind: str) -> None:
             show_alert=True,
         )
         return
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     if status != NnStatus.online:
         got = await _user_and_turns(
             callback.from_user.id, callback.from_user.full_name or "Athlete"
@@ -450,7 +463,7 @@ async def coach_exercise(callback: CallbackQuery) -> None:
         await callback.answer("Некорректное упражнение")
         return
 
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     if status != NnStatus.online:
         got = await _user_and_turns(
             callback.from_user.id, callback.from_user.full_name or "Athlete"

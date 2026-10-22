@@ -20,6 +20,7 @@ from app.filters import PrivateChat
 from app.keyboards import (
     admin_menu_kb,
     admin_proposal_detail_kb,
+    admin_proposal_force_confirm_kb,
     admin_proposals_kb,
     program_advice_kb,
     proposal_cancel_kb,
@@ -49,6 +50,7 @@ from app.services.program_proposal import (
     diff_is_empty,
     dump_draft,
     fallback_blurb,
+    force_close_proposal,
     open_proposal,
     parse_draft,
     parse_targets,
@@ -108,12 +110,14 @@ def _voters(raw: str | None) -> list[dict]:
 
 
 def roster_html(voters: list[dict], votes: dict[int, str]) -> str:
-    yes, no, waiting = [], [], []
+    yes, stale_yes, no, waiting = [], [], [], []
     for voter in voters:
         name = ui.esc(voter["name"])
         choice = votes.get(int(voter["id"]))
         if choice == "yes":
             yes.append(name)
+        elif choice == "yes_stale":
+            stale_yes.append(name)
         elif choice == "no":
             no.append(name)
         else:
@@ -122,11 +126,32 @@ def roster_html(voters: list[dict], votes: dict[int, str]) -> str:
     def fmt(items: list[str]) -> str:
         return ", ".join(items) if items else "—"
 
-    return (
-        f"✅ Да: {fmt(yes)}\n"
-        f"❌ Нет: {fmt(no)}\n"
-        f"⏳ Ещё не нажали: {fmt(waiting)}"
+    lines = [
+        f"<b>Голоса</b>",
+        f"✅ Да — {fmt(yes)}",
+    ]
+    if stale_yes:
+        lines.append(f"🔁 Да (прошлая версия) — {fmt(stale_yes)}")
+    lines.extend(
+        [
+            f"❌ Нет — {fmt(no)}",
+            f"⏳ Ждут — {fmt(waiting)}",
+        ]
     )
+    return "\n".join(lines)
+
+
+def _vote_is_cast(choice: str | None) -> bool:
+    """Confirmed yes/no count; yes_stale still needs reconfirm."""
+    return choice in {"yes", "no"}
+
+
+def _votes_unanimous_yes(voters: list[dict], votes: dict[int, str]) -> bool:
+    return bool(voters) and all(votes.get(int(v["id"])) == "yes" for v in voters)
+
+
+def _votes_all_cast(voters: list[dict], votes: dict[int, str]) -> bool:
+    return bool(voters) and all(_vote_is_cast(votes.get(int(v["id"]))) for v in voters)
 
 
 def render_post(blurb: str, voters: list[dict], votes: dict[int, str], footer: str | None = None) -> str:
@@ -631,7 +656,7 @@ async def prop_exercise(callback: CallbackQuery, state: FSMContext) -> None:
 def _add_pool_text() -> str:
     return (
         f"➕ {ui.b('Добавить упражнение')}\n\n"
-        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.\n"
         "<i>В черновик шаблона · живая программа не меняется.</i>"
     )
 
@@ -641,7 +666,9 @@ def _add_pool_kb(pid: int, ti: int) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [btn(ui.BTN_REPLACE_POOL, f"prop:pool:{pid}:{ti}")],
+            [btn(ui.BTN_EX_SEARCH, "xs:start")],
+            [btn(ui.BTN_POOL_MINE, f"prop:pool:{pid}:{ti}:m")],
+            [btn(ui.BTN_POOL_ARCHIVE, f"prop:pool:{pid}:{ti}:a")],
             [ok(ui.BTN_REPLACE_NEW, f"prop:own:{pid}:{ti}")],
             [cta(ui.BTN_REPLACE_PHOTO, f"prop:ph:{pid}:{ti}")],
             [btn(ui.BTN_BACK, f"prop:t:{pid}:{ti}")],
@@ -649,9 +676,19 @@ def _add_pool_kb(pid: int, ti: int) -> InlineKeyboardMarkup:
     )
 
 
-def _pool_list_kb(pid: int, ti: int, candidates: list, page: int) -> InlineKeyboardMarkup:
+def _pool_scope(raw: str | None) -> str:
+    key = (raw or "archive").strip().lower()
+    if key in {"m", "mine", "my", "moi"}:
+        return "mine"
+    return "archive"
+
+
+def _pool_list_kb(
+    pid: int, ti: int, candidates: list, page: int, *, scope: str = "archive"
+) -> InlineKeyboardMarkup:
     from app.services.exercise_replace import candidate_button_label
 
+    scope_key = "m" if scope == "mine" else "a"
     page_size = 8
     start = page * page_size
     chunk = candidates[start : start + page_size]
@@ -667,33 +704,46 @@ def _pool_list_kb(pid: int, ti: int, candidates: list, page: int) -> InlineKeybo
     pages = max(1, (len(candidates) + page_size - 1) // page_size) if candidates else 1
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text=ui.ICO_PREV, callback_data=f"prop:pp:{pid}:{ti}:{page - 1}"))
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_PREV,
+                callback_data=f"prop:pp:{pid}:{ti}:{scope_key}:{page - 1}",
+            )
+        )
     if pages > 1:
         nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text=ui.ICO_NEXT, callback_data=f"prop:pp:{pid}:{ti}:{page + 1}"))
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_NEXT,
+                callback_data=f"prop:pp:{pid}:{ti}:{scope_key}:{page + 1}",
+            )
+        )
     if nav:
         rows.append(nav)
     if not chunk:
-        rows.append([InlineKeyboardButton(text="Пусто", callback_data="adm:noop")])
+        empty = (
+            ui.BTN_EX_SEARCH_EMPTY_MINE if scope == "mine" else ui.BTN_EX_SEARCH_EMPTY_ARCH
+        )
+        rows.append([InlineKeyboardButton(text=empty, callback_data="adm:noop")])
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data=f"prop:ne:{pid}:{ti}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _draft_pool(session, user, draft: dict, ti: int):
+async def _draft_pool(session, user, draft: dict, ti: int, *, scope: str = "archive"):
     from app.data.muscle_groups import parse_muscle_groups
-    from app.services.archive import list_archive_visible, name_key
+    from app.services.archive import list_pool, name_key
     from app.services.exercise_replace import ReplaceCandidate, muscle_diff
 
     exclude = {
         name_key(ex.get("name") or "")
         for ex in (draft["templates"][ti].get("exercises") or [])
     }
-    items = await list_archive_visible(
+    items = await list_pool(
         session,
         viewer_user_id=user.id,
         crew_id=user.active_crew_id,
-        prefer_personal=True,
+        scope=scope,
     )
     candidates = []
     for item in items:
@@ -720,9 +770,12 @@ async def _draft_pool(session, user, draft: dict, ti: int):
     return candidates
 
 
-async def _open_draft_pool(callback: CallbackQuery, pid: int, ti: int, page: int) -> None:
+async def _open_draft_pool(
+    callback: CallbackQuery, pid: int, ti: int, page: int, *, scope: str = "archive"
+) -> None:
     if callback.message is None or callback.from_user is None:
         return
+    scope_key = _pool_scope(scope)
     async with SessionLocal() as session:
         from app.services.crew import fix_active_crew
 
@@ -738,18 +791,73 @@ async def _open_draft_pool(callback: CallbackQuery, pid: int, ti: int, page: int
         if not (0 <= ti < len(draft["templates"])):
             await callback.answer("Нет шаблона", show_alert=True)
             return
-        candidates = await _draft_pool(session, user, draft, ti)
+        candidates = await _draft_pool(session, user, draft, ti, scope=scope_key)
         title_name = draft["templates"][ti].get("name") or "шаблон"
+    scope_label = "Мои упражнения" if scope_key == "mine" else "Архив"
     title = (
-        f"📚 {ui.b('Мои и архив')}\n"
+        f"📚 {ui.b(scope_label)}\n"
         f"<i>в черновик «{ui.esc(title_name)}» · живая программа не меняется</i>"
     )
     await safe_edit_text(
         callback.message,
         title,
-        reply_markup=_pool_list_kb(pid, ti, candidates, page),
+        reply_markup=_pool_list_kb(pid, ti, candidates, page, scope=scope_key),
     )
     await callback.answer()
+
+
+async def apply_archive_to_proposal(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    pid: int,
+    ti: int,
+    arch_id: int,
+) -> bool:
+    """Add archive item into proposal draft template. Returns True on success."""
+    if callback.message is None or callback.from_user is None:
+        return False
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        row, err = await _author_draft(session, pid, user.id)
+        if err or row is None:
+            await callback.answer(err or "Нет черновика", show_alert=True)
+            return False
+        item = await session.get(ExerciseArchive, arch_id)
+        if item is None:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return False
+        draft = parse_draft(row.draft_json)
+        msg = add_exercise(
+            draft,
+            ti,
+            item.name,
+            int(item.target_sets or 3),
+            int(item.target_reps_min or 8),
+            int(item.target_reps_max or 12),
+            float(item.weight_step or 2.5),
+            machine_name=getattr(item, "machine_name", None),
+            muscle_groups=getattr(item, "muscle_groups", None),
+            superset_pair_key=getattr(item, "superset_pair_key", None),
+            bodyweight=bool(getattr(item, "bodyweight", False)),
+        )
+        if msg:
+            await callback.answer(msg, show_alert=True)
+            return False
+        row.draft_json = dump_draft(draft)
+        await session.commit()
+        text = render_template(draft, ti)
+        added = item.name
+        names = [
+            str(ex.get("name") or "упр.")
+            for ex in draft["templates"][ti].get("exercises") or []
+        ]
+    await state.clear()
+    await safe_edit_text(callback.message, text, reply_markup=proposal_template_kb(pid, ti, names))
+    await callback.answer(f"В черновик: {added}")
+    return True
 
 
 @priv.callback_query(F.data.regexp(r"^prop:ne:\d+:\d+$"))
@@ -796,23 +904,35 @@ async def prop_own_ex(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@priv.callback_query(F.data.regexp(r"^prop:pool:\d+:\d+$"))
+@priv.callback_query(F.data.regexp(r"^prop:pool:\d+:\d+(?::[ma])?$"))
 async def prop_pool(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None:
         return
     parts = callback.data.split(":")
-    pid, ti = int(parts[-2]), int(parts[-1])
-    await state.clear()
-    await _open_draft_pool(callback, pid, ti, page=0)
+    # prop:pool:pid:ti or prop:pool:pid:ti:m|a
+    if len(parts) >= 5 and parts[-1] in {"m", "a"}:
+        scope = _pool_scope(parts[-1])
+        pid, ti = int(parts[-3]), int(parts[-2])
+    else:
+        scope = "archive"
+        pid, ti = int(parts[-2]), int(parts[-1])
+    await state.update_data(proposal_id=pid, ti=ti, mode="add")
+    await _open_draft_pool(callback, pid, ti, page=0, scope=scope)
 
 
-@priv.callback_query(F.data.regexp(r"^prop:pp:\d+:\d+:\d+$"))
+@priv.callback_query(F.data.regexp(r"^prop:pp:\d+:\d+(?::[ma])?:\d+$"))
 async def prop_pool_page(callback: CallbackQuery) -> None:
     if callback.data is None:
         return
     parts = callback.data.split(":")
-    pid, ti, page = int(parts[-3]), int(parts[-2]), int(parts[-1])
-    await _open_draft_pool(callback, pid, ti, page=page)
+    # prop:pp:pid:ti:page or prop:pp:pid:ti:scope:page
+    if len(parts) >= 6 and parts[-2] in {"m", "a"}:
+        scope = _pool_scope(parts[-2])
+        pid, ti, page = int(parts[-4]), int(parts[-3]), int(parts[-1])
+    else:
+        scope = "archive"
+        pid, ti, page = int(parts[-3]), int(parts[-2]), int(parts[-1])
+    await _open_draft_pool(callback, pid, ti, page=page, scope=scope)
 
 
 @priv.callback_query(F.data.regexp(r"^prop:pk:\d+:\d+:\d+$"))
@@ -821,43 +941,9 @@ async def prop_pick_archive(callback: CallbackQuery, state: FSMContext) -> None:
         return
     parts = callback.data.split(":")
     pid, ti, arch_id = int(parts[-3]), int(parts[-2]), int(parts[-1])
-    async with SessionLocal() as session:
-        user = await get_or_create_user(
-            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
-        )
-        row, err = await _author_draft(session, pid, user.id)
-        if err or row is None:
-            await callback.answer(err or "Нет черновика", show_alert=True)
-            return
-        item = await session.get(ExerciseArchive, arch_id)
-        if item is None:
-            await callback.answer("Нет в архиве", show_alert=True)
-            return
-        draft = parse_draft(row.draft_json)
-        msg = add_exercise(
-            draft,
-            ti,
-            item.name,
-            int(item.target_sets or 3),
-            int(item.target_reps_min or 8),
-            int(item.target_reps_max or 12),
-            float(item.weight_step or 2.5),
-            machine_name=getattr(item, "machine_name", None),
-            muscle_groups=getattr(item, "muscle_groups", None),
-            superset_pair_key=getattr(item, "superset_pair_key", None),
-            bodyweight=bool(getattr(item, "bodyweight", False)),
-        )
-        if msg:
-            await callback.answer(msg, show_alert=True)
-            return
-        row.draft_json = dump_draft(draft)
-        await session.commit()
-        text = render_template(draft, ti)
-        added = item.name
-        names = [str(ex.get("name") or "упр.") for ex in draft["templates"][ti].get("exercises") or []]
-    await state.clear()
-    await safe_edit_text(callback.message, text, reply_markup=proposal_template_kb(pid, ti, names))
-    await callback.answer(f"В черновик: {added}")
+    await apply_archive_to_proposal(
+        callback, state, pid=pid, ti=ti, arch_id=arch_id
+    )
 
 
 @priv.callback_query(F.data.regexp(r"^prop:ph:\d+:\d+$"))
@@ -892,7 +978,7 @@ async def prop_photo_receive(message: Message, state: FSMContext) -> None:
     """Recognize, then the same match list / machine card as a workout photo."""
     from io import BytesIO
 
-    from app.services.machine_card import recognize_machine_photo
+    from app.services.machine_card import pick_ai_photo, recognize_machine_photo
 
     if message.from_user is None or not message.photo:
         return
@@ -904,7 +990,7 @@ async def prop_photo_receive(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
     buf = BytesIO()
-    await message.bot.download(message.photo[-1], destination=buf)
+    await message.bot.download(pick_ai_photo(message.photo), destination=buf)
     image_bytes = buf.getvalue()
     if not image_bytes:
         await message.answer("Не удалось скачать фото. Пришли ещё раз.")
@@ -1906,7 +1992,36 @@ async def prop_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
             if diff_is_empty(diff):
                 await callback.answer("Черновик совпал с живой программой", show_alert=True)
                 return
+            from app.services.program_vote import is_program_vote_enabled
+
+            vote_on = await is_program_vote_enabled(session)
             chat = await active_group_for_crew(session, row.crew_id)
+            row.diff_json = json.dumps(diff, ensure_ascii=False)
+            if not vote_on:
+                # Voting off → apply immediately, optionally notify group
+                await apply_draft(session, row, user.id)
+                row.status = "accepted"
+                touch(row)
+                await session.commit()
+                if chat is not None:
+                    try:
+                        who = ui.esc(user.display_name or f"#{user.id}")
+                        await bot.send_message(
+                            int(chat.chat_id),
+                            f"{ui.ICO_DONE} <b>Программа обновлена</b> ({who})\n\n"
+                            f"{ui.esc((blurb or '')[:1500])}",
+                            parse_mode="HTML",
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "proposal direct notify failed: %s", type(exc).__name__
+                        )
+                await safe_edit_text(
+                    callback.message,
+                    "Голосование выкл. — программа применена сразу.",
+                    reply_markup=program_advice_kb(),
+                )
+                return
             if chat is None:
                 await callback.answer("Нет активного чата тусовки", show_alert=True)
                 return
@@ -1920,10 +2035,11 @@ async def prop_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
                 await callback.answer("В тусовке некому голосовать", show_alert=True)
                 return
             chat_id = chat.chat_id
-            row.diff_json = json.dumps(diff, ensure_ascii=False)
             post = render_post(blurb, voters, {})
         try:
-            sent = await bot.send_message(chat_id, post, reply_markup=proposal_vote_kb(pid))
+            sent = await bot.send_message(
+                chat_id, post, reply_markup=proposal_vote_kb(pid), parse_mode="HTML"
+            )
         except Exception as exc:
             logger.warning("proposal group send failed: %s", type(exc).__name__)
             await callback.message.answer("Не смог написать в чат тусовки. Черновик на месте.")
@@ -1953,7 +2069,14 @@ async def prop_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
 
 
 def _vote_map(rows: list[ProgramProposalVote]) -> dict[int, str]:
-    return {int(row.user_id): row.vote for row in rows}
+    out: dict[int, str] = {}
+    for row in rows:
+        vote = str(row.vote)
+        if vote == "yes" and bool(getattr(row, "stale", False)):
+            out[int(row.user_id)] = "yes_stale"
+        else:
+            out[int(row.user_id)] = vote
+    return out
 
 
 async def _refresh_vote_message(bot: Bot, proposal: ProgramProposal, votes: dict[int, str], footer: str | None) -> None:
@@ -1972,6 +2095,7 @@ async def _refresh_vote_message(bot: Bot, proposal: ProgramProposal, votes: dict
             chat_id=proposal.group_chat_id,
             message_id=proposal.group_message_id,
             reply_markup=markup,
+            parse_mode="HTML",
         )
     except TelegramBadRequest as exc:
         if not is_benign_telegram_error(exc):
@@ -2015,9 +2139,14 @@ async def prop_vote(callback: CallbackQuery, bot: Bot) -> None:
             )
         ).scalar_one_or_none()
         if existing is None:
-            session.add(ProgramProposalVote(proposal_id=pid, user_id=user.id, vote=choice))
+            session.add(
+                ProgramProposalVote(
+                    proposal_id=pid, user_id=user.id, vote=choice, stale=False
+                )
+            )
         else:
             existing.vote = choice
+            existing.stale = False
         await session.commit()
         vote_rows = (
             await session.execute(
@@ -2025,7 +2154,7 @@ async def prop_vote(callback: CallbackQuery, bot: Bot) -> None:
             )
         ).scalars().all()
         votes = _vote_map(list(vote_rows))
-        complete = bool(voters) and all(v["id"] in votes for v in voters)
+        complete = _votes_all_cast(voters, votes)
     await callback.answer("Голос учтён")
     if not complete:
         async with SessionLocal() as session:
@@ -2064,11 +2193,11 @@ async def prop_vote(callback: CallbackQuery, bot: Bot) -> None:
                 ).scalars().all()
                 final_votes = _vote_map(list(vote_rows))
                 voters = _voters(proposal.voter_ids_json)
-                complete_now = bool(voters) and all(v["id"] in final_votes for v in voters)
+                complete_now = _votes_all_cast(voters, final_votes)
                 if not complete_now:
                     proposal.status = "voting"
                     final_status = "voting"
-                elif all(final_votes.get(v["id"]) == "yes" for v in voters):
+                elif _votes_unanimous_yes(voters, final_votes):
                     await apply_draft(session, proposal, proposal.author_user_id)
                     proposal.status = "accepted"
                     proposal.closed_at = datetime.now(timezone.utc)
@@ -2125,10 +2254,43 @@ def _counts(status: str, voters: list[dict], votes: dict[int, str]) -> tuple[int
     return yes, no, pending
 
 
+@priv.callback_query(F.data == "adm:proposals:vote")
+async def adm_proposals_vote_toggle(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    from app.services.program_vote import (
+        is_program_vote_enabled,
+        set_program_vote_enabled,
+    )
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Admin"
+        )
+        if not can_open_admin(user):
+            await callback.answer("Нет доступа", show_alert=True)
+            return
+        on = await is_program_vote_enabled(session)
+        await set_program_vote_enabled(session, not on)
+        await session.commit()
+    await callback.answer(
+        "Голосования " + ("выкл" if on else "вкл"),
+        show_alert=False,
+    )
+    # Reuse list renderer
+    callback.data = "adm:proposals"
+    await adm_proposals(callback)
+
+
 @priv.callback_query(F.data.regexp(r"^adm:proposals(?::\d+)?$"))
 async def adm_proposals(callback: CallbackQuery) -> None:
     if callback.from_user is None or callback.message is None or callback.data is None:
         return
+    # Don't match adm:proposals:vote (handled above)
+    if callback.data == "adm:proposals:vote":
+        return
+    from app.services.program_vote import is_program_vote_enabled
+
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Admin"
@@ -2139,6 +2301,7 @@ async def adm_proposals(callback: CallbackQuery) -> None:
         parts = callback.data.split(":")
         offset = int(parts[2]) if len(parts) > 2 else 0
         page = 8
+        vote_on = await is_program_vote_enabled(session)
         rows = (
             await session.execute(
                 select(ProgramProposal)
@@ -2154,7 +2317,12 @@ async def adm_proposals(callback: CallbackQuery) -> None:
         ).scalars().all()
     has_next = len(rows) > page
     rows = rows[:page]
-    lines = [f"{ui.b(ui.BTN_ADM_PROPOSALS)}", "<i>Время — МСК.</i>", ""]
+    mode = (
+        "🗳 Голосования <b>вкл</b> — Apply уходит в чат тусовки."
+        if vote_on
+        else "⚡️ Голосования <b>выкл</b> — Apply сразу меняет программу."
+    )
+    lines = [f"{ui.b(ui.BTN_ADM_PROPOSALS)}", mode, "<i>Время — МСК.</i>", ""]
     buttons: list[tuple[int, str]] = []
     if not rows:
         lines.append("Пока пусто.")
@@ -2176,7 +2344,9 @@ async def adm_proposals(callback: CallbackQuery) -> None:
     await safe_edit_text(
         callback.message,
         _clip("\n".join(lines).rstrip()),
-        reply_markup=admin_proposals_kb(buttons, offset=offset, has_next=has_next),
+        reply_markup=admin_proposals_kb(
+            buttons, offset=offset, has_next=has_next, vote_enabled=vote_on
+        ),
     )
     await callback.answer()
 
@@ -2252,5 +2422,142 @@ async def adm_proposal_one(callback: CallbackQuery) -> None:
                 ]
             )
         )
-    await safe_edit_text(callback.message, text, reply_markup=admin_proposal_detail_kb())
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_proposal_detail_kb(row.id, status=row.status),
+    )
     await callback.answer()
+
+
+async def _admin_load_voting_proposal(
+    session, pid: int
+) -> ProgramProposal | None:
+    return (
+        await session.execute(
+            select(ProgramProposal)
+            .where(ProgramProposal.id == pid)
+            .options(
+                selectinload(ProgramProposal.crew),
+                selectinload(ProgramProposal.votes),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+@priv.callback_query(F.data.regexp(r"^adm:prop:forceyes:\d+$"))
+async def adm_prop_force_yes_ask(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    pid = int(callback.data.rsplit(":", 1)[-1])
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Admin"
+        )
+        if not can_open_admin(user):
+            await callback.answer("Нет доступа", show_alert=True)
+            return
+        row = await _admin_load_voting_proposal(session, pid)
+        if row is None or row.status != "voting":
+            await callback.answer("Голосование не активно", show_alert=True)
+            return
+        crew = row.crew.name if row.crew else "тусовка"
+    await safe_edit_text(
+        callback.message,
+        (
+            f"{ui.b(f'Форс-принятие #{pid}')}\n"
+            f"Тусовка: {ui.esc(crew)}\n\n"
+            "Применить программу <b>сейчас</b>, даже если кто-то ещё не голосовал?\n"
+            "В чат уйдёт пометка, что принял админ."
+        ),
+        reply_markup=admin_proposal_force_confirm_kb(pid, accept=True),
+    )
+    await callback.answer()
+
+
+@priv.callback_query(F.data.regexp(r"^adm:prop:forceno:\d+$"))
+async def adm_prop_force_no_ask(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    pid = int(callback.data.rsplit(":", 1)[-1])
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Admin"
+        )
+        if not can_open_admin(user):
+            await callback.answer("Нет доступа", show_alert=True)
+            return
+        row = await _admin_load_voting_proposal(session, pid)
+        if row is None or row.status != "voting":
+            await callback.answer("Голосование не активно", show_alert=True)
+            return
+        crew = row.crew.name if row.crew else "тусовка"
+    await safe_edit_text(
+        callback.message,
+        (
+            f"{ui.b(f'Форс-отклонение #{pid}')}\n"
+            f"Тусовка: {ui.esc(crew)}\n\n"
+            "Закрыть голосование <b>без</b> применения программы?\n"
+            "В чат уйдёт пометка, что отклонил админ."
+        ),
+        reply_markup=admin_proposal_force_confirm_kb(pid, accept=False),
+    )
+    await callback.answer()
+
+
+@priv.callback_query(F.data.regexp(r"^adm:prop:forceyesok:\d+$"))
+@priv.callback_query(F.data.regexp(r"^adm:prop:forcenook:\d+$"))
+async def adm_prop_force_do(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    parts = callback.data.split(":")
+    # adm:prop:forceyesok:12  /  adm:prop:forcenook:12
+    action = parts[2]
+    pid = int(parts[3])
+    accept = action == "forceyesok"
+
+    footer: str | None = None
+    final_votes: dict[int, str] = {}
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Admin"
+        )
+        if not can_open_admin(user):
+            await callback.answer("Нет доступа", show_alert=True)
+            return
+        try:
+            await callback.answer("Применяю…" if accept else "Закрываю…")
+        except Exception:
+            pass
+        async with session.begin():
+            result = await force_close_proposal(
+                session,
+                pid,
+                accept=accept,
+                actor_user_id=int(user.id),
+                admin_label=user.display_name or "админ",
+            )
+            if not result.get("ok"):
+                await safe_edit_text(
+                    callback.message,
+                    result.get("error") or "Голосование уже закрыто или не найдено.",
+                    reply_markup=admin_proposal_detail_kb(pid),
+                )
+                return
+            footer = result.get("footer")
+            final_votes = dict(result.get("votes") or {})
+        proposal_fresh = await session.get(ProgramProposal, pid)
+
+    if proposal_fresh is not None and footer:
+        await _refresh_vote_message(bot, proposal_fresh, final_votes, footer)
+
+    done = (
+        f"{ui.ICO_DONE} Предложение #{pid} принято и применено."
+        if accept
+        else f"{ui.ICO_DONE} Предложение #{pid} отклонено без применения."
+    )
+    await safe_edit_text(
+        callback.message,
+        done,
+        reply_markup=admin_proposal_detail_kb(pid, status="accepted" if accept else "rejected"),
+    )

@@ -68,7 +68,7 @@ async def _require_user(message_or_cb_user) -> object | None:
         return user
 
 
-async def _crew_id(user) -> int | None:
+def _crew_id(user) -> int | None:
     return getattr(user, "active_crew_id", None)
 
 
@@ -90,7 +90,9 @@ async def _render_home(
 async def tennis_menu(message: Message, state: FSMContext) -> None:
     user = await _require_user(message.from_user)
     if not user:
-        await message.answer("Сначала /start — нужно пройти онбординг.")
+        await message.answer(
+            "Сначала познакомься с тренером — просто напиши мне."
+        )
         return
     await state.clear()
     await _render_home(message, edit=False, crew_id=_crew_id(user))

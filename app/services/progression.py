@@ -18,6 +18,7 @@ PHASE_LABELS = {
 
 
 def phase_from_experience(months: int) -> TrainingPhase:
+    """Honeymoon ≈ first 6 months — weights climb fast, then slow down."""
     if months < 6:
         return TrainingPhase.honeymoon
     if months <= 18:
@@ -82,15 +83,15 @@ def format_block(reps: int, weight: float, sets_count: int) -> str:
         if reps <= 0:
             return f"отказ×{sets_count}"
         return f"{reps}×{sets_count}"
-    return f"{reps}×{weight:g}×{sets_count}"
+    return f"{weight:g}×{reps}×{sets_count}"
 
 
 def format_segment(reps: int, weight: float) -> str:
     if reps <= 0:
-        return f"отказ×{weight:g}" if weight > 0 else "отказ"
+        return f"{weight:g}×отказ" if weight > 0 else "отказ"
     if weight <= 0:
         return f"{reps}"
-    return f"{reps}×{weight:g}"
+    return f"{weight:g}×{reps}"
 
 
 def format_logged_parts(parts: list[dict]) -> str:

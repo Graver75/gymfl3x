@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -130,6 +132,50 @@ async def hist_home_cb(callback: CallbackQuery, state: FSMContext) -> None:
         reply_markup=history_home_kb(is_admin=user.is_admin, viewing_other=False),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "hist:xlsx")
+async def hist_export_xlsx(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    viewer = await _viewer(callback)
+    if not viewer:
+        await callback.answer("Сначала /start", show_alert=True)
+        return
+    target_id, label, viewing_other = await _target_context(state, viewer)
+    from app.db.models import User
+    from app.services.excel_export import export_user_history_xlsx, send_excel_document
+
+    async with SessionLocal() as session:
+        target = await session.get(User, int(target_id))
+        if target is None:
+            await callback.answer("Юзер не найден", show_alert=True)
+            return
+        try:
+            data, fname, n_sessions, n_sets = await export_user_history_xlsx(session, target)
+        except ValueError as e:
+            await callback.answer(str(e)[:180], show_alert=True)
+            return
+        except Exception:
+            logging.getLogger("gymflex.history").exception("history xlsx build failed")
+            await callback.answer("Не удалось собрать Excel", show_alert=True)
+            return
+    who = label if viewing_other else "тебя"
+    try:
+        await send_excel_document(
+            callback.bot,
+            callback.message.chat.id,
+            data=data,
+            filename=fname,
+            caption=(
+                f"📊 История ({who}): {n_sessions} тренировок, {n_sets} подходов\n"
+                "Листы: Сводка · Прогресс · Посещаемость · Мышцы · Тренировки · Подходы"
+            ),
+        )
+    except Exception:
+        await callback.answer("Не удалось отправить файл", show_alert=True)
+        return
+    await callback.answer("Готово")
 
 
 @router.callback_query(F.data == "hist:uhome")

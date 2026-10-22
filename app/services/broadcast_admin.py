@@ -214,6 +214,8 @@ async def force_broadcast(
                 return f"Отправлено (без ИИ, нет шаблона): → {target_label}"
             from app.services.ai_digests import (
                 build_session_group_payload,
+                pop_set_refs,
+                render_set_refs,
                 wants_session_group,
             )
 
@@ -242,6 +244,7 @@ async def force_broadcast(
                         athletes=athletes,
                         fact_recap=text,
                     )
+                    refs = pop_set_refs(payload)
                     ai_block = await request_coach(
                         kind="session_group",
                         athlete=payload,
@@ -250,9 +253,11 @@ async def force_broadcast(
                         user_id=None,
                         user_label="force",
                     )
+                    if ai_block:
+                        ai_block = render_set_refs(ai_block, refs)
             out = text
             if ai_block:
-                safe_ai = ui.coach_html(ai_block.strip())
+                safe_ai = ui.coach_pretty_html(ai_block.strip())
                 await bot.send_message(target_chat_id, text)
                 from app.services.telegram_safe import chunk_telegram_text
 

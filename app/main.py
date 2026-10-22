@@ -7,6 +7,7 @@ import sys
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -19,8 +20,10 @@ from app.middlewares import (
     ChatTailInboundMiddleware,
     ChatTailOutboundMiddleware,
     ClearStateOnMenuMiddleware,
+    CrewAutoSyncMiddleware,
     EnsureCallbackAnsweredMiddleware,
 )
+from app.middlewares.net_retry import NetRetryMiddleware
 from app.services.archive import backfill_archive
 from app.services.reminders import (
     send_evening_recaps,
@@ -69,9 +72,26 @@ async def main() -> None:
         from app.services.coach_prompts import ensure_prompt_seeds
 
         await ensure_prompt_seeds(session)
-        from app.services.llm_providers import reload_tokenn_api_key_cache
+        from app.services.personas import (
+            ensure_persona_seeds,
+            migrate_legacy_bender_override,
+        )
+
+        await ensure_persona_seeds(session)
+        await migrate_legacy_bender_override(session)
+        from app.services.personas import migrate_group_persona_to_crews
+
+        await migrate_group_persona_to_crews(session)
+        from app.services.ai_quota import ensure_quota_settings
+
+        await ensure_quota_settings(session)
+        from app.services.llm_providers import (
+            reload_tokenn_api_key_cache,
+            reload_tokenn_opts_cache,
+        )
 
         await reload_tokenn_api_key_cache(session)
+        await reload_tokenn_opts_cache(session)
         from app.services.archive import sync_machines_from_archive
 
         synced_m = await sync_machines_from_archive(session)
@@ -106,17 +126,28 @@ async def main() -> None:
         bw_n = await seed_bodyweight_flags(session)
         if bw_n:
             logger.info("Bodyweight flag seed: ~%s rows", bw_n)
+        from app.services.hammer_shoulder_migrate import migrate_hammer_shoulder_merge
+
+        hammer = await migrate_hammer_shoulder_merge(session)
+        if not hammer.get("skipped"):
+            logger.info("Hammer shoulder merge: %s", hammer)
 
     bot = Bot(
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     bot.session.middleware(ChatTailOutboundMiddleware())
+    bot.session.middleware(NetRetryMiddleware())
     storage = _build_fsm_storage(settings)
     dp = Dispatcher(storage=storage)
-    dp.message.middleware(ClearStateOnMenuMiddleware())
+    # Outer: clear FSM *before* handler filters, otherwise state-bound chat
+    # handlers swallow «Админка» / menu taps (first press no-op, second works).
+    dp.message.outer_middleware(ClearStateOnMenuMiddleware())
     dp.message.middleware(ChatTailInboundMiddleware())
-    dp.callback_query.middleware(EnsureCallbackAnsweredMiddleware())
+    # Outer: also wraps unmatched callbacks so stale FSM buttons get answered.
+    dp.callback_query.outer_middleware(EnsureCallbackAnsweredMiddleware())
+    dp.message.outer_middleware(CrewAutoSyncMiddleware())
+    dp.callback_query.outer_middleware(CrewAutoSyncMiddleware())
     dp.include_router(setup_routers())
 
     scheduler = AsyncIOScheduler(timezone=settings.timezone)
@@ -146,6 +177,19 @@ async def main() -> None:
         minute=5,
         args=[bot, settings],
         id="evening_recap",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+
+    from app.services.agent.vote_ping import ping_stale_votes
+
+    scheduler.add_job(
+        ping_stale_votes,
+        "cron",
+        minute=25,
+        args=[bot, settings],
+        id="vote_wait_ping",
         replace_existing=True,
         misfire_grace_time=3600,
         coalesce=True,
@@ -202,25 +246,67 @@ async def main() -> None:
         misfire_grace_time=3600,
         coalesce=True,
     )
+
+    from app.services.session_ops import process_stale_sessions
+
+    scheduler.add_job(
+        process_stale_sessions,
+        "cron",
+        minute="*/15",
+        args=[bot, settings],
+        id="stale_sessions",
+        replace_existing=True,
+        misfire_grace_time=900,
+        coalesce=True,
+    )
     scheduler.start()
     logger.info(
         "Scheduler started (tz=%s) morning@min0 missing_nudge@min8 "
-        "week_digest=%s@%sh backup@min20 crew_sync@*/6h articles@min25",
+        "week_digest=%s@%sh backup@min20 crew_sync@*/6h articles@min25 "
+        "stale_sessions@*/15m",
         settings.timezone,
         settings.week_digest_weekday,
         settings.week_digest_hour,
     )
 
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        me = await bot.get_me()
+        me = await _wait_telegram(bot)
         logger.info("Bot polling as @%s (id=%s)", me.username, me.id)
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await dp.start_polling(bot)
+                break
+            except TelegramNetworkError as exc:
+                logger.warning(
+                    "Polling stopped on Telegram network error: %s; retry in 5s", exc
+                )
+                await asyncio.sleep(5)
     finally:
         logger.info("Shutting down")
         scheduler.shutdown(wait=False)
         await storage.close()
         await bot.session.close()
+
+
+async def _wait_telegram(bot: Bot, *, delay: float = 5.0):
+    """Retry webhook wipe + get_me until Telegram answers — no crash-loop."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            me = await bot.get_me()
+            if attempt > 1:
+                logger.info("Telegram reachable after %s attempt(s)", attempt)
+            return me
+        except TelegramNetworkError as exc:
+            logger.warning(
+                "Telegram unreachable (attempt %s): %s; retry in %.0fs",
+                attempt,
+                exc,
+                delay,
+            )
+            await asyncio.sleep(delay)
 
 
 def run() -> None:

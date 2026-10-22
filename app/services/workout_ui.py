@@ -116,9 +116,16 @@ def free_from_archive(item) -> FreeExercise:
 
 
 async def resolve_exercise(session, data: dict):
+    """Resolve current exercise from FSM.
+
+    Template row may be gone mid-workout (deleted/replaced) — fall back to
+    ``free_exercise`` blob so weight/reps buttons do not crash on None.
+    """
     exercise_id = data.get("exercise_id")
     if exercise_id:
-        return await session.get(TemplateExercise, exercise_id)
+        row = await session.get(TemplateExercise, exercise_id)
+        if row is not None:
+            return row
     free = data.get("free_exercise") or {}
     if free.get("name"):
         return FreeExercise(
@@ -130,5 +137,18 @@ async def resolve_exercise(session, data: dict):
             weight_step=float(free.get("weight_step") or 2.5),
             machine_name=free.get("machine_name"),
             bodyweight=bool(free.get("bodyweight")),
+        )
+    # Last resort: name still in FSM from template card
+    name = (data.get("exercise_name") or "").strip()
+    if name:
+        return FreeExercise(
+            id=None,
+            name=name,
+            target_sets=int(data.get("target_sets") or 3),
+            target_reps_min=int(data.get("target_reps_min") or 8),
+            target_reps_max=int(data.get("target_reps_max") or 12),
+            weight_step=float(data.get("weight_step") or 2.5),
+            machine_name=data.get("machine_name"),
+            bodyweight=bool(data.get("bodyweight")),
         )
     return None

@@ -320,7 +320,7 @@ async def load_alarm_level(
 
 
 async def build_program_card_text(
-    session: AsyncSession, *, crew_id: int | None = None
+    session: AsyncSession, *, crew_id: int | None = None, title: str | None = None
 ) -> tuple[str, int | None]:
     """Full program card HTML + alarm_level if advice exists."""
     sched_q = select(ScheduleDay).options(
@@ -341,14 +341,17 @@ async def build_program_card_text(
             alarm = 3
 
     by_day = {s.weekday: s.template for s in schedule}
-    lines = [f"{ui.b(ui.BTN_PROGRAM)} График недели (read-only):"]
+    if title:
+        lines = [title, "", ui.b("🗓 График недели")]
+    else:
+        lines = [f"{ui.b(ui.BTN_PROGRAM)} График недели (read-only):"]
     for weekday in range(7):
         tpl = by_day.get(weekday)
         label = ui.b(tpl.name) if tpl else "отдых"
         lines.append(f"• {ui.b(WEEKDAY_NAMES[weekday])}: {label}")
 
     lines.append("")
-    lines.append(f"{ui.b('Шаблоны:')}")
+    lines.append(ui.b("📚 Дни программы") if title else f"{ui.b('Шаблоны:')}")
     for tpl in templates:
         lines.append("")
         lines.append(_format_template_html(tpl))
@@ -415,12 +418,26 @@ async def run_program_review(
             reports.append(await run_program_review(force=force, crew_id=cid))
         ok_any = any(r.get("ok") for r in reports)
         skipped_all = all(r.get("skipped") for r in reports) if reports else False
+        # Join per-crew advice for admin summary / preview (not empty aggregate)
+        parts: list[str] = []
+        for r in reports:
+            adv = (r.get("advice") or "").strip()
+            if not adv:
+                continue
+            cid = r.get("crew_id")
+            parts.append(f"Тусовка #{cid}\n{adv}")
+        joined = "\n\n".join(parts).strip() if parts else None
+        fps = [str(r.get("fingerprint") or "")[:12] for r in reports if r.get("fingerprint")]
         return {
             "ok": ok_any or skipped_all,
             "skipped": skipped_all,
             "crews": reports,
-            "fingerprint": None,
-            "advice": None,
+            "fingerprint": ",".join(fps) if fps else None,
+            "advice": joined,
+            "alarm_level": max(
+                (int(r["alarm_level"]) for r in reports if r.get("alarm_level") is not None),
+                default=None,
+            ),
         }
 
     if await get_nn_status() != NnStatus.online:
@@ -617,6 +634,7 @@ async def force_program_review(
                         "fingerprint": (report.get("fingerprint") or "")[:12],
                     },
                 )
+                crew_reports = report.get("crews") or []
                 preview = {
                     "at": datetime.now(timezone.utc).isoformat(),
                     "ok": report.get("ok"),
@@ -625,6 +643,16 @@ async def force_program_review(
                     "request_preview": report.get("request_preview"),
                     "response_preview": report.get("response_preview"),
                     "error": report.get("error"),
+                    "crew_chars": [
+                        {
+                            "crew_id": r.get("crew_id"),
+                            "chars": len(r.get("advice") or ""),
+                            "ok": r.get("ok"),
+                            "alarm_level": r.get("alarm_level"),
+                        }
+                        for r in crew_reports
+                        if isinstance(r, dict)
+                    ],
                 }
                 await _set_setting(
                     session,
@@ -663,6 +691,22 @@ def format_program_review_summary(report: dict[str, Any]) -> str:
         )
     if not report.get("ok"):
         return f"Ошибка: {report.get('error') or '?'}"
+    crew_reports = report.get("crews")
+    if isinstance(crew_reports, list) and crew_reports:
+        bits: list[str] = []
+        for r in crew_reports:
+            cid = r.get("crew_id") or "?"
+            if r.get("skipped"):
+                bits.append(f"c{cid}:skip")
+                continue
+            if not r.get("ok"):
+                bits.append(f"c{cid}:err")
+                continue
+            n = len(r.get("advice") or "")
+            lvl = r.get("alarm_level")
+            al = f" {alarm_emoji(lvl)}{lvl}" if lvl is not None else ""
+            bits.append(f"c{cid}:{n}симв{al}")
+        return f"OK · {len(crew_reports)} тус. · " + " · ".join(bits)
     fp = str(report.get("fingerprint") or "")[:12]
     chars = len(report.get("advice") or "")
     level = report.get("alarm_level")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -31,6 +32,7 @@ from app.services.timeutil import utc_now
 from app.keyboards import (
     after_set_kb,
     as_last_confirm_kb,
+    pin_weight_kb,
     difficulty_kb,
     main_menu,
     muscle_groups_kb,
@@ -50,7 +52,7 @@ from app.keyboards import (
     workout_reset_confirm_kb,
     workout_templates_kb,
 )
-from app.services.archive import list_archive_visible, name_key
+from app.services.archive import list_archive_visible, list_pool, name_key
 from app.services.exercise_replace import (
     build_candidate,
     get_session_replacements,
@@ -76,7 +78,7 @@ from app.services.progression import (
 from app.services.recap import build_personal_retrospective
 from app.services.reminders import WEEKDAY_NAMES, get_template_for_weekday
 from app.services.coach_delivery import run_coach_and_reply
-from app.services.nn_client import NnStatus, get_nn_status
+from app.services.nn_client import NnStatus, coach_button_visible, get_nn_status
 from app.services.telegram_safe import safe_edit_text
 from app.services.user_actions import log_action
 from app.services.strength_levels import (
@@ -104,6 +106,8 @@ from app.services.workout_ui import (
     weight_hints_for_user,
 )
 from app.states import WorkoutSG
+
+logger = logging.getLogger("gymflex.workout")
 
 router = Router(name="workout")
 router.message.filter(PrivateChat())
@@ -195,6 +199,27 @@ async def _visible_archive(session, user: User) -> list[ExerciseArchive]:
     )
 
 
+async def _mine_first_archive(session, user: User) -> list[ExerciseArchive]:
+    """Mine first, then archive/crew — for free-session collapsible pool."""
+    from app.services.crew import fix_active_crew
+
+    await fix_active_crew(session, user)
+    mine = await list_pool(
+        session, viewer_user_id=user.id, crew_id=user.active_crew_id, scope="mine"
+    )
+    arch = await list_pool(
+        session, viewer_user_id=user.id, crew_id=user.active_crew_id, scope="archive"
+    )
+    seen = {item.name_key for item in mine}
+    out = list(mine)
+    for item in arch:
+        if item.name_key in seen:
+            continue
+        seen.add(item.name_key)
+        out.append(item)
+    return out
+
+
 async def _session_exercise_note(
     session,
     *,
@@ -261,6 +286,201 @@ def _sets_for_exercise(
     return rows
 
 
+def _logged_parts_from_sets(rows: list[SessionSet]) -> list[dict]:
+    """Rebuild FSM `logged` from persisted SessionSet rows (resume mid-exercise)."""
+    out: list[dict] = []
+    for s in sorted(
+        rows,
+        key=lambda r: (int(r.set_number or 0), int(r.drop_index or 0), int(r.id or 0)),
+    ):
+        if int(s.set_number or 0) <= 0:
+            continue
+        part: dict = {
+            "set_number": int(s.set_number or 0),
+            "drop_index": int(s.drop_index or 0),
+            "weight": float(s.weight or 0),
+            "reps": int(s.reps or 0),
+            "rpe": s.rpe_1_10,
+        }
+        if s.planned_kg is not None:
+            part["planned_kg"] = float(s.planned_kg)
+        if s.planned_reps is not None:
+            part["planned_reps"] = int(s.planned_reps)
+        if s.planned_rpe is not None:
+            part["planned_rpe"] = int(s.planned_rpe)
+        if s.plan_source:
+            part["plan_source"] = s.plan_source
+        out.append(part)
+    return out
+
+
+def _next_set_from_parts(parts: list[dict]) -> int:
+    nums = [int(p["set_number"]) for p in parts if int(p.get("set_number") or 0) > 0]
+    return (max(nums) + 1) if nums else 1
+
+
+def _match_session_set(
+    rows: list[SessionSet],
+    *,
+    set_number: int,
+    drop_index: int,
+) -> SessionSet | None:
+    for s in rows:
+        if int(s.set_number or 0) == set_number and int(s.drop_index or 0) == drop_index:
+            return s
+    return None
+
+
+async def _load_exercise_set_rows(
+    session,
+    ws: WorkoutSession,
+    *,
+    exercise_id: int | None,
+    exercise_name: str | None,
+) -> list[SessionSet]:
+    """Fresh DB rows for one exercise in a session (ws.sets may be stale)."""
+    q = select(SessionSet).where(SessionSet.session_id == int(ws.id))
+    if exercise_id is not None:
+        q = q.where(SessionSet.exercise_id == int(exercise_id))
+    rows = list((await session.execute(q)).scalars().all())
+    if exercise_id is not None:
+        return sorted(
+            rows,
+            key=lambda s: (int(s.set_number or 0), int(s.drop_index or 0), int(s.id or 0)),
+        )
+    key = name_key(exercise_name or "")
+    matched = [s for s in rows if name_key(s.exercise_name or "") == key]
+    return sorted(
+        matched,
+        key=lambda s: (int(s.set_number or 0), int(s.drop_index or 0), int(s.id or 0)),
+    )
+
+
+def _apply_part_to_row(
+    row: SessionSet,
+    part: dict,
+    *,
+    difficulty: Difficulty,
+    exercise_id: int | None,
+    exercise_name: str,
+) -> None:
+    r = int(part["reps"])
+    w = float(part["weight"])
+    row.exercise_id = exercise_id
+    row.exercise_name = exercise_name
+    row.reps = r
+    row.weight = w
+    row.sets_count = 1
+    row.difficulty = difficulty
+    row.volume = max(r, 1) * w
+    row.set_number = int(part["set_number"])
+    row.drop_index = int(part["drop_index"])
+    row.rpe_1_10 = part.get("rpe")
+    row.planned_kg = part.get("planned_kg")
+    row.planned_reps = part.get("planned_reps")
+    row.planned_rpe = part.get("planned_rpe")
+    row.plan_source = part.get("plan_source")
+
+
+async def _upsert_logged_parts(
+    session,
+    ws: WorkoutSession,
+    *,
+    exercise_id: int | None,
+    exercise_name: str,
+    logged: list[dict],
+    difficulty: Difficulty = Difficulty.normal,
+) -> int:
+    """Persist FSM logged parts to SessionSet (insert or update). Returns touched count."""
+    if not logged:
+        return 0
+    existing = await _load_exercise_set_rows(
+        session, ws, exercise_id=exercise_id, exercise_name=exercise_name
+    )
+    touched = 0
+    for part in logged:
+        sn = int(part["set_number"])
+        di = int(part["drop_index"])
+        row = _match_session_set(existing, set_number=sn, drop_index=di)
+        if row is None:
+            row = SessionSet(session_id=int(ws.id))
+            session.add(row)
+            existing.append(row)
+        _apply_part_to_row(
+            row,
+            part,
+            difficulty=difficulty,
+            exercise_id=exercise_id,
+            exercise_name=exercise_name,
+        )
+        touched += 1
+    return touched
+
+
+async def _set_exercise_difficulty(
+    session,
+    ws: WorkoutSession,
+    *,
+    exercise_id: int | None,
+    exercise_name: str,
+    difficulty: Difficulty,
+) -> None:
+    rows = await _load_exercise_set_rows(
+        session, ws, exercise_id=exercise_id, exercise_name=exercise_name
+    )
+    for row in rows:
+        row.difficulty = difficulty
+
+
+async def _delete_logged_part(
+    session,
+    ws: WorkoutSession,
+    *,
+    exercise_id: int | None,
+    exercise_name: str | None,
+    set_number: int,
+    drop_index: int,
+) -> bool:
+    rows = await _load_exercise_set_rows(
+        session, ws, exercise_id=exercise_id, exercise_name=exercise_name
+    )
+    row = _match_session_set(rows, set_number=set_number, drop_index=drop_index)
+    if row is None:
+        return False
+    await session.delete(row)
+    return True
+
+
+async def _persist_current_logged(
+    state: FSMContext,
+    *,
+    difficulty: Difficulty = Difficulty.normal,
+) -> None:
+    """Write FSM `logged` to DB so mid-exercise progress survives exit/crash."""
+    data = await state.get_data()
+    logged = list(data.get("logged") or [])
+    sid = data.get("session_id")
+    if not logged or not sid:
+        return
+    async with SessionLocal() as session:
+        ws = await session.get(WorkoutSession, int(sid))
+        if not ws or ws.status != SessionStatus.active:
+            return
+        exercise = await resolve_exercise(session, data)
+        if not exercise:
+            return
+        ex_id = getattr(exercise, "id", None)
+        await _upsert_logged_parts(
+            session,
+            ws,
+            exercise_id=ex_id,
+            exercise_name=exercise.name,
+            logged=logged,
+            difficulty=difficulty,
+        )
+        await session.commit()
+
+
 def _current_session_log_line(
     ws: WorkoutSession | None,
     *,
@@ -300,20 +520,29 @@ def _session_results_by_exercise(ws: WorkoutSession) -> dict[int, str]:
     return out
 
 
-async def _show_session_map(
-    message_or_cb_message,
-    state: FSMContext,
+def _can_add_to_template(user: User, template: WorkoutTemplate) -> bool:
+    """Admins edit only their own crew's program; superadmin — any."""
+    if user.is_admin:
+        return True
+    if not getattr(user, "is_program_admin", False):
+        return False
+    return template.crew_id is not None and template.crew_id == user.active_crew_id
+
+
+async def _session_map_payload(
     *,
     user_id: int,
     template: WorkoutTemplate,
-    ws: WorkoutSession,
-    prefix: str = "",
-    edit: bool = True,
-) -> None:
+    ws_id: int,
+    state: FSMContext,
+) -> tuple[str, InlineKeyboardMarkup, dict[int, list[str]]]:
+    """Map text (no prefix), keyboard and crew marks shown in it."""
+    from app.services.crew_presence import crew_positions
+
     async with SessionLocal() as session:
         result = await session.execute(
             select(WorkoutSession)
-            .where(WorkoutSession.id == ws.id)
+            .where(WorkoutSession.id == ws_id)
             .options(selectinload(WorkoutSession.sets))
         )
         fresh = result.scalar_one()
@@ -330,6 +559,18 @@ async def _show_session_map(
                 fresh,
                 exercises=template.exercises,
             )
+        can_add_program = user is not None and _can_add_to_template(user, template)
+        try:
+            marks = await crew_positions(
+                session,
+                state.storage,
+                state.key.bot_id,
+                viewer_user_id=user_id,
+                template=template,
+            )
+        except Exception:
+            logger.exception("crew_positions failed")
+            marks = {}
     nxt = next_exercise_id(template.exercises, done)
     text = session_map_text(
         template.name,
@@ -339,8 +580,6 @@ async def _show_session_map(
         level_strips=level_strips or None,
         replacements=replacements,
     )
-    if prefix:
-        text = f"{prefix}\n\n{text}"
     kb = workout_exercise_kb(
         template.exercises,
         done,
@@ -349,13 +588,132 @@ async def _show_session_map(
         next_id=nxt,
         started_ids=set(results.keys()),  # any logged sets → blue; next_id also blue
         can_reset=bool(done),
+        can_add_program=can_add_program,
+        crew_marks=marks,
     )
+    return text, kb, marks
+
+
+async def _show_session_map(
+    message_or_cb_message,
+    state: FSMContext,
+    *,
+    user_id: int,
+    template: WorkoutTemplate,
+    ws: WorkoutSession,
+    prefix: str = "",
+    edit: bool = True,
+) -> None:
+    text, kb, marks = await _session_map_payload(
+        user_id=user_id, template=template, ws_id=ws.id, state=state
+    )
+    if prefix:
+        text = f"{prefix}\n\n{text}"
     await state.set_state(WorkoutSG.pick_exercise)
-    await state.update_data(session_id=ws.id, template_id=template.id)
     if edit:
         await message_or_cb_message.edit_text(text, reply_markup=kb)
+        msg_id = message_or_cb_message.message_id
     else:
-        await message_or_cb_message.answer(text, reply_markup=kb)
+        sent = await message_or_cb_message.answer(text, reply_markup=kb)
+        msg_id = sent.message_id
+    await state.update_data(
+        session_id=ws.id, template_id=template.id, map_msg_id=msg_id
+    )
+    _start_map_live(
+        message_or_cb_message.bot,
+        state,
+        chat_id=message_or_cb_message.chat.id,
+        message_id=msg_id,
+        user_id=user_id,
+        template_id=template.id,
+        ws_id=ws.id,
+        marks=marks,
+    )
+
+
+_MAP_LIVE_TASKS: dict[int, asyncio.Task] = {}
+_MAP_LIVE_EVERY_S = 6
+_MAP_LIVE_MAX_S = 90 * 60
+
+
+def _start_map_live(
+    bot,
+    state: FSMContext,
+    *,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    template_id: int,
+    ws_id: int,
+    marks: dict[int, list[str]],
+) -> None:
+    """Keep crew codes on the open session map fresh while the user sits on it."""
+    old = _MAP_LIVE_TASKS.pop(chat_id, None)
+    if old is not None and not old.done():
+        old.cancel()
+    _MAP_LIVE_TASKS[chat_id] = asyncio.create_task(
+        _map_live_loop(
+            bot,
+            state,
+            chat_id=chat_id,
+            message_id=message_id,
+            user_id=user_id,
+            template_id=template_id,
+            ws_id=ws_id,
+            marks=marks,
+        )
+    )
+
+
+async def _map_live_loop(
+    bot,
+    state: FSMContext,
+    *,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    template_id: int,
+    ws_id: int,
+    marks: dict[int, list[str]],
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _MAP_LIVE_MAX_S
+    try:
+        while loop.time() < deadline:
+            await asyncio.sleep(_MAP_LIVE_EVERY_S)
+            if await state.get_state() != WorkoutSG.pick_exercise.state:
+                return
+            data = await state.get_data()
+            if data.get("map_msg_id") != message_id or data.get("session_id") != ws_id:
+                return
+            async with SessionLocal() as session:
+                ws = await session.get(WorkoutSession, ws_id)
+                if ws is None or ws.status != SessionStatus.active:
+                    return
+                template = await load_template_with_exercises(session, template_id)
+            if template is None:
+                return
+            _text, kb, fresh = await _session_map_payload(
+                user_id=user_id, template=template, ws_id=ws_id, state=state
+            )
+            if fresh == marks:
+                continue
+            marks = fresh
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=message_id, reply_markup=kb
+                )
+            except Exception as exc:
+                if "not modified" not in str(exc):
+                    logger.info("map live stop chat=%s: %s", chat_id, exc)
+                    return
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("map live loop failed chat=%s", chat_id)
+    finally:
+        if _MAP_LIVE_TASKS.get(chat_id) is asyncio.current_task():
+            _MAP_LIVE_TASKS.pop(chat_id, None)
 
 
 async def _free_session_entries(session, user: User, ws: WorkoutSession) -> list[dict]:
@@ -426,7 +784,7 @@ async def _show_free_session_map(
         if user is None:
             return
         entries = await _free_session_entries(session, user, fresh)
-        archive_items = await _visible_archive(session, user)
+        archive_items = await _mine_first_archive(session, user)
         level_strips = await build_session_level_strips(session, user, fresh)
 
     title = weekday_title(fresh.session_date.weekday()) if is_build else "Свободная"
@@ -504,7 +862,7 @@ def _ex_title(name: str, data: dict | None = None, exercise=None) -> str:
         machine = data.get("machine_name")
     title = ui.label_exercise(name, machine)
     if data and data.get("replace_slot_name"):
-        title = f"{title}\n(вместо {data['replace_slot_name']})"
+        title = f"{title}\n(вместо {ui.esc(data['replace_slot_name'])})"
     return title
 
 
@@ -528,6 +886,40 @@ async def _resolve_machine(
 
 
 async def _apply_week_plan_to_state(
+    state: FSMContext,
+    *,
+    user_id: int,
+    exercise_id: int | None,
+    set_number: int,
+    drop_index: int = 0,
+) -> str:
+    """Week plan into FSM, then the pinned working weight overrides kg for main sets."""
+    html_block = await _apply_week_plan_raw(
+        state,
+        user_id=user_id,
+        exercise_id=exercise_id,
+        set_number=set_number,
+        drop_index=drop_index,
+    )
+    if not exercise_id or drop_index != 0:
+        return html_block
+    from app.services.working_weight import pinned_weights
+
+    async with SessionLocal() as session:
+        pinned = (await pinned_weights(session, user_id, [int(exercise_id)])).get(int(exercise_id))
+    if pinned is None:
+        return html_block
+    data = await state.get_data()
+    opts = [pinned] + [o for o in (data.get("smart_weight_options") or []) if o != pinned]
+    await state.update_data(
+        draft_weight=pinned,
+        ai_plan_kg=pinned if data.get("ai_plan_kg") is not None else None,
+        smart_weight_options=opts[:6],
+    )
+    return html_block
+
+
+async def _apply_week_plan_raw(
     state: FSMContext,
     *,
     user_id: int,
@@ -615,12 +1007,158 @@ async def _weight_kb_from_data(
         ex_state,
         draft if draft is not None else data.get("draft_weight"),
         weight_options=data.get("smart_weight_options"),
-        show_coach=await get_nn_status() == NnStatus.online,
+        show_coach=await coach_button_visible(),
         show_replace=show_replace,
         show_as_last=show_as_last,
         ai_kg=data.get("ai_plan_kg"),
         working_kg=data.get("last_working_kg"),
+        show_pin=_can_pin(exercise, data),
     )
+
+
+def _can_pin(exercise, data: dict) -> bool:
+    """Working weight is per template exercise; not for swaps / free adds / bodyweight."""
+    return (
+        isinstance(exercise, TemplateExercise)
+        and not exercise.bodyweight
+        and not data.get("replace_archive_id")
+        and not data.get("free_exercise")
+        and int(data.get("drop_index") or 0) == 0
+    )
+
+
+async def _pin_context(callback: CallbackQuery, state: FSMContext):
+    """(user, exercise, ex_state, data) for pin callbacks, or None after alerting."""
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+        if not _can_pin(exercise, data):
+            await callback.answer(
+                "Рабочий вес ставится только для упражнений программы", show_alert=True
+            )
+            return None
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        ex_state = await _get_state(session, user.id, exercise.id)
+    return user, exercise, ex_state, data
+
+
+async def _back_to_weight_kb(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        ex_state = await _get_state(session, user.id, exercise.id) if exercise else None
+        kb = await _weight_kb_from_data(
+            exercise, ex_state, data, show_replace=bool(data.get("pin_show_repl"))
+        )
+    await callback.message.edit_reply_markup(reply_markup=kb)
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:pin")
+async def pin_open(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    ctx = await _pin_context(callback, state)
+    if ctx is None:
+        return
+    _user, exercise, ex_state, data = ctx
+    from app.services.working_weight import pin_step
+
+    pinned = ex_state.pinned_weight if ex_state else None
+    value = float(pinned if pinned is not None else data.get("draft_weight") or 20)
+    markup = callback.message.reply_markup
+    had_repl = bool(markup) and any(
+        b.callback_data == "wo:repl" for row in markup.inline_keyboard for b in row
+    )
+    await state.update_data(pin_show_repl=had_repl)
+    await callback.message.edit_reply_markup(
+        reply_markup=pin_weight_kb(value, pin_step(exercise), pinned=pinned)
+    )
+    await callback.answer(
+        "Рабочий вес: ИИ не будет советовать рабочие подходы ниже или выше него. "
+        "Подкрути ± и нажми ✅.",
+        show_alert=True,
+    )
+
+
+@router.callback_query(WorkoutSG.weight, F.data.startswith("wo:pin:v:"))
+async def pin_adjust(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    ctx = await _pin_context(callback, state)
+    if ctx is None:
+        return
+    _user, exercise, ex_state, _data = ctx
+    from app.services.working_weight import pin_step
+
+    value = max(0.0, float(callback.data.rsplit(":", 1)[-1]))
+    await callback.message.edit_reply_markup(
+        reply_markup=pin_weight_kb(
+            value, pin_step(exercise), pinned=ex_state.pinned_weight if ex_state else None
+        )
+    )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.weight, F.data.startswith("wo:pin:set:"))
+async def pin_save(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    ctx = await _pin_context(callback, state)
+    if ctx is None:
+        return
+    user, exercise, _ex_state, _data = ctx
+    from app.services.working_weight import set_pinned_weight
+
+    value = float(callback.data.rsplit(":", 1)[-1])
+    if value <= 0:
+        await callback.answer("Вес должен быть больше 0", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        ex = await session.get(TemplateExercise, exercise.id)
+        await set_pinned_weight(session, user_id=user.id, exercise=ex, kg=value)
+        await session.commit()
+    await log_action(
+        user.id, "exercise.pin", detail=f"{exercise.name}: {value:g} кг",
+        entity_type="exercise", entity_id=exercise.id,
+    )
+    await state.update_data(draft_weight=value)
+    await _back_to_weight_kb(callback, state)
+    await callback.answer(f"{ui.ICO_PIN} Рабочий вес {value:g} кг сохранён")
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:pin:clr")
+async def pin_clear(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    ctx = await _pin_context(callback, state)
+    if ctx is None:
+        return
+    user, exercise, _ex_state, _data = ctx
+    from app.services.working_weight import set_pinned_weight
+
+    async with SessionLocal() as session:
+        ex = await session.get(TemplateExercise, exercise.id)
+        await set_pinned_weight(session, user_id=user.id, exercise=ex, kg=None)
+        await session.commit()
+    await log_action(
+        user.id, "exercise.pin", detail=f"{exercise.name}: сброшен",
+        entity_type="exercise", entity_id=exercise.id,
+    )
+    await _back_to_weight_kb(callback, state)
+    await callback.answer("Рабочий вес сброшен")
+
+
+@router.callback_query(WorkoutSG.weight, F.data == "wo:pin:back")
+async def pin_back(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    await _back_to_weight_kb(callback, state)
+    await callback.answer()
 
 
 async def _reps_kb_from_data(
@@ -638,7 +1176,7 @@ async def _reps_kb_from_data(
         exercise.target_reps_max,
         preferred,
         reps_options=data.get("smart_reps_options"),
-        show_coach=await get_nn_status() == NnStatus.online,
+        show_coach=await coach_button_visible(),
         show_replace=show_replace,
         ai_reps=data.get("ai_plan_reps"),
     )
@@ -667,7 +1205,7 @@ async def _after_set_kb(
     return after_set_kb(
         target_sets,
         done_sets,
-        show_coach=await get_nn_status() == NnStatus.online,
+        show_coach=await coach_button_visible(),
         grip_switch_label=grip_switch_label,
         grip_switch_cb=grip_switch_cb,
     )
@@ -888,7 +1426,10 @@ async def _start_workout_flow(
             return
 
         today_tpl = await get_template_for_weekday(
-            session, weekday, crew_id=db_user.active_crew_id
+            session,
+            weekday,
+            crew_id=db_user.active_crew_id,
+            on_date=today,
         )
 
         if prefer_today and today_tpl:
@@ -943,6 +1484,7 @@ async def _start_workout_flow(
 
 
 
+@router.callback_query(F.data == "wo:mode:today")
 @router.callback_query(WorkoutSG.pick_mode, F.data == "wo:mode:today")
 async def workout_mode_today(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
@@ -959,7 +1501,7 @@ async def workout_mode_today(callback: CallbackQuery, state: FSMContext) -> None
         await fix_active_crew(session, user)
         await session.commit()
         template = await get_template_for_weekday(
-            session, weekday, crew_id=user.active_crew_id
+            session, weekday, crew_id=user.active_crew_id, on_date=today
         )
         if not template:
             await callback.answer("Сегодня нет дня в графике", show_alert=True)
@@ -1188,7 +1730,7 @@ async def workout_mode_back(callback: CallbackQuery, state: FSMContext) -> None:
         await fix_active_crew(session, user)
         await session.commit()
         today_tpl = await get_template_for_weekday(
-            session, weekday, crew_id=user.active_crew_id
+            session, weekday, crew_id=user.active_crew_id, on_date=today
         )
         has_templates = await _crew_has_templates(session, user.active_crew_id)
         # Drop empty build-day session if user backs out with no sets
@@ -1420,15 +1962,9 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
             session, name=item.name, exercise=item
         )
         free["machine_name"] = machine_name
-        next_set = 1
-        now_line = ""
-        existing_nums = [
-            s.set_number
-            for s in _sets_for_exercise(ws, exercise_name=item.name)
-            if (s.set_number or 0) > 0
-        ]
-        if existing_nums:
-            next_set = max(existing_nums) + 1
+        prior_rows = _sets_for_exercise(ws, exercise_name=item.name)
+        logged_prior = _logged_parts_from_sets(prior_rows)
+        next_set = _next_set_from_parts(logged_prior)
         now_line = _current_session_log_line(ws, exercise_name=item.name)
         await state.update_data(
             session_id=ws.id,
@@ -1437,7 +1973,7 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
             free_exercise=free,
             free_session=True,
             draft_reps=None,
-            logged=[],
+            logged=logged_prior,
             current_set=next_set,
             drop_index=0,
             last_action_at=touch_action_iso(),
@@ -1460,6 +1996,10 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
         drop_index=0,
     )
     data = await state.get_data()
+    if logged_prior:
+        await _show_after_set(callback.message, state, edit=True)
+        await callback.answer(f"Продолжаем с подхода {next_set}")
+        return
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
         if is_bodyweight(exercise):
@@ -1499,6 +2039,8 @@ async def _open_template_exercise_card(
     callback: CallbackQuery,
     state: FSMContext,
     exercise_id: int,
+    *,
+    toast: str | None = None,
 ) -> None:
     """Open weight/reps card for a template exercise (also used by replace Back)."""
     if callback.from_user is None or callback.message is None:
@@ -1526,6 +2068,7 @@ async def _open_template_exercise_card(
         next_set = 1
         now_line = ""
         has_slot_sets = False
+        logged_prior: list[dict] = []
         sid = data_now.get("session_id")
         note = await _session_exercise_note(
             session,
@@ -1548,13 +2091,12 @@ async def _open_template_exercise_card(
                         show_alert=True,
                     )
                     return
-                existing_nums = [
-                    s.set_number
-                    for s in ws.sets
-                    if s.exercise_id == exercise_id and (s.set_number or 0) > 0
-                ]
-                if existing_nums:
-                    next_set = max(existing_nums) + 1
+                prior_rows = _sets_for_exercise(
+                    ws, exercise_id=exercise_id, exercise_name=exercise.name
+                )
+                logged_prior = _logged_parts_from_sets(prior_rows)
+                if logged_prior:
+                    next_set = _next_set_from_parts(logged_prior)
                     has_slot_sets = True
                 now_line = _current_session_log_line(
                     ws,
@@ -1580,7 +2122,7 @@ async def _open_template_exercise_card(
         replace_source_id=None,
         replace_source_name=None,
         draft_reps=None,
-        logged=[],
+        logged=logged_prior,
         current_set=next_set,
         drop_index=0,
         last_action_at=touch_action_iso(),
@@ -1606,6 +2148,12 @@ async def _open_template_exercise_card(
     )
     data = await state.get_data()
     show_repl = _can_show_replace(data, has_slot_sets=has_slot_sets)
+
+    # Resume mid-exercise: restore after_set screen with saved sets
+    if logged_prior:
+        await _show_after_set(callback.message, state, edit=True)
+        await callback.answer(toast or f"Продолжаем с подхода {next_set}")
+        return
 
     async with SessionLocal() as session:
         exercise = await session.get(TemplateExercise, exercise_id)
@@ -1650,16 +2198,33 @@ async def _open_template_exercise_card(
             "Выбери вес или напиши число:",
             reply_markup=kb,
         )
-    await callback.answer()
+    await callback.answer(toast)
+
+
+def _pool_scope(raw: str | None) -> str:
+    key = (raw or "archive").strip().lower()
+    if key in {"m", "mine", "my", "moi"}:
+        return "mine"
+    return "archive"
 
 
 async def _open_replace_list(
-    callback: CallbackQuery, state: FSMContext, *, page: int = 0
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    page: int = 0,
+    scope: str = "archive",
 ) -> None:
     if callback.message is None or callback.from_user is None:
         return
     data = await state.get_data()
     mode = _card_mode(data)
+    scope_key = _pool_scope(scope)
+    # Free session map → treat pool as arch create/add flow
+    if data.get("free_session") and mode not in {"add_today", "add_prog", "repl"}:
+        await state.update_data(card_mode="arch")
+        mode = "arch"
+        data = await state.get_data()
     async with SessionLocal() as session:
         from app.services.crew import fix_active_crew
 
@@ -1674,19 +2239,21 @@ async def _open_replace_list(
             if tpl:
                 template_exercises = list(tpl.exercises)
 
+        pool_items = await list_pool(
+            session,
+            viewer_user_id=user.id,
+            crew_id=user.active_crew_id,
+            scope=scope_key,
+        )
+        scope_label = "Мои упражнения" if scope_key == "mine" else "Архив"
+
         if _is_free_card_mode(mode):
             from app.services.exercise_replace import ReplaceCandidate, muscle_diff
             from app.data.muscle_groups import parse_muscle_groups
 
             exclude = {name_key(ex.name) for ex in template_exercises}
-            items = await list_archive_visible(
-                session,
-                viewer_user_id=user.id,
-                crew_id=user.active_crew_id,
-                prefer_personal=True,
-            )
             candidates = []
-            for item in items:
+            for item in pool_items:
                 if name_key(item.name) in exclude:
                     continue
                 cand_m = parse_muscle_groups(item.muscle_groups)
@@ -1707,10 +2274,21 @@ async def _open_replace_list(
                     )
                 )
             candidates.sort(key=lambda c: c.score_key)
-            title = (
-                f"➕ {ui.b('Добавить на сегодня')}\n"
-                f"<i>мои + архив · только эта тренировка</i>"
-            )
+            if mode == "add_prog":
+                title = (
+                    f"📌 {ui.b('Добавить в программу')}\n"
+                    f"<i>{ui.esc(scope_label)} · навсегда в шаблон</i>"
+                )
+            elif mode == "arch":
+                title = (
+                    f"🧰 {ui.b(scope_label)}\n"
+                    f"<i>выбери карточку · сразу в лог</i>"
+                )
+            else:
+                title = (
+                    f"➕ {ui.b('Добавить на сегодня')}\n"
+                    f"<i>{ui.esc(scope_label)} · только эта тренировка</i>"
+                )
         else:
             exercise_id = data.get("exercise_id") or data.get("replace_source_id")
             if not exercise_id:
@@ -1730,20 +2308,31 @@ async def _open_replace_list(
                 viewer_user_id=user.id,
                 crew_id=user.active_crew_id,
             )
+            # Keep ranking, but filter to the chosen scope
+            pool_ids = {item.id for item in pool_items}
+            pool_keys = {item.name_key for item in pool_items}
+            candidates = [
+                c
+                for c in candidates
+                if c.archive.id in pool_ids or c.archive.name_key in pool_keys
+            ]
             await state.update_data(
                 replace_source_id=int(exercise_id),
                 replace_source_name=source.name,
             )
             title = (
                 f"🔄 {ui.b('Замена на эту тренировку')}\n"
-                f"<i>вместо {ui.esc(source.name)} · только сегодня</i>\n\n"
+                f"<i>вместо {ui.esc(source.name)} · {ui.esc(scope_label)}</i>\n\n"
                 "Сверху — лучшее совпадение по мышцам:"
             )
 
+    await state.update_data(pool_scope=scope_key)
     await state.set_state(WorkoutSG.pick_replace)
     await callback.message.edit_text(
         title,
-        reply_markup=workout_replace_kb(candidates, page=page, mode=mode),
+        reply_markup=workout_replace_kb(
+            candidates, page=page, mode=mode, scope=scope_key
+        ),
     )
     await callback.answer()
 
@@ -1784,7 +2373,7 @@ async def replace_start(callback: CallbackQuery, state: FSMContext) -> None:
         callback.message,
         f"🔄 {ui.b('Замена на эту тренировку')}\n"
         f"<i>вместо {ui.esc(src[1])}</i>\n\n"
-        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.\n"
         f"<i>Новое попадёт в «Мои упражнения», в программе слот "
         f"меняется только сегодня.</i>",
         reply_markup=workout_replace_menu_kb(mode="repl"),
@@ -1812,9 +2401,61 @@ async def add_today_start(callback: CallbackQuery, state: FSMContext) -> None:
     await safe_edit_text(
         callback.message,
         f"➕ {ui.b('Добавить на сегодня')}\n\n"
-        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.\n"
         f"<i>Только эта тренировка · карточка останется в «Мои упражнения».</i>",
         reply_markup=workout_replace_menu_kb(mode="add_today"),
+    )
+    await callback.answer()
+
+
+async def _program_template_for_actor(
+    callback: CallbackQuery, data: dict
+) -> WorkoutTemplate | None:
+    """Session template the caller may edit permanently, else alert + None."""
+    from app.services.crew import fix_active_crew
+
+    tid = data.get("template_id")
+    if not data.get("session_id") or not tid:
+        await callback.answer("Нужна тренировка по шаблону", show_alert=True)
+        return None
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, user)
+        template = await session.get(WorkoutTemplate, int(tid))
+        if template is None:
+            await callback.answer("Шаблон удалён", show_alert=True)
+            return None
+        if not _can_add_to_template(user, template):
+            await callback.answer("Только админ своей тусовки", show_alert=True)
+            return None
+        return template
+
+
+@router.callback_query(F.data == "wo:addprog")
+async def add_program_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    template = await _program_template_for_actor(callback, data)
+    if template is None:
+        return
+    await state.update_data(
+        card_mode="add_prog",
+        replace_source_id=None,
+        replace_source_name=None,
+        replace_slot_id=None,
+        replace_slot_name=None,
+        replace_archive_id=None,
+    )
+    await state.set_state(WorkoutSG.pick_replace)
+    await safe_edit_text(
+        callback.message,
+        f"📌 {ui.b('Добавить в программу')}\n"
+        f"<i>шаблон «{ui.esc(template.name)}» · навсегда, для всей тусовки</i>\n\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.",
+        reply_markup=workout_replace_menu_kb(mode="add_prog"),
     )
     await callback.answer()
 
@@ -1835,24 +2476,36 @@ async def arch_menu_start(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(WorkoutSG.pick_replace)
     await safe_edit_text(
         callback.message,
-        f"📷 {ui.b('Новое в «Мои упражнения»')}\n\n"
-        "Сфоткай тренажёр, возьми из своих/архива или заведи новое.\n"
+        f"🧰 {ui.b('Мои упражнения')}\n\n"
+        "Найди через поиск, возьми из «Мои»/архива, сфоткай или заведи новое.\n"
         f"<i>Карточка сохранится · сразу можно логировать.</i>",
         reply_markup=workout_replace_menu_kb(mode="arch"),
     )
     await callback.answer()
 
 @router.callback_query(F.data == "wo:repllist")
+@router.callback_query(F.data.startswith("wo:repllist:"))
 async def replace_list(callback: CallbackQuery, state: FSMContext) -> None:
-    await _open_replace_list(callback, state, page=0)
+    scope = "archive"
+    if callback.data and callback.data.startswith("wo:repllist:"):
+        scope = _pool_scope(callback.data.split(":")[-1])
+    await _open_replace_list(callback, state, page=0, scope=scope)
 
 
 @router.callback_query(WorkoutSG.pick_replace, F.data.startswith("wo:replp:"))
 async def replace_page(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None:
         return
-    page = int(callback.data.split(":")[-1])
-    await _open_replace_list(callback, state, page=page)
+    parts = callback.data.split(":")
+    # wo:replp:{scope}:{page} or legacy wo:replp:{page}
+    if len(parts) >= 4:
+        scope = _pool_scope(parts[-2])
+        page = int(parts[-1])
+    else:
+        data = await state.get_data()
+        scope = _pool_scope(data.get("pool_scope"))
+        page = int(parts[-1])
+    await _open_replace_list(callback, state, page=page, scope=scope)
 
 
 @router.callback_query(F.data.startswith("wo:replpick:"))
@@ -1914,6 +2567,71 @@ async def replace_confirm(callback: CallbackQuery, state: FSMContext) -> None:
     await _apply_replacement(callback, state, int(callback.data.split(":")[-1]))
 
 
+async def _add_archive_to_program(
+    callback: CallbackQuery, state: FSMContext, arch_id: int
+) -> None:
+    """Append archive item to the session template for good, then open its card."""
+    from app.services.archive import add_exercise_to_template
+    from app.services.program_changelog import log_program_change
+
+    data = await state.get_data()
+    template = await _program_template_for_actor(callback, data)
+    if template is None:
+        return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        item = await session.get(ExerciseArchive, arch_id)
+        if not item:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return
+        added, msg = await add_exercise_to_template(
+            session,
+            template.id,
+            name=item.name,
+            target_sets=item.target_sets,
+            target_reps_min=item.target_reps_min,
+            target_reps_max=item.target_reps_max,
+            weight_step=item.weight_step,
+            machine_name=item.machine_name,
+            muscle_groups=item.muscle_groups,
+            superset_pair_key=item.superset_pair_key,
+            bodyweight=bool(item.bodyweight),
+            archive_owner_id=item.owner_user_id,
+        )
+        if added is None:
+            await callback.answer(msg, show_alert=True)
+            return
+        await session.flush()
+        await log_program_change(
+            session,
+            action="ex.add",
+            actor_user_id=user.id,
+            exercise_name=added.name,
+            template_name=template.name,
+            exercise_id=added.id,
+            template_id=template.id,
+            detail=(
+                f"{added.target_sets}×{added.target_reps_min}-{added.target_reps_max}"
+                f" шаг {added.weight_step:g} (из тренировки)"
+            ),
+            crew_id=template.crew_id,
+        )
+        await session.commit()
+        new_id = added.id
+    await state.update_data(
+        card_mode=None,
+        repl_draft=None,
+        repl_match_list=None,
+        repl_had_matches=False,
+        repl_return_matches=False,
+    )
+    await _open_template_exercise_card(
+        callback, state, new_id, toast="📌 Добавлено в программу"
+    )
+
+
 async def _apply_replacement(
     callback: CallbackQuery, state: FSMContext, arch_id: int
 ) -> None:
@@ -1922,6 +2640,9 @@ async def _apply_replacement(
         return
     data = await state.get_data()
     mode = _card_mode(data)
+    if mode == "add_prog":
+        await _add_archive_to_program(callback, state, arch_id)
+        return
     source_id = data.get("replace_source_id") or data.get("exercise_id")
     source_name = data.get("replace_source_name") or "упражнение"
     if not _is_free_card_mode(mode) and not source_id:
@@ -2048,14 +2769,14 @@ def _repl_draft(data: dict):
 
 def _card_mode(data: dict) -> str:
     mode = data.get("card_mode") or "repl"
-    if mode in {"add_today", "arch", "repl"}:
+    if mode in {"add_today", "add_prog", "arch", "repl"}:
         return str(mode)
     return "repl"
 
 
 def _is_free_card_mode(mode: str) -> bool:
-    """Modes that open a free exercise log (no template slot replace)."""
-    return mode in {"add_today", "arch"}
+    """Modes that don't replace a template slot."""
+    return mode in {"add_today", "add_prog", "arch"}
 
 
 def _repl_draft_text(
@@ -2094,6 +2815,10 @@ def _repl_draft_text(
             f"🧰 Карточка сохранится в {ui.b('Мои упражнения')} — "
             f"в программе навсегда ничего не меняется, только сегодня."
         )
+        mid = ""
+    elif mode == "add_prog":
+        head = f"📌 {ui.b('Добавить в программу')}"
+        foot = "Упражнение навсегда встанет в конец этого шаблона."
         mid = ""
     else:
         head = f"🔄 {ui.b('Замена на эту тренировку')}"
@@ -2224,6 +2949,9 @@ async def replace_photo_start(callback: CallbackQuery, state: FSMContext) -> Non
     elif mode == "add_today":
         hint = "<i>только на сегодня</i>"
         back = "wo:addtoday"
+    elif mode == "add_prog":
+        hint = "<i>в программу навсегда</i>"
+        back = "wo:addprog"
     else:
         src = await _replace_source(callback, state)
         if src is None:
@@ -2263,10 +2991,14 @@ async def _recognize_replace_photo(message: Message, state: FSMContext) -> None:
 
     from app.services.archive import list_archive_visible
     from app.services.crew import fix_active_crew
-    from app.services.machine_card import recognize_machine_photo, register_sighting
+    from app.services.machine_card import (
+        pick_ai_photo,
+        recognize_machine_photo,
+        register_sighting,
+    )
 
     buf = BytesIO()
-    await message.bot.download(message.photo[-1], destination=buf)
+    await message.bot.download(pick_ai_photo(message.photo), destination=buf)
     image_bytes = buf.getvalue()
     if not image_bytes:
         await message.answer("Не удалось скачать фото. Пришли ещё раз.")
@@ -2363,6 +3095,8 @@ async def replace_new(callback: CallbackQuery, state: FSMContext) -> None:
         mid = f"<i>вместо {ui.esc(src[1])} · только на сегодня</i>"
     elif mode == "arch":
         mid = "<i>в «Мои упражнения» и сразу в лог</i>"
+    elif mode == "add_prog":
+        mid = "<i>в программу навсегда</i>"
     else:
         mid = "<i>только на сегодня</i>"
     await state.update_data(repl_draft=seed, repl_field="name", card_mode=mode)
@@ -2528,6 +3262,9 @@ async def replace_back_to_matches(callback: CallbackQuery, state: FSMContext) ->
         return
     if mode == "add_today":
         await add_today_start(callback, state)
+        return
+    if mode == "add_prog":
+        await add_program_start(callback, state)
         return
     await replace_start(callback, state)
 
@@ -2775,12 +3512,12 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
         WorkoutSG.after_set.state,
     }:
         await callback.answer(
-            "Сессия тренировки сброшена (рестарт бота). Снова открой упражнение через «Тренировка».",
+            "Тренер доступен на экране упражнения. Открой его через «Тренировка» — подходы сохранены.",
             show_alert=True,
         )
         return
 
-    status = await get_nn_status(force=True)
+    status = await get_nn_status()
     if status != NnStatus.online:
         await callback.answer("Нейросеть недоступна", show_alert=True)
         return
@@ -2875,7 +3612,6 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
         live["superset_pair_key"] = pair_key
     if is_bodyweight(exercise):
         live["bodyweight"] = True
-        live["bw"] = True
         # Keep draft at 0 so AI / FSM stay in reps-only mode
         live["draft_weight"] = 0
     # Prefer FSM blob; else load from DB so live_set sees card advice (anti-dup)
@@ -2888,6 +3624,13 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
             week_plan = plan_to_live_blob(plan_row)
     if week_plan:
         live["week_plan"] = week_plan
+    if isinstance(exercise, TemplateExercise) and not live.get("bodyweight"):
+        from app.services.working_weight import pinned_weights
+
+        async with SessionLocal() as session:
+            pw = (await pinned_weights(session, user_id, [exercise.id])).get(exercise.id)
+        if pw is not None:
+            live["pinned_weight"] = pw
     live_suggest = data.get("live_suggest")
     if isinstance(live_suggest, dict) and live_suggest.get("kg") is not None:
         live["live_suggest"] = live_suggest
@@ -3025,11 +3768,18 @@ async def pick_weight(callback: CallbackQuery, state: FSMContext) -> None:
     elif action == "=":
         draft = float(parts[3])
 
+    # Answer before DB/edit — mid-workout lag often expired the query id.
+    await callback.answer(f"{draft:g} кг" if action != "=" else None)
     await state.update_data(draft_weight=draft, last_action_at=touch_action_iso())
     data = await state.get_data()
 
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        if exercise is None:
+            await callback.message.answer(
+                "Упражнение потеряно — вернись на карту тренировки и открой снова."
+            )
+            return
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
@@ -3045,13 +3795,11 @@ async def pick_weight(callback: CallbackQuery, state: FSMContext) -> None:
                 f"{rest_line(data)}\nСколько повторений? (или напиши число)",
                 reply_markup=await _reps_kb_from_data(exercise, data, last_reps),
             )
-            await callback.answer()
             return
 
         await callback.message.edit_reply_markup(
             reply_markup=await _weight_kb_from_data(exercise, ex_state, data, draft)
         )
-    await callback.answer(f"{draft:g} кг")
 
 
 async def _apply_typed_weight(message: Message, state: FSMContext, weight: float) -> None:
@@ -3060,6 +3808,11 @@ async def _apply_typed_weight(message: Message, state: FSMContext, weight: float
 
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        if exercise is None:
+            await message.answer(
+                "Упражнение потеряно — вернись на карту тренировки и открой снова."
+            )
+            return
         user = await get_or_create_user(
             session,
             message.from_user.id,
@@ -3234,6 +3987,11 @@ async def _show_after_set(target: Message, state: FSMContext, *, edit: bool = Fa
     data = await state.get_data()
     logged = data.get("logged") or []
     await state.set_state(WorkoutSG.after_set)
+    # Persist immediately so exit/crash doesn't lose the set position
+    try:
+        await _persist_current_logged(state)
+    except Exception:
+        logger.exception("persist logged sets failed")
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
         target_sets = exercise.target_sets if exercise else 3
@@ -3420,28 +4178,14 @@ async def _flush_logged_and_open_partner(
 
         difficulty = Difficulty.normal
         ex_id = exercise.id
-        for part in logged:
-            r = int(part["reps"])
-            w = float(part["weight"])
-            session.add(
-                SessionSet(
-                    session_id=ws.id,
-                    exercise_id=ex_id,
-                    exercise_name=exercise.name,
-                    reps=r,
-                    weight=w,
-                    sets_count=1,
-                    difficulty=difficulty,
-                    volume=max(r, 1) * w,
-                    set_number=int(part["set_number"]),
-                    drop_index=int(part["drop_index"]),
-                    rpe_1_10=part.get("rpe"),
-                    planned_kg=part.get("planned_kg"),
-                    planned_reps=part.get("planned_reps"),
-                    planned_rpe=part.get("planned_rpe"),
-                    plan_source=part.get("plan_source"),
-                )
-            )
+        await _upsert_logged_parts(
+            session,
+            ws,
+            exercise_id=ex_id,
+            exercise_name=exercise.name,
+            logged=logged,
+            difficulty=difficulty,
+        )
 
         mains = [p for p in logged if int(p["drop_index"]) == 0]
         work = mains[-1] if mains else logged[-1]
@@ -3449,18 +4193,13 @@ async def _flush_logged_and_open_partner(
         reps = int(work["reps"])
         sets_count = _unique_set_count(logged)
         if ex_id:
-            db_rows = (
-                await session.execute(
-                    select(SessionSet.set_number).where(
-                        SessionSet.session_id == ws.id,
-                        SessionSet.exercise_id == ex_id,
-                        SessionSet.set_number > 0,
-                    )
-                )
-            ).all()
-            db_nums = {int(r[0]) for r in db_rows}
-            fsm_nums = {int(p["set_number"]) for p in logged}
-            sets_count = len(db_nums | fsm_nums) or sets_count
+            db_set_rows = await _load_exercise_set_rows(
+                session, ws, exercise_id=ex_id, exercise_name=exercise.name
+            )
+            db_nums = {
+                int(s.set_number or 0) for s in db_set_rows if int(s.set_number or 0) > 0
+            }
+            sets_count = len(db_nums) or sets_count
             ex_state = await _get_state(session, user.id, ex_id)
             if ex_state is None:
                 ex_state = UserExerciseState(user_id=user.id, exercise_id=ex_id)
@@ -3730,6 +4469,25 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
         draft_weight=float(last["weight"]),
         last_action_at=touch_action_iso(),
     )
+    sid = data.get("session_id")
+    if sid:
+        try:
+            async with SessionLocal() as session:
+                ws = await session.get(WorkoutSession, int(sid))
+                if ws and ws.status == SessionStatus.active:
+                    exercise = await resolve_exercise(session, data)
+                    if exercise:
+                        await _delete_logged_part(
+                            session,
+                            ws,
+                            exercise_id=getattr(exercise, "id", None),
+                            exercise_name=exercise.name,
+                            set_number=int(last["set_number"]),
+                            drop_index=int(last["drop_index"]),
+                        )
+                        await session.commit()
+        except Exception:
+            logger.exception("undo: failed to delete persisted set")
     if not logged:
         async with SessionLocal() as session:
             exercise = await resolve_exercise(session, data)
@@ -3832,42 +4590,27 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
             return
 
         ex_id = getattr(exercise, "id", None)
-        # Include already-saved sets in this session (resume mid-exercise)
-        if ex_id is not None:
-            db_rows = (
-                await session.execute(
-                    select(SessionSet.set_number).where(
-                        SessionSet.session_id == ws.id,
-                        SessionSet.exercise_id == ex_id,
-                        SessionSet.set_number > 0,
-                    )
-                )
-            ).all()
-            db_nums = {int(r[0]) for r in db_rows}
-            fsm_nums = {int(p["set_number"]) for p in logged}
-            sets_count = len(db_nums | fsm_nums) or sets_count
-        for part in logged:
-            r = int(part["reps"])
-            w = float(part["weight"])
-            session.add(
-                SessionSet(
-                    session_id=ws.id,
-                    exercise_id=ex_id,
-                    exercise_name=exercise.name,
-                    reps=r,
-                    weight=w,
-                    sets_count=1,
-                    difficulty=difficulty,
-                    volume=max(r, 1) * w,
-                    set_number=int(part["set_number"]),
-                    drop_index=int(part["drop_index"]),
-                    rpe_1_10=part.get("rpe"),
-                    planned_kg=part.get("planned_kg"),
-                    planned_reps=part.get("planned_reps"),
-                    planned_rpe=part.get("planned_rpe"),
-                    plan_source=part.get("plan_source"),
-                )
-            )
+        # Upsert FSM parts (may already be persisted mid-exercise) + stamp difficulty
+        await _upsert_logged_parts(
+            session,
+            ws,
+            exercise_id=ex_id,
+            exercise_name=exercise.name,
+            logged=logged,
+            difficulty=difficulty,
+        )
+        await _set_exercise_difficulty(
+            session,
+            ws,
+            exercise_id=ex_id,
+            exercise_name=exercise.name,
+            difficulty=difficulty,
+        )
+        db_rows = await _load_exercise_set_rows(
+            session, ws, exercise_id=ex_id, exercise_name=exercise.name
+        )
+        db_nums = {int(s.set_number or 0) for s in db_rows if int(s.set_number or 0) > 0}
+        sets_count = len(db_nums) or sets_count
 
         slot_id = data.get("replace_slot_id")
         if slot_id and not ex_id:
@@ -3960,7 +4703,7 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
 
         summary = (
             f"{ui.ICO_DONE} Записал: {ui.b(exercise.name)}\n"
-            f"{user.short_code} {format_logged_parts(logged)} {DIFFICULTY_LABELS[difficulty]}\n"
+            f"{user.display_name or user.short_code} {format_logged_parts(logged)} {DIFFICULTY_LABELS[difficulty]}\n"
             f"Следующий вес: {suggested:g} кг ({note})\n\n"
             f"{level_text}"
         )
@@ -4141,14 +4884,20 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
             user = await get_or_create_user(
                 session, callback.from_user.id, callback.from_user.full_name or "Athlete"
             )
-            result = await session.execute(
-                select(WorkoutSession)
-                .where(WorkoutSession.id == data["session_id"])
-                .options(selectinload(WorkoutSession.sets))
+            ws = None
+            if data.get("session_id"):
+                result = await session.execute(
+                    select(WorkoutSession)
+                    .where(WorkoutSession.id == data["session_id"])
+                    .options(selectinload(WorkoutSession.sets))
+                )
+                ws = result.scalar_one_or_none()
+            template = (
+                await load_template_with_exercises(session, ws.template_id)
+                if ws and ws.template_id
+                else None
             )
-            ws = result.scalar_one_or_none()
-            if ws and ws.template_id:
-                template = await load_template_with_exercises(session, ws.template_id)
+            if ws and template:
                 await _show_session_map(
                     callback.message,
                     state,
@@ -4336,6 +5085,18 @@ async def _finalize_finished_session(callback: CallbackQuery, state: FSMContext)
                     "build-day template create failed session=%s", ws.id
                 )
 
+        pin_notices: list[str] = []
+        try:
+            from app.services.working_weight import auto_adjust_after_session
+
+            pin_notices = await auto_adjust_after_session(session, user_id=user.id, ws=ws)
+        except Exception:
+            import logging
+
+            logging.getLogger("gymflex.workout").exception(
+                "working weight auto-adjust failed session=%s", ws.id
+            )
+
         show_admin = can_open_admin(user)
         db_user_id = user.id
         finished_session_id = ws.id
@@ -4359,6 +5120,8 @@ async def _finalize_finished_session(callback: CallbackQuery, state: FSMContext)
     )
     if build_day_notice:
         done_tail = f"{build_day_notice}\n\n{done_tail}"
+    if pin_notices:
+        done_tail = "\n".join(pin_notices) + f"\n\n{done_tail}"
     await callback.message.answer(
         done_tail,
         reply_markup=main_menu(user=user),
@@ -4393,6 +5156,11 @@ async def workout_back_to_map(callback: CallbackQuery, state: FSMContext) -> Non
     if not session_id:
         await callback.answer("Нет активной тренировки", show_alert=True)
         return
+    # Keep mid-exercise sets if user leaves the card without finishing
+    try:
+        await _persist_current_logged(state)
+    except Exception:
+        logger.exception("back_to_map: persist logged failed")
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -56,6 +57,20 @@ class ChatTailInboundMiddleware(BaseMiddleware):
                     content=text,
                     tg_message_id=event.message_id,
                 )
+                # Mark admin outbound reply if this is a reply-to our send.
+                try:
+                    reply = event.reply_to_message
+                    if reply is not None and reply.message_id is not None:
+                        from app.services.admin_outbound import mark_reply
+
+                        await mark_reply(
+                            session,
+                            chat_id=int(event.chat.id),
+                            reply_to_message_id=int(reply.message_id),
+                            reply_text=text,
+                        )
+                except Exception:
+                    logger.debug("outbound reply mark failed", exc_info=True)
                 await session.commit()
         except Exception:
             logger.debug("chat_tail inbound save failed", exc_info=True)
@@ -72,13 +87,24 @@ class ChatTailOutboundMiddleware(BaseRequestMiddleware):
         method: TelegramMethod[TelegramType],
     ) -> Any:
         result = await make_request(bot, method)
+        # Never block Telegram send/edit on SQLite — under load this made
+        # every button wait on chat_tail commits (felt like a dead bot).
         try:
-            await self._record(method, result)
+            asyncio.create_task(
+                self._record(method, result),
+                name="chat_tail_out",
+            )
         except Exception:
-            logger.debug("chat_tail outbound save failed", exc_info=True)
+            logger.debug("chat_tail outbound schedule failed", exc_info=True)
         return result
 
     async def _record(self, method: TelegramMethod[Any], result: Any) -> None:
+        try:
+            await self._record_inner(method, result)
+        except Exception:
+            logger.debug("chat_tail outbound save failed", exc_info=True)
+
+    async def _record_inner(self, method: TelegramMethod[Any], result: Any) -> None:
         if isinstance(method, SendMessage):
             if not _is_private_chat_id(method.chat_id):
                 return

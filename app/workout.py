@@ -2009,7 +2009,7 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
 
         summary = (
             f"{ui.ICO_DONE} Записал: {ui.b(exercise.name)}\n"
-            f"{user.short_code} {format_logged_parts(logged)} {DIFFICULTY_LABELS[difficulty]}\n"
+            f"{user.display_name or user.short_code} {format_logged_parts(logged)} {DIFFICULTY_LABELS[difficulty]}\n"
             f"Следующий вес: {suggested:g} кг ({note})\n\n"
             f"{level_text}"
         )

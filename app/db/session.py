@@ -129,6 +129,16 @@ async def _add_missing_columns(conn) -> None:
     cols = {row[1] for row in result}
     if "note" not in cols:
         await conn.execute(text("ALTER TABLE user_exercise_state ADD COLUMN note TEXT"))
+    for col, ddl in (
+        ("pinned_weight", "FLOAT"),
+        ("pinned_at", "DATETIME"),
+        ("pinned_by", "VARCHAR(16)"),
+        ("pinned_reason", "TEXT"),
+    ):
+        if col not in cols:
+            await conn.execute(
+                text(f"ALTER TABLE user_exercise_state ADD COLUMN {col} {ddl}")
+            )
 
     result = await conn.execute(text("PRAGMA table_info(users)"))
     cols = {row[1] for row in result}
@@ -172,6 +182,18 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE users ADD COLUMN ai_dest VARCHAR(16) DEFAULT 'both'")
         )
+    if "persona_slug" not in cols:
+        await conn.execute(
+            text("ALTER TABLE users ADD COLUMN persona_slug VARCHAR(64)")
+        )
+    if "ai_quota_month" not in cols:
+        await conn.execute(
+            text("ALTER TABLE users ADD COLUMN ai_quota_month INTEGER")
+        )
+    if "ai_quota_pack" not in cols:
+        await conn.execute(
+            text("ALTER TABLE users ADD COLUMN ai_quota_pack INTEGER DEFAULT 0")
+        )
     # One-shot backfill to new product defaults (flag in app_settings)
     flag = await conn.execute(
         text("SELECT value FROM app_settings WHERE key = 'ai_prefs_default_both_v1'")
@@ -198,6 +220,10 @@ async def _add_missing_columns(conn) -> None:
     if gcols and "week_digest_weekday" not in gcols:
         await conn.execute(
             text("ALTER TABLE group_chat ADD COLUMN week_digest_weekday INTEGER DEFAULT 6")
+        )
+    if gcols and "persona_slug" not in gcols:
+        await conn.execute(
+            text("ALTER TABLE group_chat ADD COLUMN persona_slug VARCHAR(64)")
         )
     if gcols and "morning_reminder_enabled" not in gcols:
         await conn.execute(
@@ -286,6 +312,47 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE coach_usage_logs ADD COLUMN response_text TEXT")
         )
+    if usage_cols and "crew_id" not in usage_cols:
+        await conn.execute(
+            text("ALTER TABLE coach_usage_logs ADD COLUMN crew_id INTEGER")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(crews)"))
+    crew_cols = {row[1] for row in result}
+    if crew_cols and "ai_quota_month" not in crew_cols:
+        await conn.execute(
+            text("ALTER TABLE crews ADD COLUMN ai_quota_month INTEGER")
+        )
+    if crew_cols and "ai_quota_pack" not in crew_cols:
+        await conn.execute(
+            text("ALTER TABLE crews ADD COLUMN ai_quota_pack INTEGER DEFAULT 0")
+        )
+    if crew_cols and "persona_slug" not in crew_cols:
+        await conn.execute(
+            text("ALTER TABLE crews ADD COLUMN persona_slug VARCHAR(64)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(agent_drafts)"))
+    ad_cols = {row[1] for row in result}
+    if ad_cols and "seed_json" not in ad_cols:
+        await conn.execute(text("ALTER TABLE agent_drafts ADD COLUMN seed_json TEXT"))
+
+    result = await conn.execute(text("PRAGMA table_info(agent_runs)"))
+    ar_cols = {row[1] for row in result}
+    if ar_cols and "ctx_chars" not in ar_cols:
+        await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN ctx_chars INTEGER"))
+    if ar_cols and "elapsed_ms" not in ar_cols:
+        await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN elapsed_ms INTEGER"))
+
+    result = await conn.execute(text("PRAGMA table_info(program_proposal_votes)"))
+    pv_cols = {row[1] for row in result}
+    if pv_cols and "stale" not in pv_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE program_proposal_votes "
+                "ADD COLUMN stale BOOLEAN DEFAULT 0"
+            )
+        )
 
     await _migrate_crews(conn)
 
@@ -298,6 +365,13 @@ async def _migrate_crews(conn) -> None:
     if user_cols and "active_crew_id" not in user_cols:
         await conn.execute(
             text("ALTER TABLE users ADD COLUMN active_crew_id INTEGER REFERENCES crews(id)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(crew_members)"))
+    cm_cols = {row[1] for row in result}
+    if cm_cols and "manual" not in cm_cols:
+        await conn.execute(
+            text("ALTER TABLE crew_members ADD COLUMN manual BOOLEAN DEFAULT 0")
         )
 
     result = await conn.execute(text("PRAGMA table_info(templates)"))

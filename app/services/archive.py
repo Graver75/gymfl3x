@@ -502,6 +502,57 @@ async def list_archive_visible(
     return out
 
 
+async def list_pool(
+    session: AsyncSession,
+    *,
+    viewer_user_id: int,
+    crew_id: int | None = None,
+    scope: str = "mine",
+) -> list[ExerciseArchive]:
+    """Scoped exercise pool for add/create menus.
+
+    scope=mine → viewer's personal «Мои упражнения» only.
+    scope=archive → shared catalog + crew mates' personal (not viewer's own).
+    """
+    scope_key = (scope or "mine").strip().lower()
+    if scope_key in {"mine", "m", "my", "moi"}:
+        return await list_archive(session, owner_user_id=viewer_user_id)
+
+    # archive: shared + mates, exclude viewer's personal (they have «Мои»)
+    owner_ids: set[int] = set()
+    if crew_id is not None:
+        from app.services.crew import crew_member_user_ids
+
+        owner_ids = await crew_member_user_ids(session, crew_id)
+        owner_ids.discard(viewer_user_id)
+
+    clauses = [ExerciseArchive.owner_user_id.is_(None)]
+    if owner_ids:
+        clauses.append(ExerciseArchive.owner_user_id.in_(owner_ids))
+    rows = list(
+        (
+            await session.execute(
+                select(ExerciseArchive)
+                .where(or_(*clauses))
+                .order_by(
+                    ExerciseArchive.owner_user_id.asc().nullsfirst(),
+                    ExerciseArchive.name,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    seen: set[str] = set()
+    out: list[ExerciseArchive] = []
+    for item in rows:
+        if item.name_key in seen:
+            continue
+        seen.add(item.name_key)
+        out.append(item)
+    return out
+
+
 async def sync_catalog(
     session: AsyncSession,
     *,

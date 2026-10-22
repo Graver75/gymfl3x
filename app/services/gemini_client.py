@@ -19,15 +19,26 @@ _BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 @dataclass
+class ToolCall:
+    """One model-requested function call (OpenAI or Gemini)."""
+
+    id: str
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass
 class GeminiResult:
     text: str | None = None
     status: str = "error"  # ok | error | 429
     prompt_tokens: int = 0
     output_tokens: int = 0
+    finish_reason: str | None = None
     error: str | None = None
     quota_id: str | None = None
     quota_value: str | None = None
     duration_sec: float = 0.0
+    tool_calls: list[ToolCall] | None = None
 
 
 def _parse_quota(details: list[Any] | None) -> tuple[str | None, str | None]:
@@ -201,11 +212,29 @@ async def generate_content(
 
 def _ok_from_body(body: dict[str, Any], duration: float) -> GeminiResult:
     text = ""
+    finish_reason: str | None = None
+    tool_calls: list[ToolCall] = []
     for cand in body.get("candidates") or []:
+        if finish_reason is None:
+            fr = cand.get("finishReason") or cand.get("finish_reason")
+            if fr:
+                finish_reason = str(fr)
         content = cand.get("content") or {}
-        for part in content.get("parts") or []:
-            if isinstance(part, dict) and part.get("text"):
+        for i, part in enumerate(content.get("parts") or []):
+            if not isinstance(part, dict):
+                continue
+            if part.get("text"):
                 text += str(part["text"])
+            fc = part.get("functionCall") or part.get("function_call")
+            if isinstance(fc, dict) and fc.get("name"):
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                tool_calls.append(
+                    ToolCall(
+                        id=f"gem_{i}_{fc['name']}",
+                        name=str(fc["name"]),
+                        args=dict(args or {}),
+                    )
+                )
     usage = body.get("usageMetadata") or body.get("usage_metadata") or {}
     prompt_tok = int(usage.get("promptTokenCount") or usage.get("prompt_token_count") or 0)
     out_tok = int(
@@ -214,18 +243,88 @@ def _ok_from_body(body: dict[str, Any], duration: float) -> GeminiResult:
         or 0
     )
     text = text.strip()
-    if not text:
+    if not text and not tool_calls:
         return GeminiResult(
             status="error",
             error="empty candidates",
             prompt_tokens=prompt_tok,
             output_tokens=out_tok,
+            finish_reason=finish_reason,
             duration_sec=duration,
         )
     return GeminiResult(
-        text=text,
+        text=text or None,
         status="ok",
         prompt_tokens=prompt_tok,
         output_tokens=out_tok,
+        finish_reason=finish_reason,
         duration_sec=duration,
+        tool_calls=tool_calls or None,
     )
+
+
+async def generate_content_tools(
+    *,
+    system: str,
+    contents: list[dict[str, Any]],
+    function_declarations: list[dict[str, Any]],
+    max_output_tokens: int = 1024,
+    model: str | None = None,
+) -> GeminiResult:
+    """Gemini generateContent with tools / functionDeclarations. Never raises."""
+    settings = get_settings()
+    key = (settings.gemini_api_key or "").strip()
+    if not key:
+        return GeminiResult(status="error", error="GEMINI_API_KEY empty")
+
+    model_id = (model or settings.gemini_model or "").strip() or "gemini-2.5-flash-lite"
+    url = f"{_BASE}/models/{model_id}:generateContent"
+
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "systemInstruction": {"parts": [{"text": system}]},
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": max(256, int(max_output_tokens)),
+        },
+        "tools": [{"functionDeclarations": function_declarations}],
+    }
+
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=settings.nn_timeout_sec) as client:
+            r = await client.post(url, params={"key": key}, json=payload)
+            body: dict[str, Any]
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+
+            if r.status_code == 429:
+                err = body.get("error") or {}
+                msg = str(err.get("message") or r.text)[:500]
+                qid, qval = _parse_quota(err.get("details"))
+                return GeminiResult(
+                    status="429",
+                    error=msg,
+                    quota_id=qid,
+                    quota_value=qval,
+                    duration_sec=time.monotonic() - started,
+                )
+            if r.status_code != 200:
+                err = body.get("error") or {}
+                msg = str(err.get("message") or r.text)[:500]
+                logger.warning("Gemini tools HTTP %s: %s", r.status_code, msg[:200])
+                return GeminiResult(
+                    status="error",
+                    error=msg,
+                    duration_sec=time.monotonic() - started,
+                )
+            return _ok_from_body(body, time.monotonic() - started)
+    except Exception as exc:
+        logger.warning("Gemini tools request failed: %s", exc)
+        return GeminiResult(
+            status="error",
+            error=str(exc)[:500],
+            duration_sec=time.monotonic() - started,
+        )

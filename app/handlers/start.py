@@ -40,8 +40,9 @@ async def _onboarding_done_welcome(message: Message, user) -> None:
     sex_label = "Ж" if user.sex == "female" else ("М" if user.sex == "male" else "—")
     text = (
         f"{ui.ICO_DONE} Готово!\n"
-        f"Код в сводке: {ui.b(user.short_code)} "
-        f"(первая буква имени, сменить можно в {ui.BTN_PROFILE})\n"
+        f"В сводках и у тренера — как {ui.b(user.display_name)}.\n"
+        f"Короткий код {ui.b(user.short_code)} "
+        f"(админка/теннис; сменить в {ui.BTN_PROFILE})\n"
         f"Пол для уровней: {ui.b(sex_label)}\n"
         f"Фаза прогрессии: {_phase_label(user.phase)}\n\n"
         "• медовый месяц (&lt;6 мес) — быстрее поднимаем вес\n"
@@ -121,6 +122,55 @@ async def _restart_onboarding(message: Message, state: FSMContext) -> None:
     )
 
 
+async def _start_chat_onboarding(message: Message, state: FSMContext, user) -> None:
+    """Skip form: ensure solo crew, open coach chat, let the agent greet."""
+    from app.keyboards import coach_chat_kb, main_menu
+    from app.services.coach_delivery import run_coach_and_reply
+    from app.services.crew import ensure_solo_crew
+    from app.states import CoachSG
+
+    async with SessionLocal() as session:
+        db_user = await get_or_create_user(
+            session,
+            message.from_user.id,  # type: ignore[union-attr]
+            message.from_user.full_name or "Athlete",  # type: ignore[union-attr]
+        )
+        await ensure_solo_crew(session, db_user)
+        await session.commit()
+        user_id = db_user.id
+
+    await state.clear()
+    await state.set_state(CoachSG.chatting)
+    await state.update_data(chat_last_ts=0)
+    await message.answer(
+        f"{ui.ICO_WAVE} Привет! Это {ui.b('Gymflex')}.\n"
+        "Напиши что угодно тренеру — он поможет собрать программу.\n"
+        "Или ответь ниже — я начну знакомство.",
+        reply_markup=main_menu(user=user),
+    )
+    await message.answer(
+        f"{ui.BTN_COACH_CHAT}\nПиши свободно — один вопрос за раз.",
+        reply_markup=coach_chat_kb(),
+    )
+    import asyncio
+
+    waiting = await message.answer(f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · старт…")
+    asyncio.create_task(
+        run_coach_and_reply(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            user_id=user_id,
+            kind="chat",
+            question=(
+                "[система] Новый пользователь только что зашёл в бота. "
+                "Поприветствуй коротко, узнай имя и цель, предложи собрать программу. "
+                "Не устраивай длинный допрос."
+            ),
+            waiting_message=waiting,
+        )
+    )
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, command: CommandObject) -> None:
     if message.from_user is None:
@@ -147,7 +197,6 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
         await state.clear()
         text = (
             f"{ui.ICO_WAVE} Привет, {ui.b(display_name)}!\n"
-            f"Код в сводке: {ui.b(short_code)}\n"
             f"Фаза: {ui.b(_phase_label(phase))}\n\n"
             "Кнопки меню внизу — /start каждый раз не нужен."
         )
@@ -162,6 +211,17 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
                 await message.answer(
                     f"Жми «{ui.b(ui.BTN_WORKOUT)}», чтобы начать лог."
                 )
+        return
+
+    # New user: AI chat onboarding when coach is online; else classic form
+    try:
+        from app.services.nn_client import NnStatus, get_nn_status
+
+        nn_status = await get_nn_status()
+    except Exception:
+        nn_status = None
+    if nn_status == NnStatus.online:
+        await _start_chat_onboarding(message, state, user)
         return
 
     # Mid-flow /start → soft restart (fresh answers)
@@ -397,3 +457,6 @@ async def onb_experience(message: Message, state: FSMContext) -> None:
     await log_action(uid, "onboarding.done", detail=short_code)
     await state.clear()
     await _onboarding_done_welcome(message, user)
+    from app.middlewares.crew_sync import schedule_crew_sync
+
+    schedule_crew_sync(message.bot, message.from_user.id, force=True)

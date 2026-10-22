@@ -619,6 +619,14 @@ async def generate_article_from_payload(
         return None
     if not payload.get("chats") and not payload.get("users"):
         return None
+    gcid = None
+    chats = payload.get("chats") or []
+    if isinstance(chats, list) and chats:
+        raw = chats[0].get("group_chat_id") or chats[0].get("id")
+        try:
+            gcid = int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            gcid = None
     return await request_coach(
         kind=KIND,
         athlete=payload,
@@ -626,6 +634,7 @@ async def generate_article_from_payload(
         history=[],
         user_id=None,
         user_label=user_label,
+        group_chat_id=gcid,
     )
 
 

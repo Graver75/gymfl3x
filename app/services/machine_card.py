@@ -20,7 +20,7 @@ from app.data.muscle_groups import (
     parse_muscle_groups,
     serialize_muscle_groups,
 )
-from app.db.models import ExerciseArchive, MachinePhotoSighting
+from app.db.models import AppSetting, ExerciseArchive, MachinePhotoSighting
 from app.db.session import SessionLocal
 from app.services.archive import list_archive_visible, name_key
 from app.services.coach_usage import is_quota_exhausted, record_usage
@@ -534,6 +534,72 @@ def format_duplicate_warning(dups: CardDuplicates) -> str:
                 lines.append(f"· {h.label_name} (сейчас узнают)")
         lines.append("Если это то же движение — возьми существующее.")
     return "\n".join(lines).strip()
+
+
+SETTING_AI_PHOTO_MAX_SIDE = "ai_photo_max_side"
+AI_PHOTO_PRESETS: tuple[int, ...] = (512, 800, 1280)
+DEFAULT_AI_PHOTO_MAX_SIDE = 800
+# Back-compat alias used by older imports / verify scripts.
+AI_PHOTO_MAX_SIDE = DEFAULT_AI_PHOTO_MAX_SIDE
+
+AI_PHOTO_LABELS: dict[int, str] = {
+    512: "Эконом",
+    800: "Баланс",
+    1280: "Макс",
+}
+
+
+def clamp_ai_photo_max_side(n: int) -> int:
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        return DEFAULT_AI_PHOTO_MAX_SIDE
+    if v in AI_PHOTO_PRESETS:
+        return v
+    # Snap to nearest preset (admin/typo safety).
+    return min(AI_PHOTO_PRESETS, key=lambda p: abs(p - v))
+
+
+def ai_photo_label(max_side: int) -> str:
+    side = clamp_ai_photo_max_side(max_side)
+    return f"{AI_PHOTO_LABELS.get(side, 'Фото')} · {side}"
+
+
+async def get_ai_photo_max_side(session: AsyncSession) -> int:
+    row = await session.get(AppSetting, SETTING_AI_PHOTO_MAX_SIDE)
+    if row and str(row.value or "").strip().isdigit():
+        return clamp_ai_photo_max_side(int(row.value))
+    return DEFAULT_AI_PHOTO_MAX_SIDE
+
+
+async def set_ai_photo_max_side(session: AsyncSession, n: int) -> int:
+    n = clamp_ai_photo_max_side(n)
+    row = await session.get(AppSetting, SETTING_AI_PHOTO_MAX_SIDE)
+    if row is None:
+        session.add(AppSetting(key=SETTING_AI_PHOTO_MAX_SIDE, value=str(n)))
+    else:
+        row.value = str(n)
+    await session.commit()
+    return n
+
+
+def pick_ai_photo(
+    sizes: Sequence[Any],
+    *,
+    max_side: int | None = None,
+) -> Any:
+    """Telegram PhotoSize for vision.
+
+    Tokenn bills images far above text; full 1280px was ~10× a text call.
+    ``max_side`` caps the long edge (admin-tunable: 512 / 800 / 1280).
+    """
+    limit = clamp_ai_photo_max_side(
+        max_side if max_side is not None else DEFAULT_AI_PHOTO_MAX_SIDE
+    )
+    fitting = [p for p in sizes if max(p.width, p.height) <= limit]
+    if fitting:
+        return max(fitting, key=lambda p: p.width * p.height)
+    return min(sizes, key=lambda p: p.width * p.height)
 
 
 def known_cards_prompt_block(cards: Sequence[dict[str, str | None]]) -> str:

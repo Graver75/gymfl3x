@@ -36,7 +36,28 @@ async def get_template_for_weekday(
     weekday: int,
     *,
     crew_id: int | None = None,
+    on_date: date | None = None,
 ) -> WorkoutTemplate | None:
+    # One-day override (agent override_today) wins over weekly schedule
+    if crew_id is not None and on_date is not None:
+        from app.db.models import CrewDayOverride
+
+        ov = (
+            await session.execute(
+                select(CrewDayOverride)
+                .where(
+                    CrewDayOverride.crew_id == crew_id,
+                    CrewDayOverride.override_date == on_date,
+                )
+                .options(
+                    selectinload(CrewDayOverride.template).selectinload(
+                        WorkoutTemplate.exercises
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if ov is not None:
+            return ov.template  # may be None → rest
     q = (
         select(ScheduleDay)
         .where(ScheduleDay.weekday == weekday)
@@ -112,7 +133,7 @@ async def send_evening_recaps(bot: Bot, settings: Settings) -> None:
                     fact_text=text,
                 )
                 if ai_block:
-                    safe_ai = ui.coach_html(ai_block)
+                    safe_ai = ui.coach_pretty_html(ai_block)
                     try:
                         await send_with_divert(
                             bot,
@@ -273,7 +294,7 @@ async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
                 await session.commit()
 
             template = await get_template_for_weekday(
-                session, weekday, crew_id=crew.id
+                session, weekday, crew_id=crew.id, on_date=today
             )
             if not template:
                 await _mark_sent(session, group.chat_id, today, "missing_nudge")
@@ -287,10 +308,10 @@ async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
                 if not user.telegram_id:
                     continue
                 text = (
-                    f"{ui.ICO_FIRE} Сегодня {ui.b(template.name)} — "
-                    f"тебя ещё нет в сводке.\n"
+                    f"{ui.ICO_FIRE} Сегодня {ui.b(template.name)}.\n"
                     f"#{ui.esc(template.hashtag)}\n\n"
-                    f"Залогируй подходы в личке, пока вечерняя сводка не ушла."
+                    f"Ты ещё не залогировал подходы за сегодня — "
+                    f"вечером в сводку попадёшь после лога в личке."
                 )
                 try:
                     await bot.send_message(
@@ -308,7 +329,7 @@ async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
                     )
             # Soft group ping if anyone missing
             if missing:
-                codes = ", ".join(ui.esc(u.short_code) for u in missing[:12])
+                names = ", ".join(ui.esc(u.display_name or u.short_code) for u in missing[:12])
                 more = f" +{len(missing) - 12}" if len(missing) > 12 else ""
                 try:
                     await send_with_divert(
@@ -318,7 +339,7 @@ async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
                         intended_label=group.title or str(group.chat_id),
                         text=(
                             f"{ui.ICO_FIRE} Ещё не в сводке #{ui.esc(template.hashtag)}: "
-                            f"{codes}{more}"
+                            f"{names}{more}"
                         ),
                     )
                     sent_any = True

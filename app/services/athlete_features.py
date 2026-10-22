@@ -382,7 +382,7 @@ async def build_athlete_snapshot(
             if not pair_key and s.exercise_name:
                 pair_key = arch_pairs.get(name_key(s.exercise_name))
             is_bw = bool(s.exercise.bodyweight) if s.exercise else False
-            if not is_bw and s.exercise_name:
+            if s.exercise is None and s.exercise_name:
                 is_bw = bool(arch_bw.get(name_key(s.exercise_name)))
             planned_kg = getattr(s, "planned_kg", None)
             planned_reps = getattr(s, "planned_reps", None)
@@ -433,44 +433,45 @@ async def build_athlete_snapshot(
             }
         )
 
-    # Adherence vs schedule for the window (this user's crew only)
-    # Never invent misses before bot launch or before the user joined.
+    # Adherence vs schedule for the window (this user's crew only).
+    # Same-week makeup allowed; empty finished sessions (no sets) ignored.
+    from app.services.streaks import iter_schedule_dates, week_flex_counts
+
     crew_id = user.active_crew_id
-    finished_dates = {ws.session_date for ws in sessions}
+    # Sessions with at least one closed exercise (logged set)
+    real_sessions = [ws for ws in sessions if ws.sets]
+    finished_dates = {ws.session_date for ws in real_sessions}
     today = date.today()
     count_from = clamp_since(since, epoch, join)
-    scheduled_days = 0
-    logged_on_schedule = 0
+
+    weekdays: set[int] = set()
     d = count_from
     while d <= today:
         tpl = await get_template_for_weekday(session, d.weekday(), crew_id=crew_id)
         if tpl:
-            scheduled_days += 1
-            if d in finished_dates:
-                logged_on_schedule += 1
+            weekdays.add(d.weekday())
         d += timedelta(days=1)
+
+    scheduled_list = iter_schedule_dates(
+        weekdays=weekdays, start=count_from, end=today
+    )
+    logged_on_schedule, scheduled_days = week_flex_counts(
+        scheduled_list, finished_dates
+    )
 
     # Last 7 calendar days — real attendance for scolding "this week"
     last_7_since = clamp_since(today - timedelta(days=6), epoch, join)
-    scheduled_7 = 0
-    logged_7 = 0
-    finished_7 = 0
-    d = last_7_since
-    while d <= today:
-        if d in finished_dates:
-            finished_7 += 1
-        tpl = await get_template_for_weekday(session, d.weekday(), crew_id=crew_id)
-        if tpl:
-            scheduled_7 += 1
-            if d in finished_dates:
-                logged_7 += 1
-        d += timedelta(days=1)
+    scheduled_7_list = iter_schedule_dates(
+        weekdays=weekdays, start=last_7_since, end=today
+    )
+    logged_7, scheduled_7 = week_flex_counts(scheduled_7_list, finished_dates)
+    finished_7 = sum(1 for d in finished_dates if last_7_since <= d <= today)
 
     first_session_date = min(finished_dates) if finished_dates else None
     logging_span_days = (
         (today - first_session_date).days + 1 if first_session_date else 0
     )
-    finished_n = len(sessions)
+    finished_n = len(real_sessions)
     # Early logging: year-window scheduled_days ≠ invented year of skips
     sparse = finished_n < 8 or logging_span_days < 28
 
@@ -479,16 +480,12 @@ async def build_athlete_snapshot(
     since_log_logged = 0
     if first_session_date is not None:
         log_from = clamp_since(first_session_date, epoch, join)
-        d = log_from
-        while d <= today:
-            tpl = await get_template_for_weekday(
-                session, d.weekday(), crew_id=crew_id
-            )
-            if tpl:
-                since_log_sched += 1
-                if d in finished_dates:
-                    since_log_logged += 1
-            d += timedelta(days=1)
+        since_list = iter_schedule_dates(
+            weekdays=weekdays, start=log_from, end=today
+        )
+        since_log_logged, since_log_sched = week_flex_counts(
+            since_list, finished_dates
+        )
    
     from app.services.plan_calibration import get_calibration_sessions
 
@@ -588,16 +585,10 @@ async def build_athlete_snapshot(
                         else None
                     )
                 ),
-                "bodyweight": bool(
-                    (st.exercise.bodyweight if st.exercise else False)
-                    or (
-                        arch_bw.get(name_key(st.exercise.name))
-                        if st.exercise and st.exercise.name
-                        else False
-                    )
-                ),
+                "bodyweight": bool(st.exercise.bodyweight) if st.exercise else False,
                 "working_weight": st.working_weight,
                 "suggested_weight": st.suggested_weight,
+                "pinned_weight": st.pinned_weight,
                 "last_reps": st.last_reps,
                 "last_sets": st.last_sets,
                 "last_difficulty": st.last_difficulty.value if st.last_difficulty else None,

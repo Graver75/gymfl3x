@@ -2,16 +2,91 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db.models import ScheduleDay, SessionStatus, WorkoutSession
+from app.db.models import ScheduleDay, SessionSet, SessionStatus, WorkoutSession
+
+
+def _iso_week(d: date) -> tuple[int, int]:
+    iso = d.isocalendar()
+    return (int(iso.year), int(iso.week))
+
+
+def iter_schedule_dates(
+    *,
+    weekdays: set[int],
+    start: date,
+    end: date,
+) -> list[date]:
+    """Calendar days in [start, end] that fall on schedule weekdays."""
+    if not weekdays or start > end:
+        return []
+    out: list[date] = []
+    d = start
+    while d <= end:
+        if d.weekday() in weekdays:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def cover_schedule_days(
+    scheduled: Iterable[date],
+    session_dates: Iterable[date],
+) -> set[date]:
+    """Which schedule days count as attended (same-week reschedule allowed).
+
+    Exact day matches first; leftover visits in the ISO week cover remaining
+    slots latest-first (Sat→Sun makeup covers Saturday).
+    """
+    by_week_slots: dict[tuple[int, int], list[date]] = defaultdict(list)
+    by_week_visits: dict[tuple[int, int], set[date]] = defaultdict(set)
+    for d in scheduled:
+        by_week_slots[_iso_week(d)].append(d)
+    for d in session_dates:
+        by_week_visits[_iso_week(d)].add(d)
+
+    covered: set[date] = set()
+    for wk, slots in by_week_slots.items():
+        visits = set(by_week_visits.get(wk, set()))
+        remaining: list[date] = []
+        for d in sorted(slots):
+            if d in visits:
+                covered.add(d)
+                visits.discard(d)
+            else:
+                remaining.append(d)
+        # Latest open slots get makeup visits first
+        for d in sorted(remaining, reverse=True):
+            if not visits:
+                break
+            visits.pop()
+            covered.add(d)
+    return covered
+
+
+def week_flex_counts(
+    scheduled: Iterable[date],
+    session_dates: Iterable[date],
+) -> tuple[int, int]:
+    """(logged, scheduled) with same-week makeup."""
+    sched_list = list(scheduled)
+    if not sched_list:
+        return 0, 0
+    covered = cover_schedule_days(sched_list, session_dates)
+    return len(covered), len(sched_list)
+
+
+def _session_has_sets():
+    return exists().where(SessionSet.session_id == WorkoutSession.id)
 
 
 async def _schedule_weekdays(
@@ -27,6 +102,30 @@ async def _schedule_weekdays(
     return {int(w) for w in rows}
 
 
+async def _finished_dates_with_sets(
+    session: AsyncSession,
+    *,
+    user_id: int | None = None,
+    user_ids: list[int] | None = None,
+    since: date,
+    until: date,
+) -> list[tuple[int, date]]:
+    """Finished sessions that have at least one logged set (closed exercise)."""
+    q = select(WorkoutSession.user_id, WorkoutSession.session_date).where(
+        WorkoutSession.status == SessionStatus.finished,
+        WorkoutSession.session_date >= since,
+        WorkoutSession.session_date <= until,
+        _session_has_sets(),
+    )
+    if user_id is not None:
+        q = q.where(WorkoutSession.user_id == user_id)
+    if user_ids is not None:
+        if not user_ids:
+            return []
+        q = q.where(WorkoutSession.user_id.in_(user_ids))
+    return list((await session.execute(q)).all())
+
+
 async def attendance_streak(
     session: AsyncSession,
     *,
@@ -34,9 +133,10 @@ async def attendance_streak(
     crew_id: int | None,
     today: date | None = None,
 ) -> int:
-    """Consecutive scheduled training days (looking back) with a finished session.
+    """Consecutive scheduled days (looking back) covered by a real session.
 
-    If today is a schedule day and not logged yet, streak still counts previous days.
+    Same-week reschedule counts; empty finished sessions do not.
+    If today is a schedule day and not covered yet, streak still counts previous days.
     Never walks before bot epoch.
     """
     from app.services.bot_epoch import clamp_since, get_bot_epoch_date
@@ -46,44 +146,21 @@ async def attendance_streak(
     epoch = await get_bot_epoch_date(session)
     weekdays = await _schedule_weekdays(session, crew_id)
     if not weekdays:
-        # Fall back: any finished session day counts
         weekdays = set(range(7))
 
     lookback_from = clamp_since(today - timedelta(days=90), epoch)
-    finished_dates = set(
-        (
-            await session.execute(
-                select(WorkoutSession.session_date).where(
-                    WorkoutSession.user_id == user_id,
-                    WorkoutSession.status == SessionStatus.finished,
-                    WorkoutSession.session_date >= lookback_from,
-                )
-            )
-        )
-        .scalars()
-        .all()
+    rows = await _finished_dates_with_sets(
+        session, user_id=user_id, since=lookback_from, until=today
     )
+    finished_dates = {d for _, d in rows}
     if not finished_dates:
         return 0
 
-    streak = 0
-    d = today
-    # If today is schedule day and not finished, start from yesterday
-    if d.weekday() in weekdays and d not in finished_dates:
-        d = d - timedelta(days=1)
-
-    for _ in range(90):
-        if d < epoch:
-            break
-        if d.weekday() not in weekdays:
-            d -= timedelta(days=1)
-            continue
-        if d in finished_dates:
-            streak += 1
-            d -= timedelta(days=1)
-            continue
-        break
-    return streak
+    scheduled = iter_schedule_dates(
+        weekdays=weekdays, start=lookback_from, end=today
+    )
+    covered = cover_schedule_days(scheduled, finished_dates)
+    return _streak_from_covered(covered, weekdays, today, floor=epoch)
 
 
 async def week_attendance_count(
@@ -93,7 +170,10 @@ async def week_attendance_count(
     crew_id: int | None,
     today: date | None = None,
 ) -> tuple[int, int]:
-    """(logged_schedule_days, expected_schedule_days) in current Mon–today week."""
+    """(logged_schedule_days, expected_schedule_days) in current Mon–today week.
+
+    Makeup within the same ISO week counts; empty sessions ignored.
+    """
     from app.services.bot_epoch import clamp_since, get_bot_epoch_date
 
     settings = get_settings()
@@ -102,47 +182,18 @@ async def week_attendance_count(
     week_start = clamp_since(today - timedelta(days=today.weekday()), epoch)
     weekdays = await _schedule_weekdays(session, crew_id)
 
-    expected = 0
-    d = week_start
-    while d <= today:
-        if not weekdays or d.weekday() in weekdays:
-            if weekdays:
-                expected += 1
-        d += timedelta(days=1)
+    rows = await _finished_dates_with_sets(
+        session, user_id=user_id, since=week_start, until=today
+    )
+    finished = {d for _, d in rows}
 
     if not weekdays:
-        # count finished days this week
-        finished = set(
-            (
-                await session.execute(
-                    select(WorkoutSession.session_date).where(
-                        WorkoutSession.user_id == user_id,
-                        WorkoutSession.status == SessionStatus.finished,
-                        WorkoutSession.session_date >= week_start,
-                        WorkoutSession.session_date <= today,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
         return len(finished), max(len(finished), 1)
 
-    finished = set(
-        (
-            await session.execute(
-                select(WorkoutSession.session_date).where(
-                    WorkoutSession.user_id == user_id,
-                    WorkoutSession.status == SessionStatus.finished,
-                    WorkoutSession.session_date >= week_start,
-                    WorkoutSession.session_date <= today,
-                )
-            )
-        )
-        .scalars()
-        .all()
+    scheduled = iter_schedule_dates(
+        weekdays=weekdays, start=week_start, end=today
     )
-    logged = sum(1 for d in finished if d.weekday() in weekdays)
+    logged, expected = week_flex_counts(scheduled, finished)
     return logged, expected
 
 
@@ -158,6 +209,7 @@ def streak_line(streak: int) -> str | None:
 class AttendanceRankRow:
     user_id: int
     code: str
+    name: str
     scheduled: int
     logged: int
     finished: int
@@ -168,6 +220,10 @@ class AttendanceRankRow:
         if self.scheduled <= 0:
             return None
         return 100.0 * self.logged / self.scheduled
+
+    @property
+    def label(self) -> str:
+        return (self.name or self.code or "?").strip()
 
 
 ATTEND_WINDOW_DAYS = 28
@@ -180,7 +236,10 @@ async def collect_attendance_ranks(
     window_days: int = ATTEND_WINDOW_DAYS,
     today: date | None = None,
 ) -> list[AttendanceRankRow]:
-    """Crew (or all) onboarded athletes ranked by schedule attendance."""
+    """Crew (or all) onboarded athletes ranked by schedule attendance.
+
+    Same-week reschedule fills schedule slots; sessions without sets ignored.
+    """
     from app.db.models import User
     from app.services.bot_epoch import (
         clamp_since,
@@ -202,38 +261,22 @@ async def collect_attendance_ranks(
     if not users:
         return []
 
-    # Schedule weekdays: for a specific crew use that; else per-user active crew.
     crew_weekdays: dict[int | None, set[int]] = {}
     if crew_id is not None:
         crew_weekdays[crew_id] = await _schedule_weekdays(session, crew_id)
 
     user_ids = [u.id for u in users]
-    finished_rows = (
-        await session.execute(
-            select(WorkoutSession.user_id, WorkoutSession.session_date).where(
-                WorkoutSession.user_id.in_(user_ids),
-                WorkoutSession.status == SessionStatus.finished,
-                WorkoutSession.session_date >= since,
-                WorkoutSession.session_date <= today,
-            )
-        )
-    ).all()
+    finished_rows = await _finished_dates_with_sets(
+        session, user_ids=user_ids, since=since, until=today
+    )
     by_user_dates: dict[int, set[date]] = {uid: set() for uid in user_ids}
     for uid, d in finished_rows:
         by_user_dates.setdefault(int(uid), set()).add(d)
 
-    # Streaks need a bit more history (still ≥ epoch)
     streak_since = clamp_since(today - timedelta(days=90), epoch)
-    streak_rows = (
-        await session.execute(
-            select(WorkoutSession.user_id, WorkoutSession.session_date).where(
-                WorkoutSession.user_id.in_(user_ids),
-                WorkoutSession.status == SessionStatus.finished,
-                WorkoutSession.session_date >= streak_since,
-                WorkoutSession.session_date <= today,
-            )
-        )
-    ).all()
+    streak_rows = await _finished_dates_with_sets(
+        session, user_ids=user_ids, since=streak_since, until=today
+    )
     streak_dates: dict[int, set[date]] = {uid: set() for uid in user_ids}
     for uid, d in streak_rows:
         streak_dates.setdefault(int(uid), set()).add(d)
@@ -249,30 +292,35 @@ async def collect_attendance_ranks(
         finished_n = len(dates)
         user_from = clamp_since(since, epoch, user_join_date(u))
         if weekdays:
-            scheduled = 0
-            logged = 0
-            d = user_from
-            while d <= today:
-                if d.weekday() in weekdays:
-                    scheduled += 1
-                    if d in dates:
-                        logged += 1
-                d += timedelta(days=1)
+            scheduled_dates = iter_schedule_dates(
+                weekdays=weekdays, start=user_from, end=today
+            )
+            logged, scheduled = week_flex_counts(scheduled_dates, dates)
+            streak_sched = iter_schedule_dates(
+                weekdays=weekdays, start=streak_since, end=today
+            )
+            streak_covered = cover_schedule_days(
+                streak_sched, streak_dates.get(uid, set())
+            )
+            streak = _streak_from_covered(
+                streak_covered, weekdays, today, floor=epoch
+            )
         else:
             scheduled = 0
             logged = finished_n
-        streak = _streak_from_dates(
-            streak_dates.get(uid, set()),
-            weekdays or set(range(7)),
-            today,
-            floor=epoch,
-        )
+            streak = _streak_from_covered(
+                dates,
+                set(range(7)),
+                today,
+                floor=epoch,
+            )
         if finished_n == 0 and scheduled == 0:
             continue
         out.append(
             AttendanceRankRow(
                 user_id=uid,
                 code=u.short_code or "?",
+                name=(u.display_name or u.short_code or "?").strip(),
                 scheduled=scheduled,
                 logged=logged,
                 finished=finished_n,
@@ -286,24 +334,25 @@ async def collect_attendance_ranks(
             -r.logged,
             -r.finished,
             -r.streak,
-            (r.code or "").lower(),
+            (r.label or "").lower(),
         )
     )
     return out
 
 
-def _streak_from_dates(
-    finished_dates: set[date],
+def _streak_from_covered(
+    covered: set[date],
     weekdays: set[int],
     today: date,
     *,
     floor: date | None = None,
 ) -> int:
-    if not finished_dates:
+    """Walk schedule days backwards; covered days (incl. week-flex) keep the streak."""
+    if not covered:
         return 0
     streak = 0
     d = today
-    if d.weekday() in weekdays and d not in finished_dates:
+    if d.weekday() in weekdays and d not in covered:
         d = d - timedelta(days=1)
     for _ in range(90):
         if floor is not None and d < floor:
@@ -311,12 +360,28 @@ def _streak_from_dates(
         if d.weekday() not in weekdays:
             d -= timedelta(days=1)
             continue
-        if d in finished_dates:
+        if d in covered:
             streak += 1
             d -= timedelta(days=1)
             continue
         break
     return streak
+
+
+# Back-compat alias used by older call sites / tests
+def _streak_from_dates(
+    finished_dates: set[date],
+    weekdays: set[int],
+    today: date,
+    *,
+    floor: date | None = None,
+) -> int:
+    if not weekdays:
+        weekdays = set(range(7))
+    start = (floor or (today - timedelta(days=90)))
+    scheduled = iter_schedule_dates(weekdays=weekdays, start=start, end=today)
+    covered = cover_schedule_days(scheduled, finished_dates)
+    return _streak_from_covered(covered, weekdays, today, floor=floor)
 
 
 def format_ranks_attendance(
@@ -350,10 +415,10 @@ def format_ranks_attendance(
 
     streak_sorted = sorted(
         (r for r in rows if r.streak > 0),
-        key=lambda r: (-r.streak, (r.code or "").lower()),
+        key=lambda r: (-r.streak, (r.label or "").lower()),
     )
     streak_line_txt = " · ".join(
-        f"<b>{ui.esc(r.code)}</b> ×{r.streak}" for r in streak_sorted[:8]
+        f"<b>{ui.esc(r.label)}</b> ×{r.streak}" for r in streak_sorted[:8]
     )
 
     lines.append("")
@@ -361,23 +426,25 @@ def format_ranks_attendance(
     lines.append(streak_line_txt or "—")
     lines.append("")
     lines.append(
-        "<i>Сортировка: % явки по дням с шаблоном → визиты → серия. "
-        "Счёт только с запуска бота / даты входа в бота — раньше не считаем. "
+        "<i>Сортировка: % явки по слотам расписания → визиты → серия. "
+        "Перенос в рамках недели (сб→вс) не прогул. "
+        "Пустые сессии без подходов не считаем. "
+        "Счёт только с запуска бота / даты входа в бота. "
         "Без шаблона — по числу тренировок.</i>"
     )
     return "\n".join(lines)
 
 
 def _attend_line(r: AttendanceRankRow, ui: Any) -> str:
-    code = ui.esc(r.code)
+    label = ui.esc(r.label)
     if r.scheduled > 0:
         pct = r.pct if r.pct is not None else 0.0
         core = (
-            f"<b>{code}</b> — <code>{r.logged}/{r.scheduled}</code> "
+            f"<b>{label}</b> — <code>{r.logged}/{r.scheduled}</code> "
             f"(<code>{pct:.0f}%</code>)"
         )
     else:
-        core = f"<b>{code}</b> — <code>{r.finished}</code> трен."
+        core = f"<b>{label}</b> — <code>{r.finished}</code> трен."
     if r.streak > 0:
         core += f" · {ui.ICO_FIRE}{r.streak}"
     return core

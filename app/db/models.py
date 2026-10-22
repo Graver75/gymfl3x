@@ -92,6 +92,11 @@ class User(Base):
     ai_session_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     ai_week_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     ai_dest: Mapped[str] = mapped_column(String(16), default="both")  # dm | group | both
+    # Coach persona slug (bot_personas.slug); None → global default / female default
+    persona_slug: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # AI quota: monthly limit override (NULL = AppSetting default solo); pack survives months
+    ai_quota_month: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_quota_pack: Mapped[int] = mapped_column(Integer, default=0)
     active_crew_id: Mapped[int | None] = mapped_column(
         ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -115,6 +120,13 @@ class Crew(Base):
     name: Mapped[str] = mapped_column(String(128), default="Тусовка")
     kind: Mapped[CrewKind] = mapped_column(
         Enum(CrewKind), default=CrewKind.group, index=True
+    )
+    # AI quota for group crews only (solo uses user.ai_quota_*)
+    ai_quota_month: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_quota_pack: Mapped[int] = mapped_column(Integer, default=0)
+    # Coach persona for group digests / chat_group; None → global default
+    persona_slug: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -155,6 +167,8 @@ class CrewMember(Base):
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
+    # Granted by admin: Telegram chat sync never removes it
+    manual: Mapped[bool] = mapped_column(Boolean, default=False)
 
     crew: Mapped[Crew] = relationship(back_populates="members")
     user: Mapped[User] = relationship()
@@ -175,6 +189,8 @@ class GroupChat(Base):
     recap_hour: Mapped[int] = mapped_column(Integer, default=22)
     week_digest_hour: Mapped[int] = mapped_column(Integer, default=20)
     week_digest_weekday: Mapped[int] = mapped_column(Integer, default=6)  # 0=Mon .. 6=Sun
+    # Coach persona for group digests / chat_group; None → global default
+    persona_slug: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -283,6 +299,11 @@ class UserExerciseState(Base):
     last_difficulty: Mapped[Difficulty | None] = mapped_column(Enum(Difficulty), nullable=True)
     hard_streak: Mapped[int] = mapped_column(Integer, default=0)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Calibrated working weight: set by the athlete or auto-adjusted; AI must respect it
+    pinned_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pinned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pinned_by: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    pinned_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -507,6 +528,27 @@ class NnDialogMessage(Base):
     user: Mapped[User] = relationship(back_populates="nn_dialog_messages")
 
 
+class NnGroupDialogMessage(Base):
+    """Shared group-thread with the bot (replies/@mentions from all members)."""
+
+    __tablename__ = "nn_group_dialog_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("group_chat.id", ondelete="CASCADE"), index=True
+    )
+    author_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16))  # user | assistant
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    author: Mapped[User | None] = relationship()
+
+
 class NnCoachMemory(Base):
     """Long-term coach notes (ChatGPT-style memory), separate from dialog tail."""
 
@@ -648,6 +690,8 @@ class CoachUsageLog(Base):
     provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # Group-kind attribution (session_group / week_group / chat_group / article)
+    crew_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     user_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
@@ -711,6 +755,27 @@ class MachinePhotoSighting(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class BotPersona(Base):
+    """Configurable coach personality (tone/style only — facts stay in CORE_RULES)."""
+
+    __tablename__ = "bot_personas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(128))
+    style_text: Mapped[str] = mapped_column(Text, default="")
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
     )
 
 
@@ -794,6 +859,67 @@ class ChatTailMessage(Base):
     )
 
 
+class CrewDayOverride(Base):
+    """One-day schedule override for a crew (does not change weekly schedule)."""
+
+    __tablename__ = "crew_day_overrides"
+    __table_args__ = (
+        UniqueConstraint("crew_id", "override_date", name="uq_crew_day_override"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), index=True
+    )
+    override_date: Mapped[date] = mapped_column(Date, index=True)
+    # NULL template_id = rest day
+    template_id: Mapped[int | None] = mapped_column(
+        ForeignKey("templates.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    crew: Mapped[Crew] = relationship()
+    template: Mapped["WorkoutTemplate | None"] = relationship()
+
+
+class AgentDraft(Base):
+    """Per-user AI agent program draft (chat tools). One open draft per user."""
+
+    __tablename__ = "agent_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    # NULL → brand-new solo program (new_name used on apply)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    new_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Snapshot of live program at open time (for diff)
+    base_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Starting draft at open (pending vote or live) — for rebase onto concurrent amends
+    seed_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="open", index=True
+    )  # open | submitted | applied | discarded
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    user: Mapped[User] = relationship()
+    crew: Mapped["Crew | None"] = relationship()
+
+
 class ProgramProposal(Base):
     """Draft program change waiting for a unanimous crew vote."""
 
@@ -840,9 +966,189 @@ class ProgramProposalVote(Base):
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     vote: Mapped[str] = mapped_column(String(8))
+    # True after package content changed — «Да» must be re-confirmed
+    stale: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
     proposal: Mapped[ProgramProposal] = relationship(back_populates="votes")
     user: Mapped[User] = relationship()
+
+
+class AdminOpDraft(Base):
+    """Staged admin-chat mutation: apply only after explicit confirm."""
+
+    __tablename__ = "admin_op_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    admin_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    args_json: Mapped[str] = mapped_column(Text, default="{}")
+    summary: Mapped[str] = mapped_column(String(400), default="")
+    status: Mapped[str] = mapped_column(
+        String(16), default="open", index=True
+    )  # open | applied | discarded
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    admin: Mapped[User] = relationship()
+
+
+class AgentQuickReply(Base):
+    """Inline quick-reply buttons suggested after an agent message."""
+
+    __tablename__ = "agent_quick_replies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    label: Mapped[str] = mapped_column(String(64))
+    question: Mapped[str] = mapped_column(String(256))
+    kind: Mapped[str] = mapped_column(String(16), default="chat")  # chat | chat_group
+    group_chat_db_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    crew_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    user: Mapped[User] = relationship()
+
+
+class AgentRun(Base):
+    """One agent turn with tool-call trace for admin debugging."""
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kind: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submitted_draft_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actions_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    steps_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    final_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ctx_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    elapsed_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    user: Mapped[User | None] = relationship()
+
+
+class UserBugReport(Base):
+    """User-submitted bug reports via report_bug agent tool."""
+
+    __tablename__ = "user_bug_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), default="chat", index=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    group_chat_db_id: Mapped[int | None] = mapped_column(
+        ForeignKey("group_chat.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(120), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    context_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="open", index=True
+    )  # open | closed
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    closed_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    user: Mapped[User] = relationship(foreign_keys=[user_id])
+    crew: Mapped["Crew | None"] = relationship()
+    group_chat: Mapped["GroupChat | None"] = relationship()
+    closed_by: Mapped[User | None] = relationship(foreign_keys=[closed_by_admin_id])
+
+
+class BotErrorLog(Base):
+    """Unhandled handler crashes for admin-chat debugging (not NN/agent)."""
+
+    __tablename__ = "bot_error_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    exc_type: Mapped[str] = mapped_column(String(128), index=True)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    traceback: Mapped[str | None] = mapped_column(Text, nullable=True)
+    update_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    handler: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    telegram_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    callback_data: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    message_text: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    user: Mapped[User | None] = relationship()
+
+
+class AdminOutboundMessage(Base):
+    """Admin-initiated DM/group send for status + reply tracking."""
+
+    __tablename__ = "admin_outbound_messages"
+    __table_args__ = (
+        Index("ix_admin_outbound_chat_msg", "chat_id", "tg_message_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    admin_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    dest_kind: Mapped[str] = mapped_column(String(16))  # dm | group
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    group_chat_db_id: Mapped[int | None] = mapped_column(
+        ForeignKey("group_chat.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    text: Mapped[str] = mapped_column(Text)
+    tg_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="sent", index=True
+    )  # sent | failed | blocked
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    replied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reply_preview: Mapped[str | None] = mapped_column(String(280), nullable=True)
+
+    admin: Mapped[User] = relationship(foreign_keys=[admin_user_id])
+    user: Mapped[User | None] = relationship(foreign_keys=[user_id])
+    group_chat: Mapped[GroupChat | None] = relationship()

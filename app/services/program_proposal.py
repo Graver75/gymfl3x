@@ -22,6 +22,8 @@ from app.db.models import (
     GroupChat,
     ScheduleDay,
     TemplateExercise,
+    UserExerciseState,
+    UserExerciseWeekPlan,
     WorkoutTemplate,
 )
 from app.services.program_changelog import log_program_change
@@ -207,10 +209,246 @@ async def open_proposal(session: AsyncSession, crew_id: int):
             ProgramProposal.crew_id == crew_id,
             ProgramProposal.status.in_(OPEN_STATUSES),
         )
-        .order_by(ProgramProposal.id.asc())
+        .order_by(ProgramProposal.id.desc())
         .limit(1)
     )
     return (await session.execute(q)).scalar_one_or_none()
+
+
+async def cancel_open_proposals(
+    session: AsyncSession,
+    crew_id: int,
+    *,
+    bot: Any | None = None,
+    reason: str = "Заменено новым черновиком.",
+    except_ids: set[int] | frozenset[int] | None = None,
+) -> list[int]:
+    """Cancel draft/voting proposals for crew; optionally disable old vote messages."""
+    from app.db.models import ProgramProposal
+
+    skip = except_ids or frozenset()
+    rows = list(
+        (
+            await session.execute(
+                select(ProgramProposal).where(
+                    ProgramProposal.crew_id == crew_id,
+                    ProgramProposal.status.in_(OPEN_STATUSES),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now = datetime.now(timezone.utc)
+    cancelled: list[int] = []
+    for row in rows:
+        if int(row.id) in skip:
+            continue
+        row.status = "cancelled"
+        row.closed_at = now
+        touch(row)
+        cancelled.append(int(row.id))
+        if (
+            bot is not None
+            and row.group_chat_id is not None
+            and row.group_message_id is not None
+        ):
+            try:
+                blurb = (row.blurb or "").strip()
+                text = (
+                    f"{blurb}\n\n—\n{reason}" if blurb else reason
+                )
+                await bot.edit_message_text(
+                    text,
+                    chat_id=row.group_chat_id,
+                    message_id=row.group_message_id,
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                logger.debug(
+                    "cancel proposal message edit failed id=%s",
+                    row.id,
+                    exc_info=True,
+                )
+    return cancelled
+
+
+async def load_proposal_votes(
+    session: AsyncSession, proposal_id: int
+) -> dict[int, str]:
+    """Return user_id → yes|no|yes_stale."""
+    from app.db.models import ProgramProposalVote
+
+    rows = (
+        await session.execute(
+            select(ProgramProposalVote).where(
+                ProgramProposalVote.proposal_id == proposal_id
+            )
+        )
+    ).scalars().all()
+    out: dict[int, str] = {}
+    for r in rows:
+        uid = int(r.user_id)
+        vote = str(r.vote)
+        if vote == "yes" and bool(getattr(r, "stale", False)):
+            out[uid] = "yes_stale"
+        else:
+            out[uid] = vote
+    return out
+
+
+async def mark_votes_stale_on_amend(
+    session: AsyncSession, proposal_id: int
+) -> dict[str, int]:
+    """Policy B: keep «Да» as stale (must reconfirm); drop «Нет»."""
+    from app.db.models import ProgramProposalVote
+
+    rows = list(
+        (
+            await session.execute(
+                select(ProgramProposalVote).where(
+                    ProgramProposalVote.proposal_id == proposal_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    stale_n = 0
+    cleared_no = 0
+    for r in rows:
+        if r.vote == "no":
+            await session.delete(r)
+            cleared_no += 1
+        elif r.vote == "yes":
+            r.stale = True
+            stale_n += 1
+    return {"stale": stale_n, "cleared_no": cleared_no}
+
+
+def voters_from_members(members: list[CrewMember]) -> list[dict[str, Any]]:
+    return [
+        {"id": m.user.id, "name": m.user.display_name}
+        for m in members
+        if m.user is not None
+    ]
+
+
+UPDATE_NOTE = (
+    "_Пакет обновлён — прошлые «Да» нужно подтвердить, «Нет» сброшены._"
+)
+
+
+def compact_program(data: dict[str, Any]) -> dict[str, Any]:
+    """Short program view for tool results (keys + names + targets)."""
+    days: list[dict[str, Any]] = []
+    name_by_key: dict[str, str] = {}
+    for t in data.get("templates") or []:
+        key = str(t.get("key") or "")
+        name = str(t.get("name") or "день")
+        if key:
+            name_by_key[key] = name
+        exs = []
+        for ex in t.get("exercises") or []:
+            row = {
+                "ex_key": ex.get("key"),
+                "name": ex.get("name"),
+                "sets": sets_label(ex),
+            }
+            ss = (ex.get("superset_pair_key") or "").strip()
+            if ss:
+                row["superset"] = ss
+            exs.append(row)
+        days.append({"day_key": key, "name": name, "exercises": exs})
+    sched: dict[str, str | None] = {}
+    raw_sched = data.get("schedule") or empty_schedule()
+    for i in range(7):
+        k = str(i)
+        tkey = raw_sched.get(k)
+        sched[WEEKDAY_SHORT[i]] = name_by_key.get(tkey) if tkey else None
+    return {"days": days, "schedule": sched}
+
+
+def rebase_draft(
+    seed: dict[str, Any],
+    agent: dict[str, Any],
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply agent's edits (seed→agent) onto concurrent current proposal draft."""
+    import copy
+
+    def _norm(obj: Any) -> str:
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+
+    result = copy.deepcopy(current)
+    seed_tpls = {t.get("key"): t for t in (seed.get("templates") or []) if t.get("key")}
+    agent_tpls = {t.get("key"): t for t in (agent.get("templates") or []) if t.get("key")}
+    # Drop templates agent removed (were in seed, gone in agent)
+    result["templates"] = [
+        t
+        for t in (result.get("templates") or [])
+        if not (
+            t.get("key") in seed_tpls
+            and t.get("key") not in agent_tpls
+        )
+    ]
+    cur_keys = {t.get("key") for t in result["templates"]}
+    for key, atpl in agent_tpls.items():
+        stpl = seed_tpls.get(key)
+        changed = stpl is None or _norm(stpl) != _norm(atpl)
+        if not changed:
+            continue
+        if key in cur_keys:
+            for i, t in enumerate(result["templates"]):
+                if t.get("key") == key:
+                    result["templates"][i] = copy.deepcopy(atpl)
+                    break
+        else:
+            result["templates"].append(copy.deepcopy(atpl))
+            cur_keys.add(key)
+    seed_sched = seed.get("schedule") or empty_schedule()
+    agent_sched = agent.get("schedule") or empty_schedule()
+    cur_sched = result.setdefault("schedule", empty_schedule())
+    for i in range(7):
+        k = str(i)
+        if agent_sched.get(k) != seed_sched.get(k):
+            cur_sched[k] = agent_sched.get(k)
+    return result
+
+
+async def refresh_voting_message(
+    bot: Any,
+    proposal: Any,
+    *,
+    votes: dict[int, str],
+    note: str | None = None,
+) -> None:
+    """Edit the group vote message in place; keep keyboard when no closing footer."""
+    if proposal.group_chat_id is None or proposal.group_message_id is None:
+        return
+    from app.handlers.proposal import _voters, render_post
+    from app.keyboards import proposal_vote_kb
+
+    voters = _voters(proposal.voter_ids_json)
+    blurb = (proposal.blurb or "").strip()
+    if note:
+        blurb = f"{blurb}\n\n{note}" if blurb else note
+    text = render_post(blurb, voters, votes)
+    try:
+        await bot.edit_message_text(
+            text,
+            chat_id=proposal.group_chat_id,
+            message_id=proposal.group_message_id,
+            reply_markup=proposal_vote_kb(proposal.id),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.debug(
+            "refresh voting message failed id=%s",
+            getattr(proposal, "id", None),
+            exc_info=True,
+        )
 
 
 def _targets_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
@@ -342,19 +580,10 @@ def diff_is_empty(diff: dict[str, Any]) -> bool:
 
 
 def fallback_blurb(crew_name: str, diff: dict[str, Any]) -> str:
-    lines = [f"Предлагаю обновить программу тусовки «{crew_name}»."]
-    changes = [str(x) for x in (diff.get("lines") or [])]
-    lines.append("")
-    if not changes:
-        lines.append("Отличий от текущей программы нет.")
-    else:
-        for item in changes[:20]:
-            lines.append(f"— {item}")
-        if len(changes) > 20:
-            lines.append(f"— и ещё {len(changes) - 20}")
-    lines.append("")
-    lines.append("Если все нажмут «Да», программа станет такой. Один «Нет» — оставляем как есть.")
-    return "\n".join(lines).strip()
+    from app.services.program_diff_format import format_vote_blurb
+
+    # Markdown markers — render_post → coach_html turns them into Telegram HTML
+    return format_vote_blurb(crew_name, diff, html=False)
 
 
 def clean_blurb(text: str | None) -> str:
@@ -581,6 +810,66 @@ def _same_targets(a: TemplateExercise, spec: dict[str, Any]) -> bool:
     )
 
 
+async def _purge_exercise_children(
+    session: AsyncSession, exercise_ids: list[int]
+) -> None:
+    """Drop non-null FK children before deleting exercises (SQLite ORM SET NULL bug)."""
+    ids = [int(x) for x in exercise_ids if x]
+    if not ids:
+        return
+    await session.execute(
+        sa_delete(UserExerciseState).where(UserExerciseState.exercise_id.in_(ids))
+    )
+    await session.execute(
+        sa_delete(UserExerciseWeekPlan).where(
+            UserExerciseWeekPlan.exercise_id.in_(ids)
+        )
+    )
+    await session.flush()
+
+
+_EX_META_FIELDS = ("machine_name", "muscle_groups", "superset_pair_key", "bodyweight")
+_EX_TARGET_FIELDS = ("target_sets", "target_reps_min", "target_reps_max", "weight_step")
+
+
+def _norm_field(field: str, value: Any) -> Any:
+    if field == "bodyweight":
+        return bool(value)
+    if field in _EX_TARGET_FIELDS:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _draft_changed(
+    spec: dict[str, Any], base_ex: dict[str, Any] | None, fields: tuple[str, ...]
+) -> bool:
+    """True if the draft edited any of `fields` vs the snapshot it was opened from."""
+    if base_ex is None:
+        return True
+    return any(
+        _norm_field(f, spec.get(f)) != _norm_field(f, base_ex.get(f)) for f in fields
+    )
+
+
+def _base_exercises_by_live_id(base: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    for tpl in (base or {}).get("templates") or []:
+        for ex in tpl.get("exercises") or []:
+            lid = ex.get("live_id")
+            if lid:
+                try:
+                    out[int(lid)] = ex
+                except (TypeError, ValueError):
+                    continue
+    return out
+
+
 async def _sync_exercises(
     session: AsyncSession,
     tpl: WorkoutTemplate,
@@ -588,7 +877,11 @@ async def _sync_exercises(
     *,
     actor_user_id: int | None,
     crew_id: int,
+    base_by_live: dict[int, dict[str, Any]] | None = None,
 ) -> None:
+    # Avoid async lazy-load during flush (MissingGreenlet on fresh templates)
+    if "exercises" not in tpl.__dict__:
+        await session.refresh(tpl, attribute_names=["exercises"])
     live = {ex.id: ex for ex in list(tpl.exercises)}
     seen: set[int] = set()
     for i, spec in enumerate(specs):
@@ -623,7 +916,10 @@ async def _sync_exercises(
             )
             continue
         seen.add(ex.id)
+        base_ex = (base_by_live or {}).get(int(ex.id))
         new_name = str(spec.get("name") or ex.name)[:128]
+        if base_ex is not None and not _draft_changed(spec, base_ex, ("name",)):
+            new_name = ex.name
         if ex.name != new_name:
             old_name = ex.name
             ex.name = new_name
@@ -638,7 +934,8 @@ async def _sync_exercises(
                 detail=f"{old_name} → {new_name}",
                 crew_id=crew_id,
             )
-        if not _same_targets(ex, spec):
+        targets_edited = _draft_changed(spec, base_ex, _EX_TARGET_FIELDS)
+        if targets_edited and not _same_targets(ex, spec):
             before = sets_label(
                 {
                     "target_sets": ex.target_sets,
@@ -678,13 +975,15 @@ async def _sync_exercises(
             )
         else:
             ex.position = i
-        ex.machine_name = spec.get("machine_name")
-        ex.muscle_groups = spec.get("muscle_groups")
-        ex.superset_pair_key = spec.get("superset_pair_key")
-        ex.bodyweight = bool(spec.get("bodyweight"))
-    for lid, ex in live.items():
-        if lid in seen:
-            continue
+        for field in _EX_META_FIELDS:
+            if not _draft_changed(spec, base_ex, (field,)):
+                continue
+            value = spec.get(field)
+            setattr(ex, field, bool(value) if field == "bodyweight" else value)
+    removed = [ex for lid, ex in live.items() if lid not in seen]
+    if removed:
+        await _purge_exercise_children(session, [ex.id for ex in removed])
+    for ex in removed:
         await log_program_change(
             session,
             action="ex.remove",
@@ -698,10 +997,23 @@ async def _sync_exercises(
         await session.delete(ex)
 
 
-async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int | None) -> None:
-    """Replace the crew's live program with the draft. Caller commits."""
-    draft = parse_draft(proposal.draft_json)
-    crew_id = int(proposal.crew_id)
+async def apply_draft_dict(
+    session: AsyncSession,
+    crew_id: int,
+    draft: dict[str, Any],
+    actor_user_id: int | None,
+    *,
+    detail: str | None = None,
+    upsert_custom_archive: bool = True,
+    base: dict[str, Any] | None = None,
+) -> None:
+    """Replace the crew's live program with the draft dict. Caller commits.
+
+    With `base` (snapshot the draft was opened from), exercise fields the draft
+    did not edit keep their current live values instead of the stale snapshot.
+    """
+    base_by_live = _base_exercises_by_live_id(base) if base else None
+    draft = parse_draft(dump_draft(draft) if isinstance(draft, dict) else (draft or "{}"))
     live_rows = (
         await session.execute(
             select(WorkoutTemplate)
@@ -717,6 +1029,30 @@ async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int |
     for day in old_days:
         tpl = by_id.get(day.template_id)
         old_sched[int(day.weekday)] = (day.template_id, tpl.name if tpl else "?")
+
+    if upsert_custom_archive and actor_user_id is not None:
+        from app.services.archive import upsert_archive_for_actor
+
+        for tpl_spec in draft.get("templates") or []:
+            for ex in tpl_spec.get("exercises") or []:
+                if not ex.get("custom"):
+                    continue
+                try:
+                    await upsert_archive_for_actor(
+                        session,
+                        str(ex.get("name") or "Упражнение"),
+                        actor_user_id=actor_user_id,
+                        is_superadmin=False,
+                        machine_name=ex.get("machine_name"),
+                        muscle_groups=ex.get("muscle_groups"),
+                        bodyweight=bool(ex.get("bodyweight")),
+                        target_sets=int(ex.get("target_sets") or 3),
+                        target_reps_min=int(ex.get("target_reps_min") or 8),
+                        target_reps_max=int(ex.get("target_reps_max") or 12),
+                        weight_step=float(ex.get("weight_step") or 2.5),
+                    )
+                except Exception:
+                    logger.debug("custom archive upsert skipped", exc_info=True)
 
     key_to_row: dict[str, WorkoutTemplate] = {}
     kept: set[int] = set()
@@ -763,13 +1099,17 @@ async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int |
             list(spec.get("exercises") or []),
             actor_user_id=actor_user_id,
             crew_id=crew_id,
+            base_by_live=base_by_live,
         )
 
     await session.execute(sa_delete(ScheduleDay).where(ScheduleDay.crew_id == crew_id))
     for tid, row in list(by_id.items()):
         if tid in kept:
             continue
-        for ex in list(row.exercises):
+        doomed = list(row.exercises)
+        if doomed:
+            await _purge_exercise_children(session, [ex.id for ex in doomed])
+        for ex in doomed:
             await log_program_change(
                 session,
                 action="ex.remove",
@@ -824,6 +1164,24 @@ async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int |
                 crew_id=crew_id,
             )
 
+    log_detail = (detail or "agent.apply")[:2000]
+    action = (
+        "proposal.approved"
+        if detail and "предложение" in detail
+        else "agent.apply"
+    )
+    await log_program_change(
+        session,
+        action=action,
+        actor_user_id=actor_user_id,
+        detail=log_detail,
+        crew_id=crew_id,
+    )
+
+
+async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int | None) -> None:
+    """Replace the crew's live program with the proposal draft. Caller commits."""
+    draft = parse_draft(proposal.draft_json)
     try:
         stored = json.loads(proposal.diff_json or "{}")
         summary_lines = stored.get("lines") or []
@@ -832,10 +1190,112 @@ async def apply_draft(session: AsyncSession, proposal: Any, actor_user_id: int |
     detail = f"предложение #{proposal.id}"
     if summary_lines:
         detail = (detail + ": " + "; ".join(str(x) for x in summary_lines))[:2000]
-    await log_program_change(
+    await apply_draft_dict(
         session,
-        action="proposal.approved",
-        actor_user_id=actor_user_id,
+        int(proposal.crew_id),
+        draft,
+        actor_user_id,
         detail=detail,
-        crew_id=crew_id,
+        upsert_custom_archive=False,
     )
+
+
+async def force_close_proposal(
+    session: AsyncSession,
+    proposal_id: int,
+    *,
+    accept: bool,
+    actor_user_id: int,
+    admin_label: str = "админ",
+) -> dict[str, Any]:
+    """Admin force: accept+apply or reject a voting proposal. Caller commits."""
+    from sqlalchemy import text
+
+    from app import ui_copy as ui
+    from app.db.models import ProgramProposal, ProgramProposalVote
+
+    await session.execute(
+        text(
+            "UPDATE program_proposals SET status='closing' "
+            "WHERE id=:id AND status='voting'"
+        ),
+        {"id": int(proposal_id)},
+    )
+    proposal = (
+        await session.execute(
+            select(ProgramProposal)
+            .where(ProgramProposal.id == int(proposal_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if proposal is None or proposal.status != "closing":
+        return {"ok": False, "error": "Голосование не активно или уже закрыто."}
+
+    vote_rows = list(
+        (
+            await session.execute(
+                select(ProgramProposalVote).where(
+                    ProgramProposalVote.proposal_id == int(proposal_id)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    votes = await load_proposal_votes(session, int(proposal_id))
+    label = (admin_label or "админ").strip() or "админ"
+    now = datetime.now(timezone.utc)
+    if accept:
+        await apply_draft(session, proposal, actor_user_id)
+        proposal.status = "accepted"
+        proposal.closed_at = now
+        touch(proposal)
+        footer = ui.b(f"Принято админом ({ui.esc(label)}) — программу обновили.")
+    else:
+        proposal.status = "rejected"
+        proposal.closed_at = now
+        touch(proposal)
+        footer = ui.b(
+            f"Отклонено админом ({ui.esc(label)}). Живая программа без изменений."
+        )
+    return {
+        "ok": True,
+        "status": proposal.status,
+        "proposal_id": int(proposal.id),
+        "crew_id": int(proposal.crew_id),
+        "footer": footer,
+        "votes": votes,
+        "vote_n": len(vote_rows),
+        "group_chat_id": proposal.group_chat_id,
+        "group_message_id": proposal.group_message_id,
+        "blurb": proposal.blurb,
+        "voter_ids_json": proposal.voter_ids_json,
+    }
+
+
+async def cancel_proposal_id(
+    session: AsyncSession,
+    proposal_id: int,
+    *,
+    reason: str = "Снято админом.",
+) -> dict[str, Any]:
+    """Cancel one open draft/voting proposal without applying. Caller commits."""
+    from app.db.models import ProgramProposal
+
+    proposal = await session.get(ProgramProposal, int(proposal_id))
+    if proposal is None:
+        return {"ok": False, "error": "Предложение не найдено."}
+    if proposal.status not in OPEN_STATUSES:
+        return {"ok": False, "error": f"Статус уже «{proposal.status}»."}
+    proposal.status = "cancelled"
+    proposal.closed_at = datetime.now(timezone.utc)
+    touch(proposal)
+    return {
+        "ok": True,
+        "proposal_id": int(proposal.id),
+        "crew_id": int(proposal.crew_id),
+        "reason": reason,
+        "group_chat_id": proposal.group_chat_id,
+        "group_message_id": proposal.group_message_id,
+        "blurb": proposal.blurb,
+    }

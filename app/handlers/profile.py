@@ -14,6 +14,7 @@ from app.keyboards import (
     profile_ai_kb,
     profile_ai_memory_kb,
     profile_kb,
+    profile_persona_kb,
     profile_progress_kb,
     profile_ranks_kb,
     profile_reset_confirm_kb,
@@ -50,7 +51,9 @@ async def _require_user(message: Message):
             message.from_user.full_name or "Athlete",
         )
         if not user.onboarding_done:
-            await message.answer("Сначала /start — нужно пройти онбординг.")
+            await message.answer(
+                "Сначала познакомься с тренером — просто напиши мне."
+            )
             return None
         return user
 
@@ -160,6 +163,27 @@ async def _nn_line() -> str:
     return format_nn_status_line(await get_nn_status())
 
 
+async def _persona_title_for(user) -> str:
+    from app.services.personas import resolve_persona
+
+    async with SessionLocal() as session:
+        pv = await resolve_persona(session, kind="chat", user_id=user.id)
+    if getattr(user, "persona_slug", None):
+        return pv.title
+    return f"{pv.title} (деф.)"
+
+
+async def _profile_settings_kb(user):
+    log_level = getattr(user, "log_level", None) or LogLevel.minimal
+    title = await _persona_title_for(user)
+    return profile_kb(
+        user.phase,
+        log_level,
+        sex=getattr(user, "sex", None),
+        persona_title=title,
+    )
+
+
 @router.message(Command("profile"))
 @router.message(F.text == ui.BTN_PROFILE)
 async def show_profile(message: Message, state: FSMContext) -> None:
@@ -176,7 +200,7 @@ async def show_profile(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         "Настройки профиля:",
-        reply_markup=profile_kb(user.phase, log_level, sex=getattr(user, "sex", None)),
+        reply_markup=await _profile_settings_kb(user),
     )
 
 
@@ -208,7 +232,7 @@ async def set_phase(callback: CallbackQuery) -> None:
     if callback.message:
         await callback.message.edit_text(
             text + "\n\nФаза, пол и детализация лога — кнопки ниже.",
-            reply_markup=profile_kb(phase, log_level, sex=sex),
+            reply_markup=await _profile_settings_kb(user),
         )
     await callback.answer("Фаза сохранена")
 
@@ -241,7 +265,7 @@ async def set_log_level(callback: CallbackQuery) -> None:
     if callback.message:
         await callback.message.edit_text(
             text + "\n\nФаза, пол и детализация лога — кнопки ниже.",
-            reply_markup=profile_kb(phase, level, sex=sex),
+            reply_markup=await _profile_settings_kb(user),
         )
     await callback.answer(f"Лог: {ui.LOG_LEVEL_LABELS.get(level.value, level.value)}")
 
@@ -269,7 +293,7 @@ async def set_sex(callback: CallbackQuery) -> None:
     await log_action(uid, "profile.sex", detail=sex)
     await callback.message.edit_text(
         text + "\n\nФаза, пол и детализация лога — кнопки ниже.",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
     await callback.answer("Пол сохранён")
 
@@ -442,16 +466,95 @@ async def profile_home_cb(callback: CallbackQuery) -> None:
         if not user.onboarding_done:
             await callback.answer("Сначала /start", show_alert=True)
             return
-        log_level = getattr(user, "log_level", None) or LogLevel.minimal
         text = _profile_text(user, nn_line=await _nn_line())
-        phase = user.phase
-        sex = getattr(user, "sex", None)
     await callback.message.edit_text(
         text + "\n\nФаза, пол и детализация лога — кнопки ниже.\n"
         "Вес: /weight · Стаж: /experience",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "profile:persona")
+async def profile_persona_menu(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    from app.services.personas import list_personas, persona_view
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        if not user.onboarding_done:
+            await callback.answer("Сначала /start", show_alert=True)
+            return
+        rows = await list_personas(session, include_inactive=False)
+        entries = [
+            {"slug": r.slug, "title": persona_view(r).title} for r in rows
+        ]
+        cur = (user.persona_slug or "").strip() or None
+    await callback.message.edit_text(
+        "Стиль тренера — тон ответов ИИ в личке.\n"
+        "«По умолчанию»: для Ж — bestie, иначе общий дефолт.",
+        reply_markup=profile_persona_kb(entries, current_slug=cur),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "profile:persona:clear")
+async def profile_persona_clear(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    from app.services.personas import set_user_persona
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        await set_user_persona(session, user.id, None)
+        user.persona_slug = None
+        text = _profile_text(user, nn_line=await _nn_line())
+    await log_action(user.id, "profile.persona", detail="default")
+    await callback.message.edit_text(
+        text + "\n\nФаза, пол и детализация лога — кнопки ниже.",
+        reply_markup=await _profile_settings_kb(user),
+    )
+    await callback.answer("Стиль: по умолчанию")
+
+
+@router.callback_query(F.data.startswith("profile:persona:set:"))
+async def profile_persona_set(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    slug = callback.data.split(":")[-1].strip()
+    if not slug:
+        await callback.answer("Пусто")
+        return
+    from app.services.personas import set_user_persona
+
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.full_name or "Athlete",
+        )
+        try:
+            await set_user_persona(session, user.id, slug)
+            user.persona_slug = slug
+        except ValueError as e:
+            await callback.answer(str(e)[:180], show_alert=True)
+            return
+        text = _profile_text(user, nn_line=await _nn_line())
+    await log_action(user.id, "profile.persona", detail=slug)
+    await callback.message.edit_text(
+        text + "\n\nФаза, пол и детализация лога — кнопки ниже.",
+        reply_markup=await _profile_settings_kb(user),
+    )
+    await callback.answer(f"Стиль: {slug}")
 
 
 @router.callback_query(F.data == "profile:ai")
@@ -736,7 +839,7 @@ async def profile_reset_ok(callback: CallbackQuery) -> None:
         f"заметок: {stats['note_logs']}.\n\n"
         + text
         + "\n\nФаза, пол и детализация лога — кнопки ниже.",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
     await callback.message.answer(
         "Можно начинать с чистого листа.",
@@ -787,7 +890,7 @@ async def profile_save_name(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         "Настройки профиля:",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
 
 
@@ -836,7 +939,7 @@ async def profile_save_code(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         "Настройки профиля:",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
 
 
@@ -888,7 +991,7 @@ async def profile_save_age(message: Message, state: FSMContext) -> None:
     )
     await message.answer(
         "Настройки профиля:",
-        reply_markup=profile_kb(phase, log_level, sex=sex),
+        reply_markup=await _profile_settings_kb(user),
     )
 
 

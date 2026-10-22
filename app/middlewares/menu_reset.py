@@ -20,6 +20,7 @@ MAIN_MENU_TEXTS = frozenset(
         ui.BTN_COACH,
         ui.BTN_TENNIS,
         ui.BTN_ADMIN,
+        ui.BTN_ADM_CHAT_MENU,
         ui.BTN_SETTINGS,
     }
 )
@@ -27,6 +28,10 @@ MAIN_MENU_TEXTS = frozenset(
 
 class ClearStateOnMenuMiddleware(BaseMiddleware):
     """Menu buttons always win over a stuck mid-flow FSM state.
+
+    Must be registered as *outer* message middleware so FSM is cleared
+    before handler filters run. As inner middleware, state-bound chat
+    handlers still matched and swallowed «Админка» (first press no-op).
 
     Exception: onboarding — clearing would drop answers mid-flow and leave
     the user with onboarding_done=False and empty FSM (common «ошибка»).
