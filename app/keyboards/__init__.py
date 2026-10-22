@@ -130,6 +130,16 @@ def profile_kb(
         ]
     )
     rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_WEIGHT, callback_data="profile:edit:weight"
+            ),
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_HEIGHT, callback_data="profile:edit:height"
+            ),
+        ]
+    )
+    rows.append(
         [InlineKeyboardButton(text=ui.BTN_PROFILE_PROGRESS, callback_data="profile:progress")]
     )
     rows.append(

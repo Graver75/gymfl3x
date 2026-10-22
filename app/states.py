@@ -85,6 +85,7 @@ class ProfileSG(StatesGroup):
     edit_name = State()
     edit_code = State()
     edit_age = State()
+    edit_height = State()
     add_coach_memory = State()
 
 

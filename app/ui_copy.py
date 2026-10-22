@@ -450,6 +450,8 @@ BTN_PROFILE_RESET_OK = "🗑️ Да, обнулить всё"
 BTN_PROFILE_EDIT_NAME = "✏️ Имя"
 BTN_PROFILE_EDIT_CODE = "🏷 Код"
 BTN_PROFILE_EDIT_AGE = "🎂 Возраст"
+BTN_PROFILE_EDIT_WEIGHT = "⚖️ Вес"
+BTN_PROFILE_EDIT_HEIGHT = "📏 Рост"
 
 BTN_OPEN_BOT = "🚀 Открыть бота"
 BTN_CHECKIN_SKIP = "⏭️ Пропустить чекин"
