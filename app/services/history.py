@@ -580,9 +580,9 @@ def format_pr_line(pr: dict) -> str:
             return f"PR: {pr['best_reps']} повт"
         return ""
     return (
-        f"PR: {pr['best_weight']:g} кг"
+        f"PR: макс. вес {pr['best_weight']:g} кг"
         + (
-            f", лучший сет {pr['best_set_weight']:g}×{pr['best_reps']}"
+            f", лучший сет по объёму {pr['best_set_weight']:g}×{pr['best_reps']}"
             if pr.get("best_reps") is not None
             else ""
         )

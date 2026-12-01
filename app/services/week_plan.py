@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import ui_copy as ui
@@ -1088,22 +1088,59 @@ def _norm_key(s: str | None) -> str:
     return re.sub(r"\s+", " ", (s or "").replace("ё", "е").lower()).strip()
 
 
+# Explicit renames only. Do not merge exercises that merely share a generic
+# machine_name («палка», «бабочка») — those are different movements.
+EXERCISE_NAME_SYNONYMS: tuple[frozenset[str], ...] = (
+    frozenset(
+        {
+            "Хаммер плечи",
+            "Hammer Strength плечи",
+            "Hammer Strength  плечи",
+        }
+    ),
+)
+
+
+def history_names_for(exercise_name: str) -> set[str]:
+    """Template name plus explicit synonyms (normalized-key match)."""
+    key = _norm_key(exercise_name)
+    names = {exercise_name}
+    for group in EXERCISE_NAME_SYNONYMS:
+        if key in {_norm_key(n) for n in group}:
+            names |= set(group)
+            break
+    return names
+
+
+def _set_matches_exercise(ex: TemplateExercise, ss: SessionSet) -> bool:
+    if ex.id is not None and ss.exercise_id == ex.id:
+        return True
+    keys = {_norm_key(n) for n in history_names_for(ex.name)}
+    return _norm_key(ss.exercise_name) in keys
+
+
 async def last_logged_sets(
     session: AsyncSession, user_id: int, exs: list[TemplateExercise]
 ) -> dict[int, list[dict[str, Any]]]:
     """Per template exercise: main sets of the athlete's latest session on it.
 
-    Matches by exercise name, or by another exercise on the same machine
-    («Хаммер плечи» ↔ «Hammer Strength плечи»). Empty → never done.
+    Matches by exercise id or name, plus explicit synonyms only
+    («Хаммер плечи» ↔ «Hammer Strength плечи»). Does not treat a shared
+    machine_name as the same exercise. Empty → never done.
     """
-    names_by_machine: dict[str, set[str]] = {}
+    if not exs:
+        return {}
+    ids = {ex.id for ex in exs if ex.id is not None}
+    all_names: set[str] = set()
     for ex in exs:
-        m = _norm_key(ex.machine_name)
-        if m:
-            names_by_machine.setdefault(m, set()).add(ex.name)
-    all_names = {ex.name for ex in exs}
-    for names in names_by_machine.values():
-        all_names |= names
+        all_names |= history_names_for(ex.name)
+    match_clauses = []
+    if ids:
+        match_clauses.append(SessionSet.exercise_id.in_(ids))
+    if all_names:
+        match_clauses.append(SessionSet.exercise_name.in_(all_names))
+    if not match_clauses:
+        return {ex.id: [] for ex in exs}
     rows = (
         await session.execute(
             select(SessionSet, WorkoutSession.session_date)
@@ -1111,22 +1148,25 @@ async def last_logged_sets(
             .where(
                 WorkoutSession.user_id == user_id,
                 WorkoutSession.status == SessionStatus.finished,
-                SessionSet.exercise_name.in_(all_names),
+                or_(*match_clauses),
             )
         )
     ).all()
-    by_name: dict[str, dict[date, list[SessionSet]]] = {}
+
+    # (exercise.id) -> date -> sets
+    by_ex_date: dict[int, dict[date, list[SessionSet]]] = {ex.id: {} for ex in exs}
     for ss, d in rows:
-        by_name.setdefault(ss.exercise_name, {}).setdefault(d, []).append(ss)
+        for ex in exs:
+            if _set_matches_exercise(ex, ss):
+                by_ex_date[ex.id].setdefault(d, []).append(ss)
 
     out: dict[int, list[dict[str, Any]]] = {}
     for ex in exs:
-        names = {ex.name} | names_by_machine.get(_norm_key(ex.machine_name), set())
-        days = [(d, sets) for n in names for d, sets in (by_name.get(n) or {}).items()]
+        days = by_ex_date.get(ex.id) or {}
         if not days:
             out[ex.id] = []
             continue
-        _d, sets = max(days, key=lambda x: x[0])
+        _d, sets = max(days.items(), key=lambda x: x[0])
         by_set: dict[int, list[SessionSet]] = {}
         for s in sets:
             by_set.setdefault(int(s.set_number or 0), []).append(s)
@@ -1160,7 +1200,7 @@ def guard_plan_sets(
     · number of sets = program target_sets;
     · pinned working weight → every set is exactly that kg;
     · no drop below last time's working weight if last time was clean
-      (no drop-sets, every set ≥ minimum reps); otherwise at most −30 %.
+      (no drop-sets, every set ≥ minimum reps); otherwise floor at 70% of last (do not go lower).
     Returns (sets, replacement advice when weight was corrected).
     """
     target = int(ex.target_sets or 0)
@@ -1193,7 +1233,7 @@ def guard_plan_sets(
             f"Держи не меньше {last_kg:g} кг — прошлый раз все подходы были чистыми."
         )
     else:
-        note = f"Прошлый раз было тяжело ({last_kg:g} кг) — сбрось максимум до {floor:g} кг."
+        note = f"Прошлый раз было тяжело ({last_kg:g} кг) — не ставь ниже {floor:g} кг."
     return sets, note
 
 
