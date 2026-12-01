@@ -18,6 +18,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from app.services.clock import today_in_bot_tz
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -105,7 +106,7 @@ def backups_due(
     interval_days: int = DEFAULT_INTERVAL_DAYS,
 ) -> bool:
     """True if an automatic backup should run today (every interval_days)."""
-    day = today or date.today()
+    day = today or today_in_bot_tz()
     if not last_cron_date:
         return True
     try:
@@ -717,7 +718,7 @@ def format_backups_home_html(
         else:
             try:
                 last = date.fromisoformat(str(last_cron_date).strip())
-                left = max(1, interval_days - (date.today() - last).days)
+                left = max(1, interval_days - (today_in_bot_tz() - last).days)
                 lines.append(f"<i>следующий авто через ~{left} дн</i>")
             except ValueError:
                 pass

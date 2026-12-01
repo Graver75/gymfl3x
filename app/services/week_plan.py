@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
+from app.services.clock import today_in_bot_tz
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -325,7 +326,7 @@ def monday_of(d: date) -> date:
 
 def target_week_start(today: date | None = None) -> date:
     """Week the plan applies to: current Mon–Sun, or next week if Sat/Sun (digest day)."""
-    today = today or date.today()
+    today = today or today_in_bot_tz()
     this_monday = monday_of(today)
     if today.weekday() >= 5:  # Sat/Sun → upcoming week
         return this_monday + timedelta(days=7)
@@ -333,7 +334,7 @@ def target_week_start(today: date | None = None) -> date:
 
 
 def current_week_start(today: date | None = None) -> date:
-    return monday_of(today or date.today())
+    return monday_of(today or today_in_bot_tz())
 
 
 def parse_sets_json(raw: str | None) -> list[dict[str, Any]]:

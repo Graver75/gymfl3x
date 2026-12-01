@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from app.services.clock import today_in_bot_tz
 from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select
@@ -56,7 +57,7 @@ async def get_bot_epoch_date(session: AsyncSession | None = None) -> date:
     else:
         async with SessionLocal() as s:
             found = await _load(s)
-    _cached_epoch = found or date.today()
+    _cached_epoch = found or today_in_bot_tz()
     return _cached_epoch
 
 

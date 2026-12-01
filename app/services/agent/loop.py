@@ -11,6 +11,7 @@ from typing import Any
 from app.config import get_settings
 from app.db.session import SessionLocal
 from app.services.agent.context import AgentContext
+from app.services.llm_retry import agent_max_tokens, should_retry_empty_or_length
 from app.services.agent.drafts import get_open_draft
 from app.services.agent.gf_action import parse_gf_actions
 from app.services.agent.quick_btns import GF_BTNS_PROMPT
@@ -1000,7 +1001,7 @@ async def _native_loop(
     if spec is None:
         return AgentTurnResult(status="error", error="no_provider")
 
-    tokens = 2048
+    tokens = agent_max_tokens(getattr(ctx, "kind", None))
     from app import ui_copy as ui
 
     if spec.kind == "gemini":
@@ -1032,6 +1033,33 @@ async def _native_loop(
             gemini_declarations=decls if spec.kind == "gemini" else None,
             max_tokens=tokens,
         )
+        if should_retry_empty_or_length(
+            status=result.status,
+            error=result.error,
+            finish_reason=result.finish_reason,
+            text=result.text,
+            tool_calls=result.tool_calls,
+            output_tokens=result.output_tokens,
+            max_tokens=tokens,
+        ):
+            logger.warning(
+                "retrying LLM after empty/length-cut finish_reason=%s "
+                "kind=%s output_tokens=%s max_tokens=%s error=%s",
+                result.finish_reason,
+                getattr(ctx, "kind", None),
+                result.output_tokens,
+                tokens,
+                result.error,
+            )
+            used_pid, result = await generate_with_provider_tools(
+                provider_id=provider_id,
+                system=system,
+                messages=openai_msgs,
+                tools=tools_schema,
+                gemini_contents=contents if spec.kind == "gemini" else None,
+                gemini_declarations=decls if spec.kind == "gemini" else None,
+                max_tokens=tokens,
+            )
         await _log_usage(
             session=ctx.session,
             status=result.status,
@@ -1199,13 +1227,39 @@ async def _text_loop(
             on_progress,
             f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· думаю…",
         )
+        tokens = agent_max_tokens(getattr(ctx, "kind", None))
         used_pid, result = await generate_with_provider(
             provider_id=provider_id,
             system=system,
             user_text=current_user,
             history=hist,
-            max_tokens=2048,
+            max_tokens=tokens,
         )
+        if should_retry_empty_or_length(
+            status=result.status,
+            error=result.error,
+            finish_reason=result.finish_reason,
+            text=result.text,
+            tool_calls=getattr(result, "tool_calls", None),
+            output_tokens=result.output_tokens,
+            max_tokens=tokens,
+        ):
+            logger.warning(
+                "retrying text LLM after empty/length-cut finish_reason=%s "
+                "kind=%s output_tokens=%s max_tokens=%s error=%s",
+                result.finish_reason,
+                getattr(ctx, "kind", None),
+                result.output_tokens,
+                tokens,
+                result.error,
+            )
+            used_pid, result = await generate_with_provider(
+                provider_id=provider_id,
+                system=system,
+                user_text=current_user,
+                history=hist,
+                max_tokens=tokens,
+            )
         await _log_usage(
             session=ctx.session,
             status=result.status,
