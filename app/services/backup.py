@@ -129,6 +129,45 @@ def backups_dir(settings: Settings | None = None) -> Path:
     return out
 
 
+# Official Bot API limit for sending documents (50 MB).
+TELEGRAM_BOT_UPLOAD_LIMIT = 50 * 1024 * 1024
+
+
+def resolve_backup_zip(stem: str, settings: Settings | None = None) -> Path | None:
+    """Map a short stem from callback data to a zip inside backups_dir.
+
+    The file may not exist yet. Returns None if the stem is empty, contains
+    illegal characters, or would resolve outside the backups directory.
+    """
+    raw = stem or ""
+    safe = "".join(c for c in raw if c.isalnum() or c in {"_", "-"})
+    if not safe or safe != raw:
+        return None
+    out_dir = backups_dir(settings).resolve()
+    target = (out_dir / f"gymflex_{safe}.zip").resolve()
+    try:
+        target.relative_to(out_dir)
+    except ValueError:
+        return None
+    if target.parent != out_dir:
+        return None
+    if not target.name.startswith("gymflex_") or target.suffix != ".zip":
+        return None
+    return target
+
+
+def format_backup_download_caption(path: Path, man: dict[str, Any] | None = None) -> str:
+    from app import ui_copy as ui
+
+    size = path.stat().st_size
+    created = (man or {}).get("created_at")
+    when = ui.format_user_datetime(created) if created else "—"
+    return (
+        f"{ui.BTN_ADM_BACKUP_DOWNLOAD} {ui.esc(path.name)}\n"
+        f"{ui.esc(format_size(size))} · {ui.esc(when)}"
+    )
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
