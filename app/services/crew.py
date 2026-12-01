@@ -229,11 +229,18 @@ async def set_active_program(session: AsyncSession, user: User, crew_id: int) ->
 
 
 async def set_program_access(
-    session: AsyncSession, user: User, crew_id: int, enabled: bool
+    session: AsyncSession,
+    user: User,
+    crew_id: int,
+    enabled: bool,
+    *,
+    make_active: bool = True,
 ) -> bool:
     """Admin grant/revoke of one program; other memberships untouched. No commit.
 
-    Granted rows are ``manual`` so chat sync keeps them. Returns True on change.
+    Granted rows are ``manual`` so chat sync keeps them. On grant, the program
+    becomes active unless ``make_active`` is False. Returns True on a membership
+    change (activation-only is still performed when requested).
     """
     row = (
         await session.execute(
@@ -243,14 +250,18 @@ async def set_program_access(
         )
     ).scalar_one_or_none()
     if enabled:
+        changed = False
         if row is not None:
-            if row.manual:
-                return False
-            row.manual = True
-            return True
-        session.add(CrewMember(crew_id=crew_id, user_id=user.id, manual=True))
-        await session.flush()
-        return True
+            if not row.manual:
+                row.manual = True
+                changed = True
+        else:
+            session.add(CrewMember(crew_id=crew_id, user_id=user.id, manual=True))
+            await session.flush()
+            changed = True
+        if make_active:
+            await set_active_program(session, user, crew_id)
+        return changed
     if row is None:
         return False
     await session.delete(row)

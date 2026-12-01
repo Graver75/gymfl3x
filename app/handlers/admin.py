@@ -3737,10 +3737,12 @@ async def adm_retention(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 def _backup_stem_path(stem: str):
-    from app.services.backup import backups_dir
+    from app.services.backup import backups_dir, resolve_backup_zip
 
-    safe = "".join(c for c in stem if c.isalnum() or c in {"_", "-"})
-    return backups_dir() / f"gymflex_{safe}.zip"
+    path = resolve_backup_zip(stem)
+    if path is not None:
+        return path
+    return backups_dir() / "__invalid__.zip"
 
 
 async def _render_backups_home(message, *, edit: bool = True) -> None:
@@ -4001,6 +4003,48 @@ async def adm_bak_view(callback: CallbackQuery) -> None:
         reply_markup=admin_backup_detail_kb(stem),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:bak:dl:"))
+async def adm_bak_dl(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    stem = callback.data.split(":")[-1]
+    from aiogram.types import FSInputFile
+
+    from app.services.backup import (
+        TELEGRAM_BOT_UPLOAD_LIMIT,
+        format_backup_download_caption,
+        format_size,
+        read_manifest,
+        resolve_backup_zip,
+    )
+
+    path = resolve_backup_zip(stem)
+    if path is None or not path.is_file():
+        await callback.answer("Файл не найден", show_alert=True)
+        return
+    size = path.stat().st_size
+    if size > TELEGRAM_BOT_UPLOAD_LIMIT:
+        await callback.answer(
+            f"Архив слишком большой для Telegram ({format_size(size)}, лимит 50 МБ).",
+            show_alert=True,
+        )
+        return
+    await callback.answer("Отправляю…")
+    caption = format_backup_download_caption(path, read_manifest(path) or {})
+    try:
+        await callback.message.answer_document(
+            document=FSInputFile(path),
+            caption=caption,
+        )
+    except Exception as exc:
+        await callback.message.answer(
+            f"❌ Не удалось отправить архив: {ui.esc(str(exc)[:300])}"
+        )
 
 
 @router.callback_query(F.data.startswith("adm:bak:del:"))

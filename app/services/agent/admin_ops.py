@@ -217,7 +217,12 @@ async def _preview_body(
             uid = int(args["user_id"])
             crew_id = int(args["crew_id"])
             enabled = bool(args.get("enabled"))
-            make_active = bool(args.get("make_active"))
+            if not enabled:
+                make_active = False
+            elif "make_active" not in args:
+                make_active = True
+            else:
+                make_active = bool(args.get("make_active"))
             user = await session.get(User, uid)
             crew = await session.get(Crew, crew_id)
             name = user.display_name if user else f"#{uid}"
@@ -473,7 +478,12 @@ async def apply_draft(
             uid = int(args["user_id"])
             crew_id = int(args["crew_id"])
             enabled = bool(args.get("enabled"))
-            make_active = bool(args.get("make_active"))
+            if not enabled:
+                make_active = False
+            elif "make_active" not in args:
+                make_active = True
+            else:
+                make_active = bool(args.get("make_active"))
             user = await session.get(User, uid)
             crew = await session.get(Crew, crew_id)
             if user is None:
@@ -496,7 +506,9 @@ async def apply_draft(
                         "ok": False,
                         "error": "Это единственная программа — сначала выдай другую.",
                     }
-            changed = await set_program_access(session, user, crew_id, enabled)
+            changed = await set_program_access(
+                session, user, crew_id, enabled, make_active=make_active
+            )
             activated = False
             warn = ""
             if enabled and make_active:

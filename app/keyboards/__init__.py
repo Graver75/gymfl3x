@@ -1613,6 +1613,7 @@ def admin_backup_history_kb(items: list, *, page: int = 0) -> InlineKeyboardMark
 def admin_backup_detail_kb(stem: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [btn(ui.BTN_ADM_BACKUP_DOWNLOAD, f"adm:bak:dl:{stem}")],
             [btn("🗑️ Удалить", f"adm:bak:del:{stem}")],
             [btn(ui.BTN_BACK, "adm:bak:hist:0")],
         ]

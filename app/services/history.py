@@ -11,6 +11,7 @@ from app.db.models import ExerciseNoteLog, SessionSet, SessionStatus, WorkoutSes
 from app.services.archive import name_key
 from app.services.progression import DIFFICULTY_LABELS, format_segment, format_session_exercise
 from app import ui_copy as ui
+from app.services.clock import today_in_bot_tz
 
 
 @dataclass
@@ -579,9 +580,9 @@ def format_pr_line(pr: dict) -> str:
             return f"PR: {pr['best_reps']} повт"
         return ""
     return (
-        f"PR: {pr['best_weight']:g} кг"
+        f"PR: макс. вес {pr['best_weight']:g} кг"
         + (
-            f", лучший сет {pr['best_set_weight']:g}×{pr['best_reps']}"
+            f", лучший сет по объёму {pr['best_set_weight']:g}×{pr['best_reps']}"
             if pr.get("best_reps") is not None
             else ""
         )
@@ -646,7 +647,7 @@ async def format_athlete_week(session: AsyncSession, user_id: int, *, days: int 
 
     user = await session.get(User, user_id)
     label = athlete_label(user) if user else f"#{user_id}"
-    since = date.today() - timedelta(days=days - 1)
+    since = today_in_bot_tz() - timedelta(days=days - 1)
     result = await session.execute(
         select(WorkoutSession)
         .where(
