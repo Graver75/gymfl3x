@@ -2922,6 +2922,7 @@ async def _add_archive_to_program(
             muscle_groups=item.muscle_groups,
             superset_pair_key=item.superset_pair_key,
             bodyweight=bool(item.bodyweight),
+            timed=bool(getattr(item, "timed", False)),
             archive_owner_id=item.owner_user_id,
         )
         if added is None:

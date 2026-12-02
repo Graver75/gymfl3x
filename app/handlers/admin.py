@@ -1446,6 +1446,7 @@ async def apply_archive_to_template(
             muscle_groups=getattr(item, "muscle_groups", None),
             superset_pair_key=getattr(item, "superset_pair_key", None),
             bodyweight=bool(getattr(item, "bodyweight", False)),
+            timed=bool(getattr(item, "timed", False)),
             archive_owner_id=item.owner_user_id,
         )
         added_name = item.name
@@ -2309,7 +2310,9 @@ async def adm_ex_delete_ok(callback: CallbackQuery, state: FSMContext) -> None:
             muscle_groups=ex.muscle_groups,
             superset_pair_key=ex.superset_pair_key,
             bodyweight=bool(ex.bodyweight),
+            timed=bool(getattr(ex, "timed", False)),
             overwrite_targets=True,
+            overwrite_timed=True,
         )
         states = (
             await session.execute(
@@ -2761,9 +2764,10 @@ async def adm_machine_photo_use_existing(
                 weight_step=item.weight_step,
                 machine_name=item.machine_name,
                 muscle_groups=item.muscle_groups,
-                bodyweight=bool(item.bodyweight),
-                # Keep existing pool (shared / owner); don't spawn a parallel personal copy
-                archive_owner_id=item.owner_user_id,
+                        bodyweight=bool(item.bodyweight),
+                        timed=bool(getattr(item, "timed", False)),
+                        # Keep existing pool (shared / owner); don't spawn a parallel personal copy
+                        archive_owner_id=item.owner_user_id,
             )
             if added is None:
                 await callback.answer(msg, show_alert=True)
@@ -2870,6 +2874,7 @@ async def adm_machine_photo_confirm(callback: CallbackQuery, state: FSMContext) 
                         machine_name=item.machine_name,
                         muscle_groups=item.muscle_groups,
                         bodyweight=bool(item.bodyweight),
+                        timed=bool(getattr(item, "timed", False)),
                         archive_owner_id=item.owner_user_id,
                     )
                     if added is None:
