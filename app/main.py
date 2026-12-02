@@ -301,6 +301,19 @@ async def main() -> None:
         misfire_grace_time=900,
         coalesce=True,
     )
+
+    from app.services.coach_ask import expire_due_asks
+
+    scheduler.add_job(
+        expire_due_asks,
+        "interval",
+        minutes=1,
+        args=[bot],
+        id="agent_ask_timeout",
+        replace_existing=True,
+        misfire_grace_time=120,
+        coalesce=True,
+    )
     scheduler.start()
     logger.info(
         "Scheduler started (tz=%s) morning@min0 missing_nudge@min8 "

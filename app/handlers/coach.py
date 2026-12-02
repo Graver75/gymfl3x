@@ -185,6 +185,12 @@ async def dispatch_coach_chat(
     if not text:
         return False
 
+    from app.services.coach_ask import maybe_resume_ask_from_message
+
+    # A pending ask_user eats the reply before the per-chat cooldown.
+    if await maybe_resume_ask_from_message(message, accept_new_question=True) == "stop":
+        return True
+
     data = await state.get_data()
     last_ts = float(data.get("chat_last_ts") or 0)
     now = time.monotonic()

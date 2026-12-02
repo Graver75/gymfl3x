@@ -163,7 +163,8 @@ async def _deliver_coach_parts(
     waiting_message: Message | None,
     parts: list,
     reply_markup,
-) -> None:
+    send_kwargs: dict | None = None,
+) -> Message | None:
     """Edit the placeholder with the first text part, then send the rest.
 
     A wide table is a photo. If Telegram rejects the HTML, that piece is
@@ -195,9 +196,41 @@ async def _deliver_coach_parts(
 
     markup_left = reply_markup
     used_edit = False
+    anchor: Message | None = None
+    extra = dict(send_kwargs or {})
+
+    async def _send_new(html: str | None, plain: str, *, kw: dict) -> Message | None:
+        """HTML first, then plain text. Drop reply threading if Telegram rejects it."""
+        plain_text = (plain or html_to_plain(html or "") or html or "")[
+            :TELEGRAM_MESSAGE_LIMIT
+        ]
+
+        async def _once(*, use_html: bool, threaded: bool) -> Message:
+            sk = extra if threaded else {}
+            if use_html:
+                return await bot.send_message(chat_id, html or "", **kw, **sk)
+            return await bot.send_message(
+                chat_id, plain_text, parse_mode=None, **kw, **sk
+            )
+
+        try:
+            return await _once(use_html=True, threaded=True)
+        except Exception as exc:
+            logger.warning("Coach HTML send failed, plain fallback: %s", exc)
+            try:
+                return await _once(use_html=False, threaded=True)
+            except Exception:
+                if not extra:
+                    logger.exception("Coach chunk send failed")
+                    return None
+                try:
+                    return await _once(use_html=False, threaded=False)
+                except Exception:
+                    logger.exception("Coach chunk send failed")
+                    return None
 
     async def _send_text(html: str, plain: str) -> bool:
-        nonlocal markup_left, used_edit, waiting_message
+        nonlocal markup_left, used_edit, waiting_message, anchor
         kw: dict = {}
         if markup_left is not None:
             kw["reply_markup"] = markup_left
@@ -205,6 +238,8 @@ async def _deliver_coach_parts(
         if waiting_message is not None and not used_edit:
             try:
                 await waiting_message.edit_text(html, **kw)
+                if markup_left is not None or anchor is None:
+                    anchor = waiting_message
                 markup_left = None
                 used_edit = True
                 return True
@@ -214,27 +249,21 @@ async def _deliver_coach_parts(
                     await waiting_message.edit_text(
                         plain_text, parse_mode=None, **kw
                     )
+                    if markup_left is not None or anchor is None:
+                        anchor = waiting_message
                     markup_left = None
                     used_edit = True
                     return True
                 except Exception:
                     logger.exception("Coach plain edit failed")
                     waiting_message = None
-        try:
-            await bot.send_message(chat_id, html, **kw)
-            markup_left = None
-            return True
-        except Exception as exc:
-            logger.warning("Coach HTML send failed, plain fallback: %s", exc)
-            try:
-                await bot.send_message(
-                    chat_id, plain_text, parse_mode=None, **kw
-                )
-                markup_left = None
-                return True
-            except Exception:
-                logger.exception("Coach chunk send failed")
-                return False
+        sent = await _send_new(html, plain_text, kw=kw)
+        if sent is None:
+            return False
+        if kw.get("reply_markup") is not None or anchor is None:
+            anchor = sent
+        markup_left = None
+        return True
 
     for part in parts:
         if isinstance(part, PhotoSegment):
@@ -242,11 +271,14 @@ async def _deliver_coach_parts(
             if markup_left is not None:
                 kw["reply_markup"] = markup_left
             try:
-                await bot.send_photo(
+                sent_photo = await bot.send_photo(
                     chat_id,
                     BufferedInputFile(part.png, filename="table.png"),
                     **kw,
+                    **extra,
                 )
+                if markup_left is not None or anchor is None:
+                    anchor = sent_photo
                 markup_left = None
                 continue
             except Exception:
@@ -256,12 +288,13 @@ async def _deliver_coach_parts(
                 ) or [part.alt_html[:TELEGRAM_MESSAGE_LIMIT]]
                 for chunk in alt_chunks:
                     if not await _send_text(chunk, html_to_plain(chunk)):
-                        return
+                        return anchor
             continue
         if not isinstance(part, TextSegment) or not part.html.strip():
             continue
         if not await _send_text(part.html, part.plain):
-            return
+            return anchor
+    return anchor
 
 
 async def run_coach_and_reply(
@@ -439,9 +472,25 @@ async def run_coach_and_reply(
         agent_followups: list[dict[str, str]] = []
         agent_panel: str | None = None
         agent_op_draft_id: int | None = None
+        message_thread_id = getattr(waiting_message, "message_thread_id", None)
+        reply_to_message_id = None
+        replied = getattr(waiting_message, "reply_to_message", None)
+        if replied is not None:
+            reply_to_message_id = getattr(replied, "message_id", None)
+
         async with typing_indicator(bot, chat_id):
             if kind in _AGENT_KINDS:
+                from app.services.agent.live import supersede_waiting_asks
                 from app.services.agent.loop import run_agent_turn
+
+                try:
+                    async with SessionLocal() as sup_session:
+                        await supersede_waiting_asks(
+                            sup_session, user_id=user_id, chat_id=chat_id
+                        )
+                        await sup_session.commit()
+                except Exception:
+                    logger.debug("supersede pending ask failed", exc_info=True)
 
                 agent = await run_agent_turn(
                     user_id=user_id,
@@ -460,7 +509,19 @@ async def run_coach_and_reply(
                     bot=bot,
                     chat_id=chat_id,
                     group_chat_db_id=group_chat_db_id,
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
                 )
+                if getattr(agent, "status", None) == "waiting_user":
+                    await _remember_ask_turn(
+                        kind=kind,
+                        user_id=user_id,
+                        group_chat_db_id=group_chat_db_id,
+                        question=question,
+                        ask_text=getattr(agent, "ask_text", None),
+                    )
+                    await _dismiss_waiting(waiting_message)
+                    return
                 raw = agent.text
                 submitted_draft_id = agent.submitted_draft_id
                 agent_actions = list(agent.actions or [])
@@ -875,12 +936,19 @@ async def run_coach_and_reply(
                     reply_markup = None
 
             outbound = expand_outbound(segments)
+            from app.services.agent.live import thread_kwargs
+
             await _deliver_coach_parts(
                 bot=bot,
                 chat_id=chat_id,
                 waiting_message=waiting_message,
                 parts=outbound,
                 reply_markup=reply_markup,
+                send_kwargs=thread_kwargs(
+                    kind=kind,
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                ),
             )
 
         if kind in _AGENT_KINDS and kind != "chat_admin" and submitted_draft_id:
@@ -933,3 +1001,9 @@ async def run_coach_and_reply(
                 )
         except Exception:
             pass
+
+
+from app.services.coach_ask import (  # noqa: E402
+    dismiss_waiting as _dismiss_waiting,
+    remember_ask_turn as _remember_ask_turn,
+)
