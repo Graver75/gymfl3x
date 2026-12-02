@@ -58,23 +58,24 @@ def superset_is_off(data: dict | None, pair_key: str | None) -> bool:
 
 
 def rest_line(data: dict) -> str:
-    raw = data.get("last_action_at")
-    if not raw:
+    """Frozen rest before this set. Not a live clock, and not ``last_action_at``.
+
+    ``last_action_at`` is bumped on every button, so a clock based on it
+    always showed a couple of seconds. ``rest_before_sec`` is fixed when
+    the set starts: previous set finished → this set started.
+    """
+    raw = data.get("rest_before_sec")
+    if raw is None or raw == "":
         return ""
     try:
-        started = datetime.fromisoformat(str(raw))
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
-        elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
-    except ValueError:
+        elapsed = int(raw)
+    except (TypeError, ValueError):
         return ""
     if elapsed < 1:
         return ""
-    minutes, seconds = divmod(elapsed, 60)
-    if minutes >= 60:
-        hours, minutes = divmod(minutes, 60)
-        return f"\n{ui.ICO_REST} Отдых: {hours}:{minutes:02d}:{seconds:02d}"
-    return f"\n{ui.ICO_REST} Отдых: {minutes}:{seconds:02d}"
+    from app.services.progression import format_clock
+
+    return f"\n{ui.ICO_REST} Отдых: {format_clock(elapsed)}"
 
 
 async def weight_hints_for_user(session, user_id: int, exercises: list) -> dict[int, float]:

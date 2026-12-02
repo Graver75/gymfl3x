@@ -41,6 +41,18 @@ async def init_db() -> None:
         await _add_missing_columns(conn)
 
 
+async def ensure_coach_usage_finish_reason(conn, usage_cols: set[str] | None = None) -> None:
+    """Add coach_usage_logs.finish_reason when missing. Safe to run twice."""
+    cols = usage_cols
+    if cols is None or "finish_reason" not in cols:
+        result = await conn.execute(text("PRAGMA table_info(coach_usage_logs)"))
+        cols = {row[1] for row in result}
+    if cols and "finish_reason" not in cols:
+        await conn.execute(
+            text("ALTER TABLE coach_usage_logs ADD COLUMN finish_reason VARCHAR(32)")
+        )
+
+
 async def _add_missing_columns(conn) -> None:
     result = await conn.execute(text("PRAGMA table_info(session_sets)"))
     cols = {row[1] for row in result}
@@ -50,6 +62,18 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN drop_index INTEGER DEFAULT 0"))
     if "duration_sec" not in cols:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN duration_sec INTEGER"))
+    # Rest boundaries. Old rows stay NULL: created_at is the post-RPE insert,
+    # not the end of the set, so historical rest cannot be recomputed.
+    if "set_finished_at" not in cols:
+        await conn.execute(
+            text("ALTER TABLE session_sets ADD COLUMN set_finished_at DATETIME")
+        )
+    if "next_set_started_at" not in cols:
+        await conn.execute(
+            text("ALTER TABLE session_sets ADD COLUMN next_set_started_at DATETIME")
+        )
+    if "rest_sec" not in cols:
+        await conn.execute(text("ALTER TABLE session_sets ADD COLUMN rest_sec INTEGER"))
 
     result = await conn.execute(text("PRAGMA table_info(template_exercises)"))
     te_cols = {row[1] for row in result}
@@ -326,6 +350,7 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE coach_usage_logs ADD COLUMN crew_id INTEGER")
         )
+    await ensure_coach_usage_finish_reason(conn, usage_cols)
 
     result = await conn.execute(text("PRAGMA table_info(crews)"))
     crew_cols = {row[1] for row in result}
@@ -341,6 +366,8 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE crews ADD COLUMN persona_slug VARCHAR(64)")
         )
+
+    await _migrate_schedule_mode(conn)
 
     result = await conn.execute(text("PRAGMA table_info(agent_drafts)"))
     ad_cols = {row[1] for row in result}
@@ -426,6 +453,33 @@ async def ensure_agent_feedback_schema(conn) -> None:
         "ON agent_run_feedback (created_at)",
     ):
         await conn.execute(text(index_sql))
+
+
+async def _migrate_schedule_mode(conn) -> None:
+    """Idempotent: rotation schedule columns on crews and templates.
+
+    Existing rows keep schedule_mode='weekdays' via the column default.
+    """
+    result = await conn.execute(text("PRAGMA table_info(crews)"))
+    crew_cols = {row[1] for row in result}
+    if crew_cols and "schedule_mode" not in crew_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE crews ADD COLUMN schedule_mode "
+                "VARCHAR(16) DEFAULT 'weekdays'"
+            )
+        )
+    if crew_cols and "reminder_weekdays" not in crew_cols:
+        await conn.execute(
+            text("ALTER TABLE crews ADD COLUMN reminder_weekdays VARCHAR(32)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(templates)"))
+    tpl_cols = {row[1] for row in result}
+    if tpl_cols and "rotation_position" not in tpl_cols:
+        await conn.execute(
+            text("ALTER TABLE templates ADD COLUMN rotation_position INTEGER")
+        )
 
 
 async def _migrate_crews(conn) -> None:

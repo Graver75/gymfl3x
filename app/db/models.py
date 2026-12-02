@@ -141,6 +141,14 @@ class Crew(Base):
     persona_slug: Mapped[str | None] = mapped_column(
         String(64), nullable=True, index=True
     )
+    # weekdays = template per weekday (default). rotation = ordered days, per user.
+    schedule_mode: Mapped[str] = mapped_column(
+        String(16), default="weekdays", server_default="weekdays"
+    )
+    # Rotation only. NULL = remind every day; "" = no auto reminders; "0,2,4" = those weekdays.
+    # Weekday programs ignore this. The rotation pointer itself is not stored here:
+    # each member's next day is the one after their own last started/finished session.
+    reminder_weekdays: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -217,6 +225,8 @@ class WorkoutTemplate(Base):
     )
     name: Mapped[str] = mapped_column(String(128))
     hashtag: Mapped[str] = mapped_column(String(64))
+    # Order in rotation mode (0-based). Ignored while the crew stays on weekdays.
+    rotation_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     exercises: Mapped[list[TemplateExercise]] = relationship(
@@ -372,6 +382,16 @@ class SessionSet(Base):
     rpe_1_10: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Set is a hold: seconds. reps/weight stay 0. NULL = ordinary weight×reps set.
     duration_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Athlete signaled this set done (log screen open, or Stop on a hold).
+    set_finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # When the following set started. NULL until that set begins, and on old rows.
+    next_set_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Rest before THIS set: its start − previous set_finished_at. NULL if unknown.
+    rest_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # AI proposal stamped at log time (week_plan slot or live_set GF_NEXT)
     planned_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
     planned_reps: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -722,6 +742,8 @@ class CoachUsageLog(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     quota_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     quota_value: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Provider stop reason (stop, length, …). Null on rows written before the column.
+    finish_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )

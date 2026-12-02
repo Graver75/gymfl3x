@@ -117,7 +117,55 @@ async def build_morning_text(
     *,
     crew_id: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.db.models import Crew, CrewMember
     from app.services.reminders import WEEKDAY_NAMES, get_template_for_weekday
+    from app.services.rotation import (
+        MODE_ROTATION,
+        crew_mode,
+        next_rotation_template,
+        reminder_allows,
+    )
+
+    if await crew_mode(session, crew_id) == MODE_ROTATION:
+        crew = await session.get(Crew, crew_id) if crew_id is not None else None
+        if crew is None or not reminder_allows(crew.reminder_weekdays, day.weekday()):
+            return "Сегодня нет дня в графике — напоминание пустое.", None
+        members = list(
+            (
+                await session.execute(
+                    select(CrewMember)
+                    .where(CrewMember.crew_id == crew.id)
+                    .options(selectinload(CrewMember.user))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        lines = [
+            f"{ui.ICO_FIRE} Сегодня тренировка по ротации — у каждого свой следующий день."
+        ]
+        for member in members:
+            user = member.user
+            if user is None or not user.onboarding_done:
+                continue
+            nxt = await next_rotation_template(
+                session, user_id=user.id, crew_id=crew.id
+            )
+            label = nxt.name if nxt else "дни не заданы"
+            lines.append(f"• {user.display_name}: {label}")
+        if len(lines) == 1:
+            lines.append("Пока некому напомнить.")
+        me = await bot.get_me()
+        deep_link = f"https://t.me/{me.username}?start=workout"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=ui.BTN_OPEN_BOT, url=deep_link)]]
+        )
+        lines.append("")
+        lines.append("Логируем в личке с ботом кнопками.")
+        return "\n".join(lines), kb
 
     template = await get_template_for_weekday(session, day.weekday(), crew_id=crew_id)
     if not template:
@@ -146,9 +194,48 @@ async def build_evening_fact(
     *,
     crew_id: int | None = None,
 ) -> tuple[str, Any]:
+    from sqlalchemy import select
+
+    from app.db.models import SessionStatus, WorkoutSession
+    from app.services.crew import crew_member_user_ids
     from app.services.history import format_missing_today
     from app.services.recap import build_group_recap
     from app.services.reminders import get_template_for_weekday
+    from app.services.rotation import MODE_ROTATION, crew_mode, ordered_rotation_templates
+
+    if crew_id is not None and await crew_mode(session, crew_id) == MODE_ROTATION:
+        allowed = await crew_member_user_ids(session, crew_id)
+        rows = list(
+            (
+                await session.execute(
+                    select(WorkoutSession)
+                    .where(
+                        WorkoutSession.session_date == day,
+                        WorkoutSession.status == SessionStatus.finished,
+                        WorkoutSession.user_id.in_(allowed or [-1]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        used = {int(ws.template_id) for ws in rows if ws.template_id}
+        if not used:
+            return "Сегодня нет дня в графике — сводка пустая.", None
+        days = await ordered_rotation_templates(session, crew_id)
+        by_id = {t.id: t for t in days}
+        parts: list[str] = []
+        first = None
+        for tid in used:
+            tpl = by_id.get(tid)
+            if tpl is None:
+                continue
+            if first is None:
+                first = tpl
+            parts.append(await build_group_recap(session, tpl, day, crew_id=crew_id))
+        if not parts or first is None:
+            return "Сегодня нет дня в графике — сводка пустая.", None
+        return "\n\n".join(parts), first
 
     template = await get_template_for_weekday(session, day.weekday(), crew_id=crew_id)
     if not template:

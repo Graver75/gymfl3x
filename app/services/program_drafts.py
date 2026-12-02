@@ -234,6 +234,25 @@ def normalize_coach_program(raw: Any) -> dict[str, Any]:
             }
         )
     known = {t["key"] for t in templates}
+    rotation = body.get("rotation") or body.get("day_order")
+    if isinstance(rotation, list) and rotation and templates:
+        by_key = {t["key"]: t for t in templates}
+        by_name = {str(t["name"]).casefold(): t for t in templates}
+        ordered: list[dict[str, Any]] = []
+        used: set[str] = set()
+        for item in rotation:
+            token = str(item or "").strip()
+            if not token:
+                continue
+            tpl = by_key.get(token) or by_name.get(token.casefold())
+            if tpl is None or tpl["key"] in used:
+                continue
+            ordered.append(tpl)
+            used.add(tpl["key"])
+        for tpl in templates:
+            if tpl["key"] not in used:
+                ordered.append(tpl)
+        templates = ordered
     sched = empty_schedule()
     raw_sched = body.get("schedule") or {}
     if isinstance(raw_sched, list):
@@ -257,7 +276,52 @@ def normalize_coach_program(raw: Any) -> dict[str, Any]:
                 sched[str(wd)] = token
             else:
                 sched[str(wd)] = name_to_key.get(token.casefold())
-    return {"templates": templates, "schedule": sched}
+    from app.services.rotation import MODE_ROTATION, normalize_mode
+
+    out: dict[str, Any] = {"templates": templates, "schedule": sched}
+    mode_raw = body.get("schedule_mode", body.get("mode"))
+    if mode_raw not in (None, ""):
+        out["schedule_mode"] = normalize_mode(mode_raw)
+    if "reminder_weekdays" in body:
+        out["reminder_weekdays"] = _reminder_from_coach(body.get("reminder_weekdays"))
+    elif out.get("schedule_mode") == MODE_ROTATION:
+        seeded = sorted(int(k) for k, val in sched.items() if val)
+        if seeded:
+            out["reminder_weekdays"] = seeded
+    return out
+
+
+def _reminder_from_coach(raw: object) -> list[int] | None:
+    """None = every day, [] = no automatic reminders, else weekday numbers."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip().casefold()
+        if text in {"", "каждый день", "каждый", "all", "*", "every"}:
+            return None
+        if text in {"нет", "none", "выключены", "без", "[]"}:
+            return []
+        parts = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        return None
+    days: list[int] = []
+    for part in parts:
+        if isinstance(part, int):
+            day = part
+        else:
+            token = str(part).strip().casefold()
+            if token in _WEEKDAY_INDEX:
+                day = _WEEKDAY_INDEX[token]
+            else:
+                try:
+                    day = int(token)
+                except ValueError:
+                    continue
+        if 0 <= day <= 6 and day not in days:
+            days.append(day)
+    return sorted(days)
 
 
 def draft_has_days(data: dict[str, Any]) -> bool:
@@ -699,8 +763,21 @@ def format_draft_card(draft: ProgramDraft, data: dict[str, Any] | None = None) -
     for index, tpl in enumerate(templates, 1):
         n = len(tpl.get("exercises") or [])
         lines.append(f"{index}. {ui.esc(tpl.get('name') or 'день')} — {n} упр.")
+    from app.services.rotation import MODE_ROTATION, normalize_mode
+
+    rotation = normalize_mode(body.get("schedule_mode")) == MODE_ROTATION
+    if rotation:
+        order = " → ".join(ui.esc(tpl.get("name") or "день") for tpl in templates) or "—"
+        lines.extend(
+            [
+                "",
+                ui.b("Ротация"),
+                order,
+                "<i>По кругу, у каждого свой следующий день. Ниже — дни напоминаний и запасной недельный график.</i>",
+            ]
+        )
     lines.append("")
-    lines.append(ui.b("График"))
+    lines.append(ui.b("Напоминания") if rotation else ui.b("График"))
     for i in range(7):
         key = (body.get("schedule") or {}).get(str(i))
         lines.append(f"{WEEKDAY_SHORT[i]} — {ui.esc(template_name(body, key))}")

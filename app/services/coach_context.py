@@ -79,6 +79,8 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
         out["ss"] = pair
     if row.get("bodyweight"):
         out["bodyweight"] = True
+    if row.get("rest_sec"):
+        out["rest_sec"] = int(row["rest_sec"])
     if row.get("planned_kg") is not None:
         out["pkg"] = row.get("planned_kg")
     if row.get("planned_reps") is not None:
@@ -293,13 +295,52 @@ def _avg_rpe(sessions: list[dict[str, Any]]) -> float | None:
 
 
 async def _week_schedule(
-    session: AsyncSession, *, crew_id: int | None = None
+    session: AsyncSession,
+    *,
+    crew_id: int | None = None,
+    user_id: int | None = None,
 ) -> list[dict[str, Any]]:
+    from app.db.models import Crew
     from app.services.reminders import get_template_for_weekday
+    from app.services.rotation import (
+        MODE_ROTATION,
+        crew_mode,
+        next_rotation_template,
+        reminder_allows,
+    )
 
     today = _coach_today()
     monday = today - timedelta(days=today.weekday())
-    rows: list[dict[str, Any]] = []
+    if await crew_mode(session, crew_id) == MODE_ROTATION:
+        crew = await session.get(Crew, crew_id) if crew_id is not None else None
+        nxt = None
+        if user_id is not None:
+            nxt = await next_rotation_template(
+                session, user_id=user_id, crew_id=crew_id
+            )
+        rows: list[dict[str, Any]] = []
+        for offset in range(7):
+            day = monday + timedelta(days=offset)
+            row: dict[str, Any] = {
+                "wd": day.weekday(),
+                "date": day.isoformat(),
+                "tpl": None,
+                "tpl_id": None,
+                "schedule_mode": MODE_ROTATION,
+                "reminder": reminder_allows(
+                    getattr(crew, "reminder_weekdays", None) if crew else None,
+                    day.weekday(),
+                ),
+            }
+            if day == today:
+                row["today"] = True
+                row["rotation"] = True
+                if nxt is not None:
+                    row["tpl"] = nxt.name
+                    row["tpl_id"] = nxt.id
+            rows.append(row)
+        return rows
+    rows = []
     for offset in range(7):
         day = monday + timedelta(days=offset)
         tpl = await get_template_for_weekday(
@@ -322,13 +363,17 @@ def _today_block(schedule: list[dict[str, Any]]) -> dict[str, Any]:
     today = _coach_today()
     for row in schedule:
         if row.get("today") or row.get("date") == today.isoformat():
-            return {
+            block = {
                 "date": row.get("date") or today.isoformat(),
                 "wd": row.get("wd", today.weekday()),
                 "tpl": row.get("tpl"),
                 "tpl_id": row.get("tpl_id"),
                 "rest": not bool(row.get("tpl")),
             }
+            if row.get("rotation"):
+                block["rotation"] = True
+                block["schedule_mode"] = row.get("schedule_mode")
+            return block
     return {
         "date": today.isoformat(),
         "wd": today.weekday(),
@@ -715,9 +760,14 @@ async def build_coach_context(
             ]
     if kind in WEEKLY_KINDS:
         crew_id = snap.get("active_crew_id")
-        schedule = await _week_schedule(session, crew_id=crew_id)
+        schedule = await _week_schedule(
+            session, crew_id=crew_id, user_id=user_id
+        )
         out["schedule"] = schedule
         out["today"] = _today_block(schedule)
+        if schedule and schedule[0].get("schedule_mode") == "rotation":
+            out["schedule_mode"] = "rotation"
+            out["rotation_pointer"] = "per_user"
     if live:
         out["live"] = live
     # live_set: slim calibration for current exercise

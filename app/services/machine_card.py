@@ -163,6 +163,7 @@ class MachineCardDraft:
     target_reps_min: int
     target_reps_max: int
     weight_step: float
+    timed: bool = False
     confidence: float | None = None
     notes: str | None = None
 
@@ -184,7 +185,8 @@ class MachineCardDraft:
                 name=name[:128],
                 machine_name=_norm_machine(data.get("machine_name")),
                 muscle_groups=normalize_muscle_keys(data.get("muscle_groups") or []),
-                bodyweight=bool(data.get("bodyweight")),
+                bodyweight=bool(data.get("bodyweight")) and not bool(data.get("timed")),
+                timed=bool(data.get("timed")),
                 target_sets=int(data.get("target_sets") or 3),
                 target_reps_min=int(data.get("target_reps_min") or 8),
                 target_reps_max=int(data.get("target_reps_max") or 12),
@@ -249,11 +251,19 @@ def normalize_draft(raw: dict[str, Any]) -> MachineCardDraft | None:
     conf = _opt_float(raw.get("confidence"))
     if conf is not None:
         conf = max(0.0, min(1.0, conf))
+    from app.services.timed_migrate import name_looks_timed
+
+    if "timed" in raw:
+        timed = bool(raw.get("timed"))
+    else:
+        timed = name_looks_timed(name)
+    bodyweight = bool(raw.get("bodyweight")) and not timed
     return MachineCardDraft(
         name=name[:128],
         machine_name=_norm_machine(raw.get("machine_name")),
         muscle_groups=muscles,
-        bodyweight=bool(raw.get("bodyweight")),
+        bodyweight=bodyweight,
+        timed=timed,
         target_sets=sets,
         target_reps_min=rmin,
         target_reps_max=rmax,
@@ -264,7 +274,12 @@ def normalize_draft(raw: dict[str, Any]) -> MachineCardDraft | None:
 
 
 def format_draft_preview(draft: MachineCardDraft) -> str:
-    load = "свой вес" if draft.bodyweight else "внешний вес"
+    if draft.timed:
+        load = "на время"
+    elif draft.bodyweight:
+        load = "свой вес"
+    else:
+        load = "внешний вес"
     muscles = format_muscles_ru(draft.muscle_groups)
     lines = [
         f"<b>{draft.name}</b>",

@@ -372,9 +372,21 @@ def rpe_kb() -> InlineKeyboardMarkup:
     )
 
 
-def workout_mode_kb(*, has_today: bool, has_templates: bool = False) -> InlineKeyboardMarkup:
+def workout_mode_kb(
+    *,
+    has_today: bool,
+    has_templates: bool = False,
+    rotation_days: list | None = None,
+    next_template_id: int | None = None,
+) -> InlineKeyboardMarkup:
     rows = []
-    if has_today:
+    if rotation_days:
+        for tpl in rotation_days:
+            mark = "➡️ " if next_template_id and tpl.id == next_template_id else ""
+            rows.append(
+                [btn(f"{mark}{tpl.name}", f"wo:rot:{tpl.id}")]
+            )
+    elif has_today:
         rows.append([cta(ui.BTN_MODE_TODAY, "wo:mode:today")])
     rows.append([btn(ui.BTN_MODE_NEW_DAY, "wo:mode:newday")])
     rows.append([btn(ui.BTN_MODE_FREE, "wo:mode:free")])
@@ -540,8 +552,11 @@ def workout_replace_matches_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def workout_replace_draft_kb(*, bodyweight: bool, mode: str = "repl") -> InlineKeyboardMarkup:
+def workout_replace_draft_kb(
+    *, bodyweight: bool, timed: bool = False, mode: str = "repl"
+) -> InlineKeyboardMarkup:
     load = "⚖️ → Свой вес" if not bodyweight else "⚖️ → Внешний вес"
+    time_label = "⏱ На время: да" if timed else "⏱ На время: нет"
     if mode == "arch":
         save_label = ui.BTN_ARCH_SAVE
     elif mode == "add_today":
@@ -555,7 +570,7 @@ def workout_replace_draft_kb(*, bodyweight: bool, mode: str = "repl") -> InlineK
         inline_keyboard=[
             [btn("✏️ Название", "wo:rd:name"), btn("🏋️ Тренажёр", "wo:rd:mach")],
             [btn("💪 Мышцы", "wo:rd:mus"), btn("🎯 Цель", "wo:rd:tgt")],
-            [btn(load, "wo:rd:bw")],
+            [btn(load, "wo:rd:bw"), btn(time_label, "wo:rd:time")],
             [ok(save_label, "wo:rd:save")],
             [btn(ui.BTN_BACK, "wo:rd:matches")],
         ]
@@ -3529,6 +3544,7 @@ def exercise_edit_kb(
             [InlineKeyboardButton(text="💪 Мышцы", callback_data=f"adm:ex:mus:{exercise_id}")],
             [InlineKeyboardButton(text="🔗 Суперсет-пара", callback_data=f"adm:ex:pair:{exercise_id}")],
             [InlineKeyboardButton(text="⚖️ Нагрузка (свой/внешний)", callback_data=f"adm:ex:bw:{exercise_id}")],
+            [InlineKeyboardButton(text="⏱ На время", callback_data=f"adm:ex:timed:{exercise_id}")],
             [InlineKeyboardButton(text="🎯 Цели (подходы/повторы)", callback_data=f"adm:ex:tgt:{exercise_id}")],
             [InlineKeyboardButton(text="↗️ В другой шаблон", callback_data=f"adm:ex:move:{exercise_id}")],
             [btn("🗑️ Удалить упражнение", f"adm:ex:del:{exercise_id}")],
@@ -3565,7 +3581,27 @@ def exercise_move_kb(exercise_id: int, templates: list, current_template_id: int
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def schedule_kb(assignments: dict[int, str]) -> InlineKeyboardMarkup:
+def rotation_today_kb(
+    days: list, *, current_id: int | None, can_start: bool
+) -> InlineKeyboardMarkup:
+    rows = []
+    for tpl in days:
+        mark = "➡️ " if current_id and tpl.id == current_id else ""
+        action = "go" if can_start else "view"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{mark}{tpl.name}",
+                    callback_data=f"td:{action}:{tpl.id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_kb(
+    assignments: dict[int, str], *, mode: str = "weekdays"
+) -> InlineKeyboardMarkup:
     names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     rows = []
     for weekday, label in enumerate(names):
@@ -3578,7 +3614,52 @@ def schedule_kb(assignments: dict[int, str]) -> InlineKeyboardMarkup:
                 )
             ]
         )
+    if mode == "rotation":
+        rows.append([btn("🔁 Ротация дней", "adm:rot")])
+    rows.append([btn("🔀 Режим расписания", "adm:schmode")])
     rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rotation_editor_kb(
+    templates: list, reminder_days: set[int] | None
+) -> InlineKeyboardMarkup:
+    """reminder_days None = every day. Empty set = no automatic reminders."""
+    short = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    rows: list[list] = []
+    last = len(templates) - 1
+    for i, tpl in enumerate(templates):
+        up = btn("⬆️", f"adm:rot:up:{tpl.id}") if i else btn("·", "adm:noop")
+        down = btn("⬇️", f"adm:rot:dn:{tpl.id}") if i < last else btn("·", "adm:noop")
+        rows.append(
+            [up, btn(f"{i + 1}. {tpl.name}"[:40], f"adm:rot:ren:{tpl.id}"), down]
+        )
+    rows.append([btn("➕ День ротации", "adm:rot:add")])
+    active = set(range(7)) if reminder_days is None else set(reminder_days)
+    marks = []
+    for wd, name in enumerate(short):
+        flag = "✅" if wd in active else "·"
+        marks.append(btn(f"{flag}{name}", f"adm:rot:rem:{wd}"))
+    rows.append(marks[:4])
+    rows.append(marks[4:])
+    rows.append(
+        [
+            btn("Каждый день", "adm:rot:rem:all"),
+            btn("Без напоминаний", "adm:rot:rem:none"),
+        ]
+    )
+    rows.append([btn("По дням недели", "adm:schmode:weekdays")])
+    rows.append([btn(ui.BTN_BACK, "adm:schedule")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_mode_kb(mode: str) -> InlineKeyboardMarkup:
+    rows = [
+        [btn("📅 По дням недели", "adm:schmode:weekdays")],
+        [btn("🔁 Ротация (A/B/C)", "adm:schmode:rotation")],
+        [btn(ui.BTN_BACK, "adm:schedule")],
+    ]
+    _ = mode
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3761,6 +3842,12 @@ def archive_item_kb(
                 InlineKeyboardButton(
                     text="⚖️ Нагрузка (свой/внешний)",
                     callback_data=f"adm:arch:bw:{item_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⏱ На время",
+                    callback_data=f"adm:arch:timed:{item_id}",
                 )
             ],
             [btn("🗑️ Удалить", f"adm:arch:del:{item_id}")],

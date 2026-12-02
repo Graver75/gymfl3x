@@ -81,7 +81,14 @@ def parse_draft(raw: str | None) -> dict[str, Any]:
         key = str(i)
         val = incoming.get(key)
         sched[key] = val if isinstance(val, str) and val else None
-    return {"templates": templates, "schedule": sched}
+    from app.services.rotation import normalize_mode, reminder_json_value
+
+    out: dict[str, Any] = {"templates": templates, "schedule": sched}
+    if "schedule_mode" in data:
+        out["schedule_mode"] = normalize_mode(data.get("schedule_mode"))
+    if "reminder_weekdays" in data:
+        out["reminder_weekdays"] = reminder_json_value(data.get("reminder_weekdays"))
+    return out
 
 
 def dump_draft(data: dict[str, Any]) -> str:
@@ -125,7 +132,8 @@ def _ex_from_row(ex: TemplateExercise) -> dict[str, Any]:
         "machine_name": ex.machine_name,
         "muscle_groups": ex.muscle_groups,
         "superset_pair_key": ex.superset_pair_key,
-        "bodyweight": bool(ex.bodyweight),
+        "bodyweight": bool(ex.bodyweight) and not bool(getattr(ex, "timed", False)),
+        "timed": bool(getattr(ex, "timed", False)),
         "position": int(ex.position or 0),
         "target_sets": int(ex.target_sets or 3),
         "target_reps_min": int(ex.target_reps_min or 8),
@@ -135,14 +143,33 @@ def _ex_from_row(ex: TemplateExercise) -> dict[str, Any]:
 
 
 async def snapshot_live(session: AsyncSession, crew_id: int) -> dict[str, Any]:
-    templates = (
-        await session.execute(
-            select(WorkoutTemplate)
-            .where(WorkoutTemplate.crew_id == crew_id)
-            .options(selectinload(WorkoutTemplate.exercises))
-            .order_by(WorkoutTemplate.id)
+    templates = list(
+        (
+            await session.execute(
+                select(WorkoutTemplate)
+                .where(WorkoutTemplate.crew_id == crew_id)
+                .options(selectinload(WorkoutTemplate.exercises))
+                .order_by(WorkoutTemplate.id)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
+    from app.services.rotation import (
+        MODE_WEEKDAYS,
+        json_from_column,
+        normalize_mode,
+    )
+
+    crew = await session.get(Crew, crew_id)
+    mode = normalize_mode(getattr(crew, "schedule_mode", None) if crew else None)
+    templates.sort(
+        key=lambda t: (
+            t.rotation_position is None,
+            t.rotation_position if t.rotation_position is not None else 0,
+            t.id,
+        )
+    )
     days = (
         await session.execute(select(ScheduleDay).where(ScheduleDay.crew_id == crew_id))
     ).scalars().all()
@@ -165,7 +192,18 @@ async def snapshot_live(session: AsyncSession, crew_id: int) -> dict[str, Any]:
         wd = int(day.weekday)
         if key in known and 0 <= wd <= 6:
             sched[str(wd)] = key
-    return {"templates": draft_templates, "schedule": sched}
+    payload: dict[str, Any] = {
+        "templates": draft_templates,
+        "schedule": sched,
+        "schedule_mode": mode,
+    }
+    if crew is not None and mode != MODE_WEEKDAYS:
+        payload["reminder_weekdays"] = json_from_column(
+            getattr(crew, "reminder_weekdays", None)
+        )
+    elif crew is not None and getattr(crew, "reminder_weekdays", None) not in (None, ""):
+        payload["reminder_weekdays"] = json_from_column(crew.reminder_weekdays)
+    return payload
 
 
 async def active_group_for_crew(session: AsyncSession, crew_id: int) -> GroupChat | None:
@@ -367,7 +405,31 @@ def compact_program(data: dict[str, Any]) -> dict[str, Any]:
         k = str(i)
         tkey = raw_sched.get(k)
         sched[WEEKDAY_SHORT[i]] = name_by_key.get(tkey) if tkey else None
-    return {"days": days, "schedule": sched}
+    from app.services.rotation import MODE_ROTATION, normalize_mode
+
+    mode = normalize_mode(data.get("schedule_mode"))
+    out: dict[str, Any] = {"days": days, "schedule": sched, "schedule_mode": mode}
+    if mode == MODE_ROTATION:
+        out["rotation"] = [d["name"] for d in days]
+        out["pointer"] = "per_user"
+        out["rotation_note"] = (
+            "Дни идут по кругу и не привязаны к дню недели. "
+            "Следующий день у каждого атлета свой: после его последней "
+            "начатой или завершённой тренировки, с переходом к первому дню."
+        )
+        if "reminder_weekdays" in data and data.get("reminder_weekdays") is not None:
+            labels = []
+            for day in data.get("reminder_weekdays") or []:
+                try:
+                    labels.append(WEEKDAY_SHORT[int(day)])
+                except (TypeError, ValueError, IndexError):
+                    continue
+            out["reminder_weekdays"] = labels
+            out["schedule_role"] = "reminders"
+        else:
+            out["reminder_weekdays"] = "каждый день"
+            out["schedule_role"] = "reminders"
+    return out
 
 
 def rebase_draft(
@@ -414,6 +476,9 @@ def rebase_draft(
         k = str(i)
         if agent_sched.get(k) != seed_sched.get(k):
             cur_sched[k] = agent_sched.get(k)
+    from app.services.rotation import rebase_schedule_fields
+
+    rebase_schedule_fields(seed, agent, result)
     return result
 
 
@@ -571,6 +636,12 @@ def compute_diff(live: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
         structured["schedule"].append({"day": day, "before": before, "after": after})
         lines.append(f"{day.capitalize()}: «{before}» → «{after}»")
 
+    from app.services.rotation import diff_schedule_changes
+
+    for line, row in diff_schedule_changes(live, draft):
+        structured["schedule"].append(row)
+        lines.append(line)
+
     structured["lines"] = lines
     return structured
 
@@ -698,6 +769,7 @@ def add_exercise(
     muscle_groups: str | None = None,
     superset_pair_key: str | None = None,
     bodyweight: bool = False,
+    timed: bool = False,
 ) -> str | None:
     err = _bounds(draft, ti)
     if err:
@@ -714,7 +786,8 @@ def add_exercise(
             "machine_name": (machine_name or None),
             "muscle_groups": muscle_groups,
             "superset_pair_key": superset_pair_key,
-            "bodyweight": bool(bodyweight),
+            "bodyweight": bool(bodyweight) and not bool(timed),
+            "timed": bool(timed),
             "position": len(exercises),
             "target_sets": int(sets),
             "target_reps_min": int(rmin),
@@ -828,12 +901,13 @@ async def _purge_exercise_children(
     await session.flush()
 
 
-_EX_META_FIELDS = ("machine_name", "muscle_groups", "superset_pair_key", "bodyweight")
+_EX_META_FIELDS = ("machine_name", "muscle_groups", "superset_pair_key", "bodyweight", "timed")
+_EX_BOOL_FIELDS = frozenset({"bodyweight", "timed"})
 _EX_TARGET_FIELDS = ("target_sets", "target_reps_min", "target_reps_max", "weight_step")
 
 
 def _norm_field(field: str, value: Any) -> Any:
-    if field == "bodyweight":
+    if field in _EX_BOOL_FIELDS:
         return bool(value)
     if field in _EX_TARGET_FIELDS:
         try:
@@ -894,7 +968,8 @@ async def _sync_exercises(
                 machine_name=spec.get("machine_name"),
                 muscle_groups=spec.get("muscle_groups"),
                 superset_pair_key=spec.get("superset_pair_key"),
-                bodyweight=bool(spec.get("bodyweight")),
+                bodyweight=bool(spec.get("bodyweight")) and not bool(spec.get("timed")),
+                timed=bool(spec.get("timed")),
                 position=i,
                 target_sets=int(spec.get("target_sets") or 3),
                 target_reps_min=int(spec.get("target_reps_min") or 8),
@@ -976,10 +1051,19 @@ async def _sync_exercises(
         else:
             ex.position = i
         for field in _EX_META_FIELDS:
+            # Drafts opened before the timed flag omit the key. Leaving it
+            # out must not turn a hold back into reps.
+            if field == "timed" and "timed" not in spec:
+                continue
             if not _draft_changed(spec, base_ex, (field,)):
                 continue
             value = spec.get(field)
-            setattr(ex, field, bool(value) if field == "bodyweight" else value)
+            if field in _EX_BOOL_FIELDS:
+                setattr(ex, field, bool(value))
+            else:
+                setattr(ex, field, value)
+        if bool(getattr(ex, "timed", False)):
+            ex.bodyweight = False
     removed = [ex for lid, ex in live.items() if lid not in seen]
     if removed:
         await _purge_exercise_children(session, [ex.id for ex in removed])
@@ -1045,7 +1129,9 @@ async def apply_draft_dict(
                         is_superadmin=False,
                         machine_name=ex.get("machine_name"),
                         muscle_groups=ex.get("muscle_groups"),
-                        bodyweight=bool(ex.get("bodyweight")),
+                        bodyweight=bool(ex.get("bodyweight")) and not bool(ex.get("timed")),
+                        timed=bool(ex.get("timed")),
+                        overwrite_timed="timed" in ex,
                         target_sets=int(ex.get("target_sets") or 3),
                         target_reps_min=int(ex.get("target_reps_min") or 8),
                         target_reps_max=int(ex.get("target_reps_max") or 12),
@@ -1163,6 +1249,16 @@ async def apply_draft_dict(
                 detail=f"{WEEKDAY_FULL[wd]}: {old_name} → {new_row.name}",
                 crew_id=crew_id,
             )
+
+    from app.services.rotation import apply_schedule_fields
+
+    await apply_schedule_fields(
+        session,
+        crew_id,
+        draft,
+        key_to_row,
+        actor_user_id=actor_user_id,
+    )
 
     log_detail = (detail or "agent.apply")[:2000]
     action = (
