@@ -65,7 +65,10 @@ def _ex(
     reps_max: int = 12,
     step: float = 2.5,
     bodyweight: bool = False,
+    timed: bool = False,
 ) -> dict[str, Any]:
+    if timed:
+        bodyweight = False
     return {
         "name": name,
         "machine_name": machine,
@@ -75,6 +78,7 @@ def _ex(
         "target_reps_max": reps_max,
         "weight_step": step,
         "bodyweight": bodyweight,
+        "timed": timed,
     }
 
 
@@ -137,13 +141,13 @@ ARCHIVE_NEW: list[dict[str, Any]] = [
     _ex("Икры в жиме ногами", machine="Жим ногами 45° · носки", muscles=["calves"], sets=3, reps_min=12, reps_max=20),
     _ex("Приседания в Смите", machine="Машина Смита", muscles=["quads", "glutes"], sets=3, reps_min=8, reps_max=12),
     # --- Core ---
-    _ex("Планка", machine="Пол", muscles=["core", "abs", "transverse_abs"], sets=3, reps_min=30, reps_max=60, bodyweight=True, step=0),
+    _ex("Планка", machine="Пол", muscles=["core", "abs", "transverse_abs"], sets=3, reps_min=30, reps_max=60, timed=True, step=0),
     _ex("Скручивания на полу", machine="Пол / мат", muscles=["abs"], sets=3, reps_min=15, reps_max=25, bodyweight=True, step=0),
     _ex("Bicycle crunch", machine="Пол / мат", muscles=["abs", "obliques"], sets=3, reps_min=15, reps_max=25, bodyweight=True, step=0),
     _ex("Russian twist", machine="Пол · диск или медбол", muscles=["obliques", "abs"], sets=3, reps_min=12, reps_max=20),
     _ex("Колесо", machine="Ab wheel", muscles=["abs", "core", "lats"], sets=3, reps_min=8, reps_max=15, bodyweight=True, step=0),
     _ex("Подъём коленей в висе", machine="Турник / captain chair", muscles=["abs", "hip_flexors"], sets=3, reps_min=10, reps_max=20, bodyweight=True, step=0),
-    _ex("Боковая планка", machine="Пол", muscles=["obliques", "core"], sets=3, reps_min=20, reps_max=45, bodyweight=True, step=0),
+    _ex("Боковая планка", machine="Пол", muscles=["obliques", "core"], sets=3, reps_min=20, reps_max=45, timed=True, step=0),
     # --- Misc ---
     _ex("Прогулка фермера", machine="Гантели / гири · вес на одну руку", muscles=["forearms", "grip", "traps_upper", "core"], sets=3, reps_min=20, reps_max=40),
     _ex("Band pull-apart", machine="Резиновая лента", muscles=["rear_delt", "upper_back"], sets=3, reps_min=15, reps_max=25, bodyweight=True, step=0),

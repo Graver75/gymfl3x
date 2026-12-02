@@ -242,6 +242,8 @@ class TemplateExercise(Base):
     superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # True = no external load; log reps only with weight=0
     bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
+    # True = hold for time; log duration_sec, no weight and no reps
+    timed: Mapped[bool] = mapped_column(Boolean, default=False)
     position: Mapped[int] = mapped_column(Integer, default=0)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
@@ -368,6 +370,8 @@ class SessionSet(Base):
     set_number: Mapped[int] = mapped_column(Integer, default=0)
     drop_index: Mapped[int] = mapped_column(Integer, default=0)
     rpe_1_10: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Set is a hold: seconds. reps/weight stay 0. NULL = ordinary weight×reps set.
+    duration_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # AI proposal stamped at log time (week_plan slot or live_set GF_NEXT)
     planned_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
     planned_reps: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -433,6 +437,8 @@ class ExerciseArchive(Base):
     superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Prototype for TemplateExercise.bodyweight when copying from archive
     bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Prototype for TemplateExercise.timed (hold measured in seconds)
+    timed: Mapped[bool] = mapped_column(Boolean, default=False)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
     target_reps_max: Mapped[int] = mapped_column(Integer, default=12)

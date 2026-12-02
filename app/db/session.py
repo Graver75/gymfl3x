@@ -48,6 +48,8 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN set_number INTEGER DEFAULT 0"))
     if "drop_index" not in cols:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN drop_index INTEGER DEFAULT 0"))
+    if "duration_sec" not in cols:
+        await conn.execute(text("ALTER TABLE session_sets ADD COLUMN duration_sec INTEGER"))
 
     result = await conn.execute(text("PRAGMA table_info(template_exercises)"))
     te_cols = {row[1] for row in result}
@@ -62,6 +64,10 @@ async def _add_missing_columns(conn) -> None:
     if te_cols and "bodyweight" not in te_cols:
         await conn.execute(
             text("ALTER TABLE template_exercises ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if te_cols and "timed" not in te_cols:
+        await conn.execute(
+            text("ALTER TABLE template_exercises ADD COLUMN timed BOOLEAN DEFAULT 0")
         )
     if te_cols and "muscle_groups" not in te_cols:
         await conn.execute(
@@ -81,6 +87,10 @@ async def _add_missing_columns(conn) -> None:
     if arch_cols and "bodyweight" not in arch_cols:
         await conn.execute(
             text("ALTER TABLE exercise_archive ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if arch_cols and "timed" not in arch_cols:
+        await conn.execute(
+            text("ALTER TABLE exercise_archive ADD COLUMN timed BOOLEAN DEFAULT 0")
         )
     if arch_cols and "muscle_groups" not in arch_cols:
         await conn.execute(

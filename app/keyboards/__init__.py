@@ -904,6 +904,32 @@ def sets_kb(target_sets: int, last_sets: int | None = None) -> InlineKeyboardMar
     )
 
 
+def hold_timer_kb(
+    presets: list[int],
+    *,
+    show_fix: bool = False,
+    show_replace: bool = False,
+) -> InlineKeyboardMarkup:
+    from app.services.progression import format_duration
+
+    rows: list[list[InlineKeyboardButton]] = []
+    chips = [
+        InlineKeyboardButton(text=format_duration(int(sec)), callback_data=f"wo:tsec:{int(sec)}")
+        for sec in presets
+        if int(sec) > 0
+    ]
+    for i in range(0, len(chips), 4):
+        rows.append(chips[i : i + 4])
+    rows.append([InlineKeyboardButton(text="⏹ Стоп", callback_data="wo:thold:stop")])
+    rows.append([InlineKeyboardButton(text="⌨️ Ввести секунды", callback_data="wo:thold:manual")])
+    if show_fix:
+        rows.append([InlineKeyboardButton(text="✏️ Поправить последний", callback_data="wo:thold:fix")])
+    if show_replace:
+        rows.append([InlineKeyboardButton(text=ui.BTN_REPLACE_EX, callback_data="wo:repl")])
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def after_set_kb(
     target_sets: int,
     done_sets: int,
@@ -911,9 +937,25 @@ def after_set_kb(
     show_coach: bool = False,
     grip_switch_label: str | None = None,
     grip_switch_cb: str | None = None,
+    rest_label: str | None = None,
+    show_time_fix: bool = False,
 ) -> InlineKeyboardMarkup:
     """After a set: for grip supersets hide «Ещё подход» — continue only via partner."""
     rows: list[list[InlineKeyboardButton]] = []
+    if rest_label is not None:
+        rows.append(
+            [
+                btn("−15", "wo:rest:-"),
+                btn(rest_label, "wo:rest:noop"),
+                btn("+15", "wo:rest:+"),
+            ]
+        )
+        rows.append(
+            [
+                btn("Пропустить", "wo:rest:skip"),
+                btn("Готов к следующему подходу", "wo:rest:ready"),
+            ]
+        )
     paired = bool(grip_switch_label and grip_switch_cb)
     if paired:
         rows.append(
@@ -931,6 +973,8 @@ def after_set_kb(
     )
     if show_coach:
         rows.append([ai(ui.BTN_COACH_SET, "wo:coach")])
+    if show_time_fix:
+        rows.append([btn("✏️ Поправить время", "wo:thold:fix")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3691,12 +3735,14 @@ def history_delete_session_kb(session_id: int) -> InlineKeyboardMarkup:
 
 
 def history_edit_sets_kb(sets: list, session_id: int) -> InlineKeyboardMarkup:
-    from app.services.progression import format_segment
+    from app.services.progression import duration_of, format_segment
 
     rows = []
     for s in sets:
         drop = f" d{s.drop_index}" if (s.drop_index or 0) else ""
-        seg = format_segment(int(s.reps or 0), float(s.weight or 0))
+        seg = format_segment(
+            int(s.reps or 0), float(s.weight or 0), duration_sec=duration_of(s)
+        )
         label = f"#{s.set_number}{drop}: {seg} · {s.exercise_name}"
         rows.append(
             [InlineKeyboardButton(text=label[:64], callback_data=f"hist:es:{s.id}")]
@@ -3707,15 +3753,25 @@ def history_edit_sets_kb(sets: list, session_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def history_edit_set_kb(set_id: int, session_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def history_edit_set_kb(
+    set_id: int, session_id: int, *, timed: bool = False
+) -> InlineKeyboardMarkup:
+    if timed:
+        rows = [
+            [InlineKeyboardButton(text="⏱ Изменить секунды", callback_data=f"hist:er:{set_id}")],
+        ]
+    else:
+        rows = [
             [InlineKeyboardButton(text="⚖️ Изменить вес", callback_data=f"hist:ew:{set_id}")],
             [InlineKeyboardButton(text="🔢 Изменить повторы", callback_data=f"hist:er:{set_id}")],
+        ]
+    rows.extend(
+        [
             [bad("🗑️ Удалить подход", f"hist:edel:{set_id}")],
             [btn("⬅️ К подходам", f"hist:edit:{session_id}")],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def history_back_kb(to: str = "hist:home") -> InlineKeyboardMarkup:

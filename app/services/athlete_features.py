@@ -361,7 +361,10 @@ async def build_athlete_snapshot(
         a.name_key: a.superset_pair_key for a in archives if a.superset_pair_key
     }
     arch_bw: dict[str, bool] = {
-        a.name_key: True for a in archives if a.bodyweight
+        a.name_key: True for a in archives if a.bodyweight and not getattr(a, "timed", False)
+    }
+    arch_timed: dict[str, bool] = {
+        a.name_key: True for a in archives if getattr(a, "timed", False)
     }
     arch_muscles: dict[str, str] = {
         a.name_key: a.muscle_groups for a in archives if a.muscle_groups
@@ -383,8 +386,12 @@ async def build_athlete_snapshot(
             if not pair_key and s.exercise_name:
                 pair_key = arch_pairs.get(name_key(s.exercise_name))
             is_bw = bool(s.exercise.bodyweight) if s.exercise else False
+            is_timed_ex = bool(getattr(s.exercise, "timed", False)) if s.exercise else False
             if s.exercise is None and s.exercise_name:
                 is_bw = bool(arch_bw.get(name_key(s.exercise_name)))
+                is_timed_ex = bool(arch_timed.get(name_key(s.exercise_name)))
+            if is_timed_ex:
+                is_bw = False
             planned_kg = getattr(s, "planned_kg", None)
             planned_reps = getattr(s, "planned_reps", None)
             planned_rpe = getattr(s, "planned_rpe", None)
@@ -395,10 +402,12 @@ async def build_athlete_snapshot(
                 "machine_name": machine,
                 "superset_pair_key": pair_key,
                 "bodyweight": is_bw,
+                "timed": is_timed_ex or bool(getattr(s, "duration_sec", None)),
                 "set_number": s.set_number,
                 "drop_index": s.drop_index,
                 "reps": s.reps,
                 "weight": s.weight,
+                "sec": getattr(s, "duration_sec", None),
                 "volume": s.volume,
                 "difficulty": s.difficulty.value if s.difficulty else None,
                 "rpe_1_10": s.rpe_1_10,
@@ -602,7 +611,8 @@ async def build_athlete_snapshot(
                         else None
                     )
                 ),
-                "bodyweight": bool(st.exercise.bodyweight) if st.exercise else False,
+                "bodyweight": bool(st.exercise.bodyweight) if st.exercise and not getattr(st.exercise, "timed", False) else False,
+                "timed": bool(getattr(st.exercise, "timed", False)) if st.exercise else False,
                 "working_weight": st.working_weight,
                 "suggested_weight": st.suggested_weight,
                 "pinned_weight": st.pinned_weight,

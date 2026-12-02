@@ -24,6 +24,7 @@ class WorkoutSG(StatesGroup):
     custom_weight = State()
     reps = State()
     custom_reps = State()
+    timed = State()
     set_rpe = State()
     after_set = State()
     difficulty = State()

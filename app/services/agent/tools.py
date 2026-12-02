@@ -172,7 +172,8 @@ async def _search_exercises(ctx: AgentContext, args: dict[str, Any]) -> dict[str
                 "name": r.name,
                 "machine_name": r.machine_name,
                 "muscle_groups": r.muscle_groups,
-                "bodyweight": bool(r.bodyweight),
+                "bodyweight": bool(r.bodyweight) and not bool(getattr(r, "timed", False)),
+                "timed": bool(getattr(r, "timed", False)),
                 "target_sets": r.target_sets,
                 "target_reps_min": r.target_reps_min,
                 "target_reps_max": r.target_reps_max,
@@ -212,6 +213,7 @@ async def _get_exercise_history(ctx: AgentContext, args: dict[str, Any]) -> dict
             {
                 "kg": s.weight,
                 "reps": s.reps,
+                "sec": getattr(s, "duration_sec", None),
                 "set": s.set_number,
                 "session_id": s.session_id,
             }
@@ -1650,7 +1652,10 @@ _TOOLS: list[Tool] = [
     ),
     Tool(
         name="log_set",
-        description="Записать подход в активную сессию: name, kg, reps.",
+        description=(
+            "Записать подход в активную сессию: name, kg, reps. "
+            "Для упражнения на время (планка) передай seconds — длительность в секундах, kg не нужен."
+        ),
         params_schema={
             "type": "object",
             "properties": {
@@ -1658,6 +1663,7 @@ _TOOLS: list[Tool] = [
                 "kg": {"type": "number"},
                 "weight": {"type": "number"},
                 "reps": {"type": "integer"},
+                "seconds": {"type": "integer", "description": "Секунды удержания для упражнения на время"},
             },
             "required": ["name", "reps"],
         },

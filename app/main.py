@@ -127,6 +127,11 @@ async def main() -> None:
         bw_n = await seed_bodyweight_flags(session)
         if bw_n:
             logger.info("Bodyweight flag seed: ~%s rows", bw_n)
+        from app.services.timed_migrate import migrate_timed_planks
+
+        timed_stats = await migrate_timed_planks(session)
+        if not timed_stats.skipped:
+            logger.info("Timed plank migration: %s", timed_stats.as_dict())
         from app.services.hammer_shoulder_migrate import migrate_hammer_shoulder_merge
 
         hammer = await migrate_hammer_shoulder_merge(session)
@@ -287,6 +292,9 @@ async def main() -> None:
                 await asyncio.sleep(5)
     finally:
         logger.info("Shutting down")
+        from app.services.live_timers import cancel_all
+
+        await cancel_all()
         scheduler.shutdown(wait=False)
         await storage.close()
         await bot.session.close()

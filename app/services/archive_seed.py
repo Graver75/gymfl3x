@@ -103,10 +103,12 @@ async def seed_archive_catalog(session: AsyncSession) -> dict[str, Any]:
             machine_name=row.get("machine_name"),
             muscle_groups=muscles_raw,
             bodyweight=bool(row.get("bodyweight")),
+            timed=bool(row.get("timed")),
             overwrite_targets=True,
             overwrite_machine=True,
             overwrite_muscle_groups=True,
             overwrite_bodyweight=True,
+            overwrite_timed=bool(row.get("timed")),
         )
         added += 1
         existing[key] = True  # type: ignore[assignment]

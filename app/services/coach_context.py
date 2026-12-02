@@ -61,11 +61,16 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
         "ex": row.get("exercise_name"),
         "n": row.get("set_number"),
         "d": row.get("drop_index"),
-        "kg": row.get("weight"),
-        "reps": row.get("reps"),
         "diff": row.get("difficulty"),
         "rpe": row.get("rpe_1_10"),
     }
+    sec = row.get("sec") if row.get("sec") is not None else row.get("duration_sec")
+    if sec:
+        out["sec"] = int(sec)
+        out["timed"] = True
+    else:
+        out["kg"] = row.get("weight")
+        out["reps"] = row.get("reps")
     machine = row.get("machine_name")
     if machine:
         out["m"] = machine
@@ -140,7 +145,10 @@ def _filter_session_to_exercises(
 
 
 def _part_pair(s: dict[str, Any]) -> dict[str, Any]:
-    """One logged fragment as kg/reps pair (always both keys from the same set)."""
+    """One logged fragment as kg/reps, or seconds for a hold."""
+    sec = s.get("sec") if s.get("sec") is not None else s.get("duration_sec")
+    if sec:
+        return {"sec": int(sec)}
     return {"kg": s.get("weight"), "reps": s.get("reps")}
 
 
@@ -232,6 +240,7 @@ def _compact_session(
                 "m": s.get("machine_name"),
                 "ss": s.get("superset_pair_key"),
                 "bodyweight": bool(s.get("bodyweight")),
+                "timed": bool(s.get("timed") or s.get("sec") or s.get("duration_sec")),
                 "set_keys": set(),
             },
         )
@@ -246,6 +255,8 @@ def _compact_session(
             slot["ss"] = s["superset_pair_key"]
         if s.get("bodyweight"):
             slot["bodyweight"] = True
+        if s.get("sec") or s.get("duration_sec") or s.get("timed"):
+            slot["timed"] = True
         slot["set_keys"].add(s.get("set_number"))
     out["by_ex"] = []
     for name, vals in by_ex.items():
@@ -264,6 +275,8 @@ def _compact_session(
             row["ss"] = vals["ss"]
         if vals.get("bodyweight"):
             row["bodyweight"] = True
+        if vals.get("timed"):
+            row["timed"] = True
         out["by_ex"].append(row)
     return out
 
