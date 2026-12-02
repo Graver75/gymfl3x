@@ -72,7 +72,9 @@ AGENT_PROMPT_BLOCK = """
     на той же позиции — не remove+add+move.
 11) Суперсет (≥2 упражнения одного дня): set_superset(ex_keys=[…])
     или ex_key_a+ex_key_b; снять — clear_superset(ex_key|pair_key).
-12) Много правок сразу — edit_draft(ops=[...]).
+12) Много правок сразу в scratch — edit_draft(ops=[...]).
+    Именованный черновик (сессия «Править» / ответ на карточку) —
+    edit_program_draft с теми же op, не edit_draft и не save_program_draft.
 13) Сегодняшний день без правки графика — override_today(day_key).
 14) Тренажёр занят в сессии — replace_today_exercise.
 15) Записать подход текстом — log_set(name, kg, reps).
@@ -103,6 +105,7 @@ save_program_draft(name, program=...) сохраняет целый вариан
 from_open_draft=true — снять уже собранный open_draft как вариант.
 Несколько вариантов в тусовке сравнивают голосованием: команда /drafts в чате.
 Когда просят «сохрани как вариант», «черновик программы», «давай на выбор» — вызови save_program_draft, не ограничивайся текстом.
+Поправить уже сохранённый вариант (ответ на карточку, кнопка «Править», «в Смите», «убрать») — edit_program_draft, не новый save_program_draft.
 """.strip()
 
 _VOTE_OFF_NOTE = """
@@ -317,6 +320,8 @@ class AgentTurnResult:
     pause_state: dict[str, Any] | None = None
     ask_text: str | None = None
     paused_run_id: int | None = None
+    program_draft_id: int | None = None
+    draft_edit_note: str | None = None
 
 
 def _history_to_openai(history: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -488,6 +493,7 @@ async def run_agent_turn(
     group_chat_db_id: int | None = None,
     reply_to_message_id: int | None = None,
     message_thread_id: int | None = None,
+    program_draft_id: int | None = None,
 ) -> AgentTurnResult:
     """One user message → possibly multi-step tool loop → final text."""
     import time
@@ -565,6 +571,7 @@ async def run_agent_turn(
 
         policy_place = place_from_kind(prompt_kind)
         policy_enabled = await get_enabled(session, policy_place)
+        bound_draft = None
 
         if is_admin_chat:
             from app.services.agent.admin_tools import ADMIN_PROMPT_BLOCK
@@ -623,16 +630,34 @@ async def run_agent_turn(
             if extra_fb:
                 system = f"{system}\n\n{extra_fb}"
         else:
+            bound_draft = None
+            if program_draft_id is not None:
+                from app.db.models import ProgramDraft
+
+                candidate = await session.get(ProgramDraft, int(program_draft_id))
+                if candidate is not None and candidate.status == "open":
+                    bound_draft = candidate
             wants_edit = _edit_intent(question) or _confirm_intent(
                 question, history
             )
+            if bound_draft is not None:
+                from app.services.program_draft_edit import looks_like_draft_edit
+
+                if looks_like_draft_edit(question):
+                    wants_edit = True
             wants_data = (not wants_edit) and _data_tool_intent(question)
-            # Mutate only on edit/onboarding; advice keeps read-only ∩ enabled.
-            allow_mutate = wants_edit or not bool(user.onboarding_done)
+            # Mutate only on edit/onboarding; a named-draft session may edit too.
+            allow_mutate = (
+                wants_edit
+                or not bool(user.onboarding_done)
+                or bound_draft is not None
+            )
             allowed_tools = resolve_allowed(
                 policy_place, policy_enabled, allow_mutate=allow_mutate
             )
             allowed_tools |= set(ALWAYS_ON_TOOLS)
+            if bound_draft is not None:
+                allowed_tools = _named_draft_allowed(allowed_tools, policy_enabled)
             use_native = use_native and bool(allowed_tools)
 
             draft = await get_open_draft(session, user_id) if allow_mutate else None
@@ -651,6 +676,7 @@ async def run_agent_turn(
                 question=question,
                 history=history,
                 group_chat_db_id=group_chat_db_id,
+                program_draft_id=int(bound_draft.id) if bound_draft is not None else None,
             )
             system = await _build_system(
                 prompt_kind,
@@ -677,6 +703,17 @@ async def run_agent_turn(
                 vote_on = False
             if not vote_on:
                 system = f"{system}\n\n{_VOTE_OFF_NOTE}"
+            if bound_draft is not None:
+                from app.services.program_draft_edit import named_draft_edit_block
+
+                system = (
+                    f"{system}\n\n"
+                    + named_draft_edit_block(
+                        int(bound_draft.id),
+                        str(bound_draft.name or ""),
+                        int(bound_draft.version or 1),
+                    )
+                )
 
         from app.services.agent.slim_context import (
             AGENT_DM_JSON_CAP,
@@ -878,14 +915,34 @@ async def run_agent_turn(
                 user_id=user_id,
                 group_chat_id=group_chat_db_id,
             )
+            if bound_draft is not None:
+                from app.services.program_draft_edit import named_draft_edit_block
+
+                system_fb = (
+                    f"{system_fb}\n\n"
+                    + named_draft_edit_block(
+                        int(bound_draft.id),
+                        str(bound_draft.name or ""),
+                        int(bound_draft.version or 1),
+                    )
+                )
             await _emit_progress(
                 on_progress, f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · повтор через команды…"
             )
+            if bound_draft is not None:
+                retry_hint = (
+                    "Вызови edit_program_draft(ops=[...]) по просьбе. "
+                    "Не open_draft, не submit_draft, не save_program_draft."
+                )
+            else:
+                retry_hint = (
+                    "Цепочка: open_draft → replace/remove/add/update → submit_draft."
+                )
             retry_text = (
                 (question or "").strip()
                 + "\n\n[система] Ответь ТОЛЬКО строками GF_ACTION (см. пример в system), "
                 "без карточек и без [действия:]. "
-                "Цепочка: open_draft → replace/remove/add/update → submit_draft."
+                + retry_hint
             )
             result2 = await _text_loop(
                 ctx=ctx,
@@ -943,6 +1000,7 @@ async def run_agent_turn(
             result.op_draft_id = ctx.op_draft_id
         if getattr(ctx, "admin_card_html", None) and not result.admin_card_html:
             result.admin_card_html = ctx.admin_card_html
+        _stamp_named_draft(result, ctx)
 
         from app.services.agent.self_feedback import (
             collect_run_feedback,
@@ -1064,6 +1122,8 @@ async def _persist_paused_turn(
 ) -> AgentTurnResult:
     """Save the paused transcript and post the question. Never raises."""
     from app.services.agent.live import format_ask_text, insert_paused_run, post_ask_message
+
+    _stamp_named_draft(result, ctx)
 
     state = dict(result.pause_state or {})
     ask = state.get("ask") or {}
@@ -1215,6 +1275,11 @@ async def continue_paused_agent(
             chat_id=int(row.chat_id) if row.chat_id is not None else None,
             question=row.source_question,
             group_chat_db_id=row.group_chat_db_id,
+            program_draft_id=(
+                int(state["program_draft_id"])
+                if state.get("program_draft_id")
+                else None
+            ),
         )
         _attach_live_chat(
             ctx,
@@ -1297,6 +1362,7 @@ async def continue_paused_agent(
             return AgentTurnResult(status="error", error="resume_failed")
 
         if result.status == "waiting_user" and result.pause_state:
+            _stamp_named_draft(result, ctx)
             return await _persist_paused_turn(
                 session,
                 ctx=ctx,
@@ -1328,6 +1394,7 @@ async def continue_paused_agent(
         reflected: list[dict[str, Any]] = []
         if result.status == "ok":
             reflected = await maybe_reflect(ctx, provider_id=provider_id)
+        _stamp_named_draft(result, ctx)
         await _persist_agent_run(
             session,
             user_id=int(user.id),
@@ -1513,6 +1580,35 @@ async def _surface_step_ack(ctx: AgentContext, text: str | None, names: list[str
         logger.debug("step ack failed", exc_info=True)
 
 
+def _named_draft_allowed(allowed: set[str], policy_enabled: set[str]) -> set[str]:
+    """In a named-draft session the only write tool is edit_program_draft.
+
+    Live-program tools (open_draft, edit_draft, submit_draft, save_program_draft)
+    stay out so a chat edit cannot replace the crew program by accident.
+    ask_user / send_update stay, they are in ALWAYS_ON_TOOLS.
+    """
+    from app.services.agent.tools import ALWAYS_ON_TOOLS, READ_ONLY_TOOLS
+
+    keep = set(READ_ONLY_TOOLS) | set(ALWAYS_ON_TOOLS) | {"edit_program_draft"}
+    out = set(allowed) & keep
+    if "edit_program_draft" in policy_enabled or "edit_program_draft" in allowed:
+        out.add("edit_program_draft")
+    out |= set(allowed) & set(ALWAYS_ON_TOOLS)
+    return out
+
+
+def _stamp_named_draft(result: AgentTurnResult, ctx: AgentContext) -> None:
+    draft_id = getattr(ctx, "program_draft_id", None)
+    if draft_id:
+        result.program_draft_id = int(draft_id)
+    note = getattr(ctx, "draft_edit_note", None)
+    if note:
+        result.draft_edit_note = str(note)
+        text = (result.text or "").strip()
+        if str(note).strip() and str(note).strip() not in text:
+            result.text = f"{text}\n\n{str(note).strip()}".strip() if text else str(note).strip()
+
+
 def _pause_base(
     ctx: AgentContext,
     *,
@@ -1540,6 +1636,7 @@ def _pause_base(
         "prompt_kind": getattr(ctx, "kind", None) or "chat",
         "allow_mutate": bool(allow_mutate),
         "allowed_tools": allowed,
+        "program_draft_id": getattr(ctx, "program_draft_id", None),
         "updates_sent": sent,
         "pending_tool_call_id": pending_id,
         "pending_tool_name": "ask_user",

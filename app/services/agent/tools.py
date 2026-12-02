@@ -846,15 +846,43 @@ async def _move_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str, A
     found = find_exercise(data, str(args.get("ex_key") or ""))
     if found is None:
         return _err("Упражнение не найдено.")
-    ti, ei, _ex = found
+    ti, ei, _item = found
+    dest_name = args.get("day_key") if args.get("day_key") not in (None, "") else args.get("to_day")
+    dest_ti = template_index(data, str(dest_name)) if dest_name not in (None, "") else None
+    if dest_name not in (None, "") and dest_ti is None:
+        return _err("День назначения не найден (day_key).")
+    if dest_ti is not None and dest_ti != ti:
+        source = data["templates"][ti]["exercises"]
+        moved = source.pop(ei)
+        for i, ex in enumerate(source):
+            ex["position"] = i
+        dest = data["templates"][dest_ti].setdefault("exercises", [])
+        if args.get("position") is None:
+            dest.append(moved)
+        else:
+            try:
+                position = int(args.get("position"))
+            except (TypeError, ValueError):
+                return _err("position должен быть целым (0-based).")
+            position = max(0, min(position, len(dest)))
+            dest.insert(position, moved)
+        for i, ex in enumerate(dest):
+            ex["position"] = i
+        save_draft_dict(ctx.draft, data)  # type: ignore[arg-type]
+        ctx.log(f"move_exercise→day {dest_ti}")
+        return _ok(
+            ex_key=args.get("ex_key"),
+            day_key=data["templates"][dest_ti].get("key"),
+            position=int(moved.get("position") or 0),
+        )
     exercises = data["templates"][ti]["exercises"]
     try:
         position = int(args.get("position"))
     except (TypeError, ValueError):
-        return _err("position должен быть целым (0-based).")
+        return _err("position должен быть целым (0-based). Либо укажи day_key, чтобы перенести в другой день.")
     position = max(0, min(position, len(exercises) - 1))
-    item = exercises.pop(ei)
-    exercises.insert(position, item)
+    moved_item = exercises.pop(ei)
+    exercises.insert(position, moved_item)
     for i, ex in enumerate(exercises):
         ex["position"] = i
     save_draft_dict(ctx.draft, data)  # type: ignore[arg-type]
@@ -1252,6 +1280,8 @@ async def _list_program_drafts(ctx: AgentContext, args: dict[str, Any]) -> dict[
                 "id": int(row.id),
                 "name": row.name,
                 "source": source_label(row.source),
+                "version": int(getattr(row, "version", None) or 1),
+                "status": "к рассмотрению" if row.status == "open" else row.status,
                 "author": (
                     row.author.display_name
                     if row.author is not None
@@ -1303,6 +1333,18 @@ async def _save_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[s
         source="coach",
         data=data,
     )
+    from app.services.program_proposal import dump_draft as _dump_draft
+    from app.services.program_proposal import snapshot_live
+    from app.services.program_draft_edit import seed_initial_revision
+
+    try:
+        live = await snapshot_live(ctx.session, crew_id)
+        row.base_json = _dump_draft(live)
+    except Exception:
+        row.base_json = None
+    row.version = int(row.version or 1)
+    await seed_initial_revision(ctx.session, row, actor_user_id=int(ctx.user.id))
+    ctx.program_draft_id = int(row.id)
     ctx.log(f"save_program_draft#{row.id} {name}")
     return _ok(
         program_draft_id=int(row.id),
@@ -1314,6 +1356,13 @@ async def _save_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[s
             "В тусовке выбор между вариантами — /drafts."
         ),
     )
+
+
+async def _edit_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Update one named program draft in place. Does not touch the live program."""
+    from app.services.program_draft_edit import edit_named_draft
+
+    return await edit_named_draft(ctx.session, ctx, args or {})
 
 
 async def _send_update(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -1655,14 +1704,21 @@ _TOOLS: list[Tool] = [
     ),
     Tool(
         name="move_exercise",
-        description="Переставить упражнение (position 0-based).",
+        description=(
+            "Переставить упражнение. position — место в том же дне (0-based). "
+            "day_key — перенести в другой день (в конец, либо на position)."
+        ),
         params_schema={
             "type": "object",
             "properties": {
                 "ex_key": {"type": "string"},
                 "position": {"type": "integer"},
+                "day_key": {
+                    "type": "string",
+                    "description": "День назначения, если упражнение переносится между днями",
+                },
             },
-            "required": ["ex_key", "position"],
+            "required": ["ex_key"],
         },
         handler=_move_exercise,
         mutates=True,
@@ -1802,8 +1858,9 @@ _TOOLS: list[Tool] = [
     Tool(
         name="edit_draft",
         description=(
-            "Пакет правок черновика за один шаг. "
-            "ops: [{op: add_exercise|replace_exercise|remove_exercise|…, …args}]."
+            "Пакет правок scratch-черновика open_draft за один шаг. "
+            "Не для именованного варианта program_drafts — там edit_program_draft. "
+            "ops: [{op: add_exercise|replace_exercise|remove_exercise|move_exercise|set_schedule_mode|…, …args}]."
         ),
         params_schema={
             "type": "object",
@@ -1984,11 +2041,12 @@ _TOOLS: list[Tool] = [
     Tool(
         name="save_program_draft",
         description=(
-            "Сохранить полный вариант программы как именованный черновик. "
+            "Сохранить НОВЫЙ именованный вариант программы. "
             "Живая программа НЕ меняется. Вызывай, когда просят вариант, "
             "альтернативу или черновик на выбор, а не немедленную правку. "
+            "Не вызывай, чтобы поправить уже открытый вариант — для этого edit_program_draft. "
             "program: {templates:[{name, exercises:[{name, sets, reps_min, reps_max, "
-            "weight_step}]}], schedule:{Пн: имя дня}}. "
+            "weight_step, machine}]}], schedule:{Пн: имя дня}, schedule_mode?}. "
             "from_open_draft=true — снять текущий open_draft как вариант."
         ),
         params_schema={
@@ -2002,6 +2060,37 @@ _TOOLS: list[Tool] = [
             "required": ["name"],
         },
         handler=_save_program_draft,
+        mutates=True,
+    ),
+    Tool(
+        name="edit_program_draft",
+        description=(
+            "Изменить УЖЕ сохранённый именованный черновик (program_drafts) на месте: "
+            "новая версия того же draft_id, живая программа не трогается. "
+            "В сессии правки черновика это единственный инструмент записи. "
+            "draft_id можно не передавать — берётся из сессии. "
+            "ops — те же операции, что у edit_draft: add_day, rename_day, delete_day, "
+            "add_exercise, update_exercise, remove_exercise, replace_exercise, "
+            "move_exercise (day_key переносит в другой день), set_superset, "
+            "clear_superset, set_schedule, set_schedule_mode, reorder_days. "
+            "Тренажёр («в Смите»): update_exercise(machine=...) или replace_exercise. "
+            "undo=true — вернуть содержимое прошлой версии. "
+            "Не вызывай save_program_draft, чтобы поправить текущий вариант, "
+            "и не вызывай open_draft / submit_draft — они правят живую программу."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "draft_id": {"type": "integer"},
+                "undo": {"type": "boolean"},
+                "ops": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Список {op, ...args} как у edit_draft",
+                },
+            },
+        },
+        handler=_edit_program_draft,
         mutates=True,
     ),
     Tool(
@@ -2082,6 +2171,7 @@ TOOL_PROGRESS_RU: dict[str, str] = {
     "get_vote_status": "смотрю голосование",
     "list_program_drafts": "смотрю варианты программы",
     "save_program_draft": "сохраняю вариант программы",
+    "edit_program_draft": "правлю черновик программы",
     "get_progress_summary": "смотрю прогресс",
     "get_crew_attendance": "смотрю посещаемость тусовки",
     "report_bug": "пишу баг-репорт",

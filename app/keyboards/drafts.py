@@ -153,6 +153,19 @@ def vote_picker_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def posted_draft_kb(draft_id: int, *, can_undo: bool) -> InlineKeyboardMarkup:
+    """Buttons under a draft card posted in a chat."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            _btn("Принять", f"pde:ok:{draft_id}"),
+            _btn("Править", f"pde:ed:{draft_id}"),
+        ]
+    ]
+    if can_undo:
+        rows.append([_btn("Вернуть прошлую версию", f"pde:un:{draft_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def choice_vote_kb(vote_id: int, labels: list[str]) -> InlineKeyboardMarkup:
     rows = [[_btn(label, f"pc:{vote_id}:{index}")] for index, label in enumerate(labels)]
     return InlineKeyboardMarkup(inline_keyboard=rows)

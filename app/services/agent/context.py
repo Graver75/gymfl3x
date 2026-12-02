@@ -53,6 +53,10 @@ class AgentContext:
     live_gate: Any | None = None
     # ask_user may pause the run only once per step.
     ask_user_used: bool = False
+    # Named program draft bound for this turn (group/DM edit session).
+    program_draft_id: int | None = None
+    # Plain-text version line appended to the user-facing reply.
+    draft_edit_note: str | None = None
 
     def log(self, summary: str) -> None:
         text = (summary or "").strip()

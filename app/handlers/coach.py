@@ -171,6 +171,58 @@ async def coach_chat_enter(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+async def _maybe_dm_draft_approval(message: Message, text: str) -> bool:
+    """Short «остальное да» in a DM draft thread. Does not call the model."""
+    from app.db.models import ProgramDraft
+    from app.services.program_draft_edit import (
+        approval_reply,
+        is_draft_approval,
+        record_draft_approval,
+        resolve_draft_turn,
+    )
+    from app.services.users import get_or_create_user
+
+    if not is_draft_approval(text) or message.from_user is None:
+        return False
+    reply_id = (
+        int(message.reply_to_message.message_id)
+        if message.reply_to_message is not None
+        else None
+    )
+    async with SessionLocal() as session:
+        try:
+            match = await resolve_draft_turn(
+                session,
+                chat_id=int(message.chat.id),
+                text=text,
+                reply_to_message_id=reply_id,
+                mentioned=False,
+                is_private=True,
+            )
+        except Exception:
+            return False
+        if match is None:
+            return False
+        user = await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.full_name or "Athlete",
+        )
+        draft = await session.get(ProgramDraft, int(match.draft_id))
+        if draft is None:
+            return False
+        recorded = await record_draft_approval(
+            session, draft=draft, user=user, bot=message.bot
+        )
+        await session.commit()
+        name = draft.name or "вариант"
+    await message.answer(
+        approval_reply(name, voted=bool(recorded.get("voted"))),
+        parse_mode="HTML",
+    )
+    return True
+
+
 async def dispatch_coach_chat(
     message: Message,
     state: FSMContext,
@@ -191,6 +243,9 @@ async def dispatch_coach_chat(
     if await maybe_resume_ask_from_message(message, accept_new_question=True) == "stop":
         return True
 
+    if await _maybe_dm_draft_approval(message, text):
+        return True
+
     data = await state.get_data()
     last_ts = float(data.get("chat_last_ts") or 0)
     now = time.monotonic()
@@ -206,6 +261,7 @@ async def dispatch_coach_chat(
         )
         return False
 
+    draft_match = None
     async with SessionLocal() as session:
         user = await get_or_create_user(
             session,
@@ -213,6 +269,24 @@ async def dispatch_coach_chat(
             message.from_user.full_name or "Athlete",
         )
         user_id = user.id
+        try:
+            from app.services.program_draft_edit import resolve_draft_turn
+
+            reply_id = (
+                int(message.reply_to_message.message_id)
+                if message.reply_to_message is not None
+                else None
+            )
+            draft_match = await resolve_draft_turn(
+                session,
+                chat_id=int(message.chat.id),
+                text=text,
+                reply_to_message_id=reply_id,
+                mentioned=False,
+                is_private=True,
+            )
+        except Exception:
+            draft_match = None
         if not user.onboarding_done:
             # Allow chat for AI onboarding; ensure solo crew exists
             try:
@@ -248,6 +322,10 @@ async def dispatch_coach_chat(
             question=text,
             waiting_message=waiting,
             recent_screen=recent_screen,
+            program_draft_id=(
+                int(draft_match.draft_id) if draft_match is not None else None
+            ),
+            user_message_id=int(message.message_id),
         )
     )
     return True

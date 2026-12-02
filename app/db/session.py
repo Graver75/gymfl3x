@@ -730,6 +730,10 @@ async def migrate_program_draft_tables(conn) -> None:
             ("source", "VARCHAR(16) DEFAULT 'manual'"),
             ("status", "VARCHAR(16) DEFAULT 'open'"),
             ("draft_json", "TEXT DEFAULT '{}'"),
+            ("version", "INTEGER DEFAULT 1"),
+            ("chat_id", "BIGINT"),
+            ("message_id", "INTEGER"),
+            ("base_json", "TEXT"),
             ("created_at", "DATETIME"),
             ("updated_at", "DATETIME"),
         ],
@@ -807,6 +811,94 @@ async def migrate_program_draft_tables(conn) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_program_choice_ballot ON program_choice_ballots(vote_id, user_id)",
     ):
         await conn.execute(text(ddl))
+
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS program_draft_revisions ("
+            "id INTEGER PRIMARY KEY, "
+            "draft_id INTEGER REFERENCES program_drafts(id) ON DELETE CASCADE, "
+            "version INTEGER DEFAULT 1, "
+            "draft_json TEXT DEFAULT '{}', "
+            "actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+            "summary TEXT DEFAULT '', "
+            "touched_json TEXT DEFAULT '[]', "
+            "conflict_note TEXT, "
+            "created_at DATETIME"
+            ")"
+        )
+    )
+    await _ensure_columns(
+        conn,
+        "program_draft_revisions",
+        [
+            ("draft_id", "INTEGER"),
+            ("version", "INTEGER DEFAULT 1"),
+            ("draft_json", "TEXT DEFAULT '{}'"),
+            ("actor_user_id", "INTEGER"),
+            ("summary", "TEXT DEFAULT ''"),
+            ("touched_json", "TEXT DEFAULT '[]'"),
+            ("conflict_note", "TEXT"),
+            ("created_at", "DATETIME"),
+        ],
+    )
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS program_draft_sessions ("
+            "id INTEGER PRIMARY KEY, "
+            "draft_id INTEGER REFERENCES program_drafts(id) ON DELETE CASCADE, "
+            "chat_id BIGINT, "
+            "started_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+            "root_message_id INTEGER, "
+            "thread_ids_json TEXT DEFAULT '[]', "
+            "expires_at DATETIME, "
+            "awaiting BOOLEAN DEFAULT 0, "
+            "active BOOLEAN DEFAULT 1, "
+            "updated_at DATETIME"
+            ")"
+        )
+    )
+    await _ensure_columns(
+        conn,
+        "program_draft_sessions",
+        [
+            ("draft_id", "INTEGER"),
+            ("chat_id", "BIGINT"),
+            ("started_by_user_id", "INTEGER"),
+            ("root_message_id", "INTEGER"),
+            ("thread_ids_json", "TEXT DEFAULT '[]'"),
+            ("expires_at", "DATETIME"),
+            ("awaiting", "BOOLEAN DEFAULT 0"),
+            ("active", "BOOLEAN DEFAULT 1"),
+            ("updated_at", "DATETIME"),
+        ],
+    )
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_revisions_draft_id ON program_draft_revisions(draft_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_revisions_actor_user_id ON program_draft_revisions(actor_user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_revisions_created_at ON program_draft_revisions(created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_sessions_draft_id ON program_draft_sessions(draft_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_sessions_chat_id ON program_draft_sessions(chat_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_draft_sessions_expires_at ON program_draft_sessions(expires_at)",
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_chat_id ON program_drafts(chat_id)",
+    ):
+        await conn.execute(text(ddl))
+    # Flag marks that this boot has the chat-edit columns. Column adds above
+    # still run every time and only alter missing fields, so a second boot is a no-op.
+    settings = await conn.execute(
+        text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'"
+        )
+    )
+    if settings.first() is not None:
+        await conn.execute(
+            text(
+                "INSERT INTO app_settings (key, value) "
+                "SELECT 'program_draft_edit_v1', '1' "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM app_settings WHERE key = 'program_draft_edit_v1'"
+                ")"
+            )
+        )
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

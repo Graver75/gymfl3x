@@ -15,7 +15,11 @@ from app.db.session import SessionLocal
 from app import ui_copy as ui
 from app.services.coach_delivery import format_nn_status_line, run_coach_and_reply
 from app.services.crew import crew_member_user_ids, ensure_crew_for_group, is_member
-from app.services.group_address import message_addresses_bot, strip_bot_mention
+from app.services.group_address import (
+    message_addresses_bot,
+    message_mentions_bot,
+    strip_bot_mention,
+)
 from app.services.nn_client import NnStatus, get_nn_status
 
 logger = logging.getLogger("gymflex.handlers.group")
@@ -127,12 +131,44 @@ async def group_addressed_to_bot(message: Message, bot: Bot) -> None:
     ask_mode = await maybe_resume_ask_from_message(
         message, accept_new_question=addressed
     )
+    mentioned = message_mentions_bot(
+        message, bot_id=me.id, bot_username=bot_username
+    )
+    reply_id = (
+        int(message.reply_to_message.message_id)
+        if message.reply_to_message is not None
+        else None
+    )
+    draft_match = None
+    # Plain chatter is not a draft turn. Replies and @mentions might be.
+    if addressed or mentioned or reply_id is not None:
+        try:
+            from app.services.program_draft_edit import resolve_draft_turn
+
+            async with SessionLocal() as session:
+                draft_match = await resolve_draft_turn(
+                    session,
+                    chat_id=int(message.chat.id),
+                    text=strip_bot_mention(raw_text, bot_username),
+                    reply_to_message_id=reply_id,
+                    mentioned=mentioned,
+                    is_private=False,
+                )
+        except Exception:
+            logger.debug("draft turn resolve failed", exc_info=True)
     if ask_mode == "stop":
         return
-    if ask_mode != "force_new" and not addressed:
+    if ask_mode != "force_new" and not addressed and draft_match is None:
         return
 
     text = strip_bot_mention(message.text or "", bot_username)
+    if draft_match is not None:
+        from app.services.program_draft_edit import is_draft_approval
+
+        if is_draft_approval(text):
+            await _ack_group_draft_approval(message, int(draft_match.draft_id))
+            return
+
     if not text:
         try:
             await message.reply(
@@ -231,5 +267,44 @@ async def group_addressed_to_bot(message: Message, bot: Bot) -> None:
             question=text,
             waiting_message=waiting,
             group_chat_db_id=group_db_id,
+            program_draft_id=(
+                int(draft_match.draft_id) if draft_match is not None else None
+            ),
+            user_message_id=int(message.message_id),
         )
     )
+
+
+async def _ack_group_draft_approval(message: Message, draft_id: int) -> None:
+    """«Остальное да» — vote if a choice is open, otherwise point at «Принять»."""
+    from app.db.models import ProgramDraft
+    from app.services.program_draft_edit import approval_reply, record_draft_approval
+    from app.services.users import get_or_create_user
+
+    if message.from_user is None:
+        return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.full_name or "Athlete",
+        )
+        if not user.onboarding_done:
+            try:
+                await message.reply("Сначала зайди в личку с ботом и пройди онбординг.")
+            except Exception:
+                pass
+            return
+        draft = await session.get(ProgramDraft, int(draft_id))
+        if draft is None:
+            return
+        recorded = await record_draft_approval(
+            session, draft=draft, user=user, bot=message.bot
+        )
+        await session.commit()
+        name = draft.name or "вариант"
+        voted = bool(recorded.get("voted"))
+    try:
+        await message.reply(approval_reply(name, voted=voted), parse_mode="HTML")
+    except Exception:
+        logger.debug("draft approval reply failed", exc_info=True)

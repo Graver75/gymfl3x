@@ -1290,6 +1290,13 @@ class ProgramDraft(Base):
     source: Mapped[str] = mapped_column(String(16), default="manual", index=True)
     status: Mapped[str] = mapped_column(String(16), default="open", index=True)
     draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Monotonic revision. Undo appends a new version whose body is the previous one.
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # Telegram chat where the review card was posted, and that message.
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Live program at save time, so the card can show the diff («убрать / добавить»).
+    base_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
@@ -1299,6 +1306,61 @@ class ProgramDraft(Base):
 
     crew: Mapped[Crew | None] = relationship()
     author: Mapped[User | None] = relationship()
+
+
+class ProgramDraftRevision(Base):
+    """One saved body of a named program draft. The row itself stays put."""
+
+    __tablename__ = "program_draft_revisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    draft_id: Mapped[int] = mapped_column(
+        ForeignKey("program_drafts.id", ondelete="CASCADE"), index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    summary: Mapped[str] = mapped_column(Text, default="")
+    touched_json: Mapped[str] = mapped_column(Text, default="[]")
+    conflict_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    draft: Mapped[ProgramDraft] = relationship()
+    actor: Mapped[User | None] = relationship()
+
+
+class ProgramDraftSession(Base):
+    """Short-lived thread in which follow-ups edit one named draft.
+
+    TTL is refreshed on each accepted turn. A reply to any message id in
+    ``thread_ids_json`` continues the session; other group chatter does not.
+    """
+
+    __tablename__ = "program_draft_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    draft_id: Mapped[int] = mapped_column(
+        ForeignKey("program_drafts.id", ondelete="CASCADE"), index=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    started_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    root_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    thread_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    # DM: the next message in this chat continues the session without a reply-quote.
+    awaiting: Mapped[bool] = mapped_column(Boolean, default=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    draft: Mapped[ProgramDraft] = relationship()
 
 
 class ProgramChoiceVote(Base):
