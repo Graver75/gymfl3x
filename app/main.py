@@ -127,11 +127,17 @@ async def main() -> None:
         bw_n = await seed_bodyweight_flags(session)
         if bw_n:
             logger.info("Bodyweight flag seed: ~%s rows", bw_n)
-        from app.services.timed_migrate import migrate_timed_planks
+        from app.services.timed_migrate import (
+            migrate_timed_planks,
+            migrate_timed_planks_v2,
+        )
 
         timed_stats = await migrate_timed_planks(session)
         if not timed_stats.skipped:
             logger.info("Timed plank migration: %s", timed_stats.as_dict())
+        timed_v2 = await migrate_timed_planks_v2(session)
+        if not timed_v2.skipped:
+            logger.info("Timed plank migration v2: %s", timed_v2.as_dict())
         from app.services.hammer_shoulder_migrate import migrate_hammer_shoulder_merge
 
         hammer = await migrate_hammer_shoulder_merge(session)

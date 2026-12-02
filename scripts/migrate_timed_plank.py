@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Перевести планку с «своего веса» на длительность в секундах.
 
-Идемпотентно: повторный запуск ничего не меняет (флаг timed_plank_v1).
+Идемпотентно: повторный запуск ничего не меняет.
+``timed_plank_v1`` — точные имена «Планка» и «Боковая планка» (уже стоит в проде).
+``timed_plank_v2`` — любое имя-удержание («планк», «plank», «статик», «вис», «hold»).
 Тот же код выполняется при старте бота — после выкладки и
 `docker compose up -d bot` отдельный запуск не обязателен.
 
@@ -30,12 +32,13 @@ if str(ROOT) not in sys.path:
 
 async def main() -> None:
     from app.db.session import SessionLocal, init_db
-    from app.services.timed_migrate import migrate_timed_planks
+    from app.services.timed_migrate import migrate_timed_planks, migrate_timed_planks_v2
 
     await init_db()
     async with SessionLocal() as session:
         stats = await migrate_timed_planks(session)
-    print(stats.as_dict())
+        stats_v2 = await migrate_timed_planks_v2(session)
+    print({"v1": stats.as_dict(), "v2": stats_v2.as_dict()})
 
 
 if __name__ == "__main__":

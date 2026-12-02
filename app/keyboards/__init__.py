@@ -540,8 +540,11 @@ def workout_replace_matches_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def workout_replace_draft_kb(*, bodyweight: bool, mode: str = "repl") -> InlineKeyboardMarkup:
+def workout_replace_draft_kb(
+    *, bodyweight: bool, timed: bool = False, mode: str = "repl"
+) -> InlineKeyboardMarkup:
     load = "⚖️ → Свой вес" if not bodyweight else "⚖️ → Внешний вес"
+    time_label = "⏱ На время: да" if timed else "⏱ На время: нет"
     if mode == "arch":
         save_label = ui.BTN_ARCH_SAVE
     elif mode == "add_today":
@@ -555,7 +558,7 @@ def workout_replace_draft_kb(*, bodyweight: bool, mode: str = "repl") -> InlineK
         inline_keyboard=[
             [btn("✏️ Название", "wo:rd:name"), btn("🏋️ Тренажёр", "wo:rd:mach")],
             [btn("💪 Мышцы", "wo:rd:mus"), btn("🎯 Цель", "wo:rd:tgt")],
-            [btn(load, "wo:rd:bw")],
+            [btn(load, "wo:rd:bw"), btn(time_label, "wo:rd:time")],
             [ok(save_label, "wo:rd:save")],
             [btn(ui.BTN_BACK, "wo:rd:matches")],
         ]
@@ -3488,6 +3491,7 @@ def exercise_edit_kb(
             [InlineKeyboardButton(text="💪 Мышцы", callback_data=f"adm:ex:mus:{exercise_id}")],
             [InlineKeyboardButton(text="🔗 Суперсет-пара", callback_data=f"adm:ex:pair:{exercise_id}")],
             [InlineKeyboardButton(text="⚖️ Нагрузка (свой/внешний)", callback_data=f"adm:ex:bw:{exercise_id}")],
+            [InlineKeyboardButton(text="⏱ На время", callback_data=f"adm:ex:timed:{exercise_id}")],
             [InlineKeyboardButton(text="🎯 Цели (подходы/повторы)", callback_data=f"adm:ex:tgt:{exercise_id}")],
             [InlineKeyboardButton(text="↗️ В другой шаблон", callback_data=f"adm:ex:move:{exercise_id}")],
             [btn("🗑️ Удалить упражнение", f"adm:ex:del:{exercise_id}")],
@@ -3720,6 +3724,12 @@ def archive_item_kb(
                 InlineKeyboardButton(
                     text="⚖️ Нагрузка (свой/внешний)",
                     callback_data=f"adm:arch:bw:{item_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⏱ На время",
+                    callback_data=f"adm:arch:timed:{item_id}",
                 )
             ],
             [btn("🗑️ Удалить", f"adm:arch:del:{item_id}")],

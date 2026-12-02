@@ -281,10 +281,15 @@ async def set_bodyweight_for_exercise_name(
     owner_user_id=ANY_OWNER,
 ) -> int:
     """Set bodyweight on archive row (+ TemplateExercise copies)."""
-    await _update_archive_rows(session, name, owner_user_id, bodyweight=bool(bodyweight))
+    fields: dict = {"bodyweight": bool(bodyweight)}
+    if bodyweight:
+        fields["timed"] = False
+    await _update_archive_rows(session, name, owner_user_id, **fields)
     instances = await list_instances_by_name(session, name)
     for ex in instances:
         ex.bodyweight = bool(bodyweight)
+        if bodyweight:
+            ex.timed = False
     return len(instances)
 
 
@@ -365,15 +370,41 @@ async def resolve_bodyweight_for_name(
 
 
 async def resolve_timed_for_name(session: AsyncSession, name: str) -> bool:
+    """Stored ``timed`` wins. The name heuristic is only for a brand-new name."""
     arch = await _any_archive_by_name(session, name)
-    if arch and getattr(arch, "timed", False):
-        return True
-    for ex in await list_instances_by_name(session, name):
-        if getattr(ex, "timed", False):
-            return True
-    from app.services.timed_migrate import is_timed_name
+    if arch is not None:
+        return bool(getattr(arch, "timed", False))
+    instances = await list_instances_by_name(session, name)
+    if instances:
+        return any(bool(getattr(ex, "timed", False)) for ex in instances)
+    from app.services.timed_migrate import name_looks_timed
 
-    return is_timed_name(name)
+    return name_looks_timed(name)
+
+
+async def set_timed_for_exercise_name(
+    session: AsyncSession,
+    name: str,
+    timed: bool,
+    *,
+    owner_user_id=ANY_OWNER,
+) -> int:
+    """Set timed on the archive row and every template copy of this name.
+
+    A hold is not also bodyweight. Turning the flag off leaves bodyweight
+    as it was, so the load toggle can put it back on reps.
+    """
+    hold = bool(timed)
+    fields: dict = {"timed": hold}
+    if hold:
+        fields["bodyweight"] = False
+    await _update_archive_rows(session, name, owner_user_id, **fields)
+    instances = await list_instances_by_name(session, name)
+    for ex in instances:
+        ex.timed = hold
+        if hold:
+            ex.bodyweight = False
+    return len(instances)
 
 
 async def resolve_muscle_groups_for_name(

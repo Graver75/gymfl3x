@@ -77,6 +77,7 @@ from app.services.archive import (
     name_key,
     rename_archive_item,
     set_bodyweight_for_exercise_name,
+    set_timed_for_exercise_name,
     set_machine_for_exercise_name,
     set_muscle_groups_for_exercise_name,
     set_pair_key_for_exercise_name,
@@ -2142,6 +2143,48 @@ async def adm_ex_bw_toggle(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer(label)
 
 
+@router.callback_query(F.data.startswith("adm:ex:timed:"))
+async def adm_ex_timed_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    ex_id = int(callback.data.split(":")[-1])
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        ex = await session.get(TemplateExercise, ex_id)
+        if not ex:
+            await callback.answer("Упражнение удалено", show_alert=True)
+            return
+        new_timed = not bool(ex.timed)
+        n = await set_timed_for_exercise_name(session, ex.name, new_timed)
+        await session.refresh(ex)
+        tpl = await session.get(WorkoutTemplate, ex.template_id)
+        tpl_name = tpl.name if tpl else "?"
+        tpl_id = ex.template_id
+        await log_program_change(
+            session,
+            action="ex.timed",
+            actor_user_id=actor.id,
+            exercise_name=ex.name,
+            template_name=tpl_name if tpl else None,
+            exercise_id=ex.id,
+            template_id=tpl_id,
+            detail="на время" if new_timed else "повторы",
+        )
+        await session.commit()
+        text = _exercise_text(ex, tpl_name)
+    back = _ex_back_from_data(data, tpl_id)
+    label = "на время" if new_timed else "повторы"
+    await callback.message.edit_text(
+        f"Тип: {label} (копий: {n}).\n\n{text}",
+        reply_markup=exercise_edit_kb(ex_id, tpl_id, back=back),
+    )
+    await callback.answer(label)
+
+
 @router.callback_query(F.data.startswith("adm:ex:tgt:"))
 async def adm_ex_targets_start(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.data is None or callback.from_user is None or callback.message is None:
@@ -3348,6 +3391,54 @@ async def adm_archive_bw_toggle(callback: CallbackQuery) -> None:
         )
         item_pk = item.id
     label = "свой вес" if new_bw else "внешний вес"
+    await callback.message.edit_text(
+        text, reply_markup=archive_item_kb(item_pk, back=back)
+    )
+    await callback.answer(label)
+
+
+@router.callback_query(F.data.startswith("adm:arch:timed:"))
+async def adm_archive_timed_toggle(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    item_id = int(callback.data.split(":")[-1])
+    async with SessionLocal() as session:
+        item = await session.get(ExerciseArchive, item_id)
+        if not item:
+            await callback.answer("Нет в архиве", show_alert=True)
+            return
+        deny = _deny_archive_touch(actor, item)
+        if deny:
+            await callback.answer(deny, show_alert=True)
+            return
+        new_timed = not bool(item.timed)
+        n = await set_timed_for_exercise_name(
+            session, item.name, new_timed, owner_user_id=item.owner_user_id
+        )
+        if n > 0:
+            await log_program_change(
+                session,
+                action="ex.timed",
+                actor_user_id=actor.id,
+                exercise_name=item.name,
+                detail=f"{'на время' if new_timed else 'повторы'} (архив, копий {n})",
+            )
+        await session.commit()
+        await session.refresh(item)
+        back = _archive_back(item)
+        text = (
+            f"{item.name}\n"
+            f"Тренажёр: {item.machine_name or '—'}\n"
+            f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
+            f"Обновлено копий в шаблонах: {n}"
+        )
+        item_pk = item.id
+    label = "на время" if new_timed else "повторы"
     await callback.message.edit_text(
         text, reply_markup=archive_item_kb(item_pk, back=back)
     )

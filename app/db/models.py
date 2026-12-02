@@ -372,6 +372,16 @@ class SessionSet(Base):
     rpe_1_10: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Set is a hold: seconds. reps/weight stay 0. NULL = ordinary weight×reps set.
     duration_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Athlete signaled this set done (log screen open, or Stop on a hold).
+    set_finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # When the following set started. NULL until that set begins, and on old rows.
+    next_set_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Rest before THIS set: its start − previous set_finished_at. NULL if unknown.
+    rest_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # AI proposal stamped at log time (week_plan slot or live_set GF_NEXT)
     planned_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
     planned_reps: Mapped[int | None] = mapped_column(Integer, nullable=True)

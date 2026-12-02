@@ -365,6 +365,11 @@ def _format_set_line(s: SessionSet) -> str:
         base = seg
     if s.rpe_1_10 is not None:
         base += f" · RPE{s.rpe_1_10}"
+    rest = getattr(s, "rest_sec", None)
+    if rest:
+        from app.services.progression import format_duration
+
+        base += f" · отдых {format_duration(int(rest))}"
     return base
 
 

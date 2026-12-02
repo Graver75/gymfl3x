@@ -836,7 +836,9 @@ def _target_exercises_payload(
                 "name": ex.name,
                 "machine_name": machine,
                 "superset_pair_key": getattr(ex, "superset_pair_key", None),
-                "bodyweight": bool(getattr(ex, "bodyweight", False)),
+                "bodyweight": bool(getattr(ex, "bodyweight", False))
+                and not bool(getattr(ex, "timed", False)),
+                "timed": bool(getattr(ex, "timed", False)),
                 "target_sets": ex.target_sets,
                 "target_reps_min": ex.target_reps_min,
                 "target_reps_max": ex.target_reps_max,

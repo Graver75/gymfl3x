@@ -150,6 +150,60 @@ router.message.middleware(_CancelLiveTimerMiddleware())
 router.callback_query.middleware(_CancelLiveTimerMiddleware())
 
 
+def _apply_set_window(
+    data: dict,
+    *,
+    count_rest: bool,
+    anchor_finish: bool,
+) -> dict:
+    """FSM fields for opening a set. Does not touch ``last_action_at``."""
+    from app.services.rest import open_set_window
+
+    return open_set_window(
+        data,
+        count_rest=count_rest,
+        anchor_finish=anchor_finish,
+    )
+
+
+def _finish_stamp(data: dict, *, force: bool = False) -> dict:
+    from app.services.rest import note_set_finished
+
+    return note_set_finished(data, force=force)
+
+
+async def _remember_next_set_started(session_id: int | None, started_iso: str | None) -> None:
+    """Write next_set_started_at on the latest saved set of this session.
+
+    Same-exercise sets also carry it on the FSM part and are rewritten on
+    the next persist. Crossing to another exercise clears ``logged``, so
+    the previous row has to be updated here. Old rows with no finish time
+    are left NULL.
+    """
+    if not session_id or not started_iso:
+        return
+    from app.services.rest import to_naive_utc
+
+    started = to_naive_utc(started_iso)
+    if started is None:
+        return
+    async with SessionLocal() as session:
+        row = (
+            await session.execute(
+                select(SessionSet)
+                .where(SessionSet.session_id == int(session_id))
+                .order_by(SessionSet.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None or row.next_set_started_at is not None:
+            return
+        if row.set_finished_at is None:
+            return
+        row.next_set_started_at = started
+        await session.commit()
+
+
 def _user_log_level(user: User) -> LogLevel:
     level = getattr(user, "log_level", None)
     if isinstance(level, LogLevel):
@@ -348,6 +402,12 @@ def _logged_parts_from_sets(rows: list[SessionSet]) -> list[dict]:
             part["planned_rpe"] = int(s.planned_rpe)
         if s.plan_source:
             part["plan_source"] = s.plan_source
+        if getattr(s, "rest_sec", None) is not None:
+            part["rest_sec"] = int(s.rest_sec)
+        if getattr(s, "set_finished_at", None) is not None:
+            part["set_finished_at"] = s.set_finished_at.isoformat()
+        if getattr(s, "next_set_started_at", None) is not None:
+            part["next_set_started_at"] = s.next_set_started_at.isoformat()
         out.append(part)
     return out
 
@@ -420,6 +480,17 @@ def _apply_part_to_row(
     row.planned_reps = part.get("planned_reps")
     row.planned_rpe = part.get("planned_rpe")
     row.plan_source = part.get("plan_source")
+    if "rest_sec" in part:
+        raw_rest = part.get("rest_sec")
+        row.rest_sec = None if raw_rest is None else int(raw_rest)
+    if "set_finished_at" in part:
+        from app.services.rest import to_naive_utc
+
+        row.set_finished_at = to_naive_utc(part.get("set_finished_at"))
+    if "next_set_started_at" in part:
+        from app.services.rest import to_naive_utc
+
+        row.next_set_started_at = to_naive_utc(part.get("next_set_started_at"))
 
 
 async def _upsert_logged_parts(
@@ -2160,20 +2231,31 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
         logged_prior = _logged_parts_from_sets(prior_rows)
         next_set = _next_set_from_parts(logged_prior)
         now_line = _current_session_log_line(ws, exercise_name=item.name)
-        await state.update_data(
-            session_id=ws.id,
-            template_id=ws.template_id,
-            exercise_id=None,
-            free_exercise=free,
-            free_session=True,
-            draft_reps=None,
-            logged=logged_prior,
-            current_set=next_set,
-            drop_index=0,
-            last_action_at=touch_action_iso(),
-            machine_name=machine_name,
-            live_suggest=None,
-        )
+        opening = {
+            "session_id": ws.id,
+            "template_id": ws.template_id,
+            "exercise_id": None,
+            "free_exercise": free,
+            "free_session": True,
+            "draft_reps": None,
+            "logged": logged_prior,
+            "current_set": next_set,
+            "drop_index": 0,
+            "last_action_at": touch_action_iso(),
+            "machine_name": machine_name,
+            "live_suggest": None,
+        }
+        if not logged_prior:
+            window = _apply_set_window(
+                data,
+                count_rest=True,
+                anchor_finish=not free["timed"],
+            )
+            window.pop("logged", None)
+            opening.update(window)
+        await state.update_data(**opening)
+        if not logged_prior:
+            await _remember_next_set_started(ws.id, opening.get("set_started_at"))
         user_id = user.id
         exercise_name = item.name
         suggested = None
@@ -2322,22 +2404,35 @@ async def _open_template_exercise_card(
             session, user_id, exercise_id=exercise_id, exercise_name=exercise_name
         )
 
-    await state.update_data(
-        exercise_id=exercise_id,
-        free_exercise=None,
-        replace_slot_id=None,
-        replace_slot_name=None,
-        replace_archive_id=None,
-        replace_source_id=None,
-        replace_source_name=None,
-        draft_reps=None,
-        logged=logged_prior,
-        current_set=next_set,
-        drop_index=0,
-        last_action_at=touch_action_iso(),
-        machine_name=machine_name,
-        live_suggest=None,
-    )
+    opening = {
+        "exercise_id": exercise_id,
+        "free_exercise": None,
+        "replace_slot_id": None,
+        "replace_slot_name": None,
+        "replace_archive_id": None,
+        "replace_source_id": None,
+        "replace_source_name": None,
+        "draft_reps": None,
+        "logged": logged_prior,
+        "current_set": next_set,
+        "drop_index": 0,
+        "last_action_at": touch_action_iso(),
+        "machine_name": machine_name,
+        "live_suggest": None,
+    }
+    if not logged_prior:
+        window = _apply_set_window(
+            data_now,
+            count_rest=True,
+            anchor_finish=not bool(getattr(exercise, "timed", False)),
+        )
+        window.pop("logged", None)
+        opening.update(window)
+    await state.update_data(**opening)
+    if not logged_prior:
+        await _remember_next_set_started(
+            data_now.get("session_id"), opening.get("set_started_at")
+        )
     loaded = await _load_presets_into_state(
         state,
         user_id=user_id,
@@ -2921,6 +3016,13 @@ async def _apply_replacement(
         "ai_plan_reps": None,
         "ai_plan_rpe": None,
     }
+    window = _apply_set_window(
+        data,
+        count_rest=True,
+        anchor_finish=not free["timed"],
+    )
+    window.pop("logged", None)
+    patch.update(window)
     # Keep draft + match list so Back from weight/reps returns to «Найдено».
     if not (data.get("repl_had_matches") and data.get("repl_match_list")):
         patch["repl_draft"] = None
@@ -2941,6 +3043,7 @@ async def _apply_replacement(
         )
         ok_msg = "Заменено на эту тренировку"
     await state.update_data(**patch)
+    await _remember_next_set_started(data.get("session_id"), patch.get("set_started_at"))
     loaded = await _load_presets_into_state(
         state,
         user_id=user_id,
@@ -3033,7 +3136,12 @@ def _repl_draft_text(
 ) -> str:
     from app.data.muscle_groups import format_muscles_ru
 
-    load = "свой вес" if draft.bodyweight else "внешний вес"
+    if getattr(draft, "timed", False):
+        load = "на время"
+    elif draft.bodyweight:
+        load = "свой вес"
+    else:
+        load = "внешний вес"
     muscles = format_muscles_ru(draft.muscle_groups) or "—"
     machine = (draft.machine_name or "").strip() or "—"
     target = (
@@ -3113,7 +3221,11 @@ async def _show_repl_draft(target, state: FSMContext, *, edit: bool) -> None:
     text = _repl_draft_text(
         data.get("replace_source_name") or "упражнение", draft, mode=mode
     )
-    kb = workout_replace_draft_kb(bodyweight=draft.bodyweight, mode=mode)
+    kb = workout_replace_draft_kb(
+        bodyweight=draft.bodyweight,
+        timed=bool(getattr(draft, "timed", False)),
+        mode=mode,
+    )
     if edit:
         await safe_edit_text(target, text, reply_markup=kb)
     else:
@@ -3405,10 +3517,12 @@ async def replace_draft_save(callback: CallbackQuery, state: FSMContext) -> None
                 machine_name=draft.machine_name,
                 muscle_groups=draft.muscle_groups_json(),
                 bodyweight=draft.bodyweight,
+                timed=bool(getattr(draft, "timed", False)),
                 overwrite_targets=True,
                 overwrite_machine=True,
                 overwrite_muscle_groups=True,
                 overwrite_bodyweight=True,
+                overwrite_timed=True,
             )
             await session.flush()
             arch_id = item.id
@@ -3564,6 +3678,11 @@ async def replace_draft_edit_save(message: Message, state: FSMContext) -> None:
             await message.answer("Название хотя бы из 2 символов.")
             return
         draft["name"] = raw[:128]
+        from app.services.timed_migrate import name_looks_timed
+
+        if name_looks_timed(draft["name"]):
+            draft["timed"] = True
+            draft["bodyweight"] = False
     elif field == "mach":
         draft["machine_name"] = None if raw.lower() in {"-", "—", "нет", ""} else raw[:128]
     else:
@@ -3594,9 +3713,28 @@ async def replace_draft_toggle_bw(callback: CallbackQuery, state: FSMContext) ->
         await callback.answer("Черновик потерян", show_alert=True)
         return
     draft["bodyweight"] = not bool(draft.get("bodyweight"))
+    if draft["bodyweight"]:
+        draft["timed"] = False
     await state.update_data(repl_draft=draft)
     await _show_repl_draft(callback.message, state, edit=True)
     await callback.answer("Свой вес" if draft["bodyweight"] else "Внешний вес")
+
+
+@router.callback_query(F.data == "wo:rd:time")
+async def replace_draft_toggle_timed(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    draft = dict(data.get("repl_draft") or {})
+    if not draft:
+        await callback.answer("Черновик потерян", show_alert=True)
+        return
+    draft["timed"] = not bool(draft.get("timed"))
+    if draft["timed"]:
+        draft["bodyweight"] = False
+    await state.update_data(repl_draft=draft)
+    await _show_repl_draft(callback.message, state, edit=True)
+    await callback.answer("На время" if draft["timed"] else "Повторы")
 
 
 async def _render_repl_muscles(message: Message, state: FSMContext, zone_idx: int) -> None:
@@ -4188,6 +4326,19 @@ async def _append_reps_and_continue(
     duration_sec: int | None = None,
 ) -> None:
     data = await state.get_data()
+    # Finish anchor: log-screen open for weight/reps, Stop/preset for a hold,
+    # and the drop confirm for a drop segment. RPE comes after this, so the
+    # countdown (started below, or after RPE) already includes that screen.
+    drop = int(data.get("drop_index") or 0) > 0
+    hold = duration_sec is not None and int(duration_sec) > 0
+    if drop or (hold and not data.get("set_finished_at")):
+        stamp = _finish_stamp(data, force=True)
+    else:
+        stamp = _finish_stamp(data, force=False)
+    if stamp:
+        data = {**data, **stamp}
+    from app.services.rest import rest_fields_for_part
+
     logged = list(data.get("logged") or [])
     set_number = int(data.get("current_set") or 1)
     drop_index = int(data.get("drop_index") or 0)
@@ -4215,11 +4366,13 @@ async def _append_reps_and_continue(
     )
     if planned:
         part.update(planned)
+    part.update(rest_fields_for_part(data))
     logged.append(part)
     updates: dict = {
         "logged": logged,
         "draft_reps": reps,
         "last_action_at": touch_action_iso(),
+        **stamp,
     }
     # Consume one-shot live tip after it was stamped onto this set
     if planned and planned.get("plan_source") == "live":
@@ -4281,6 +4434,18 @@ async def _show_after_set(
         name = exercise.name if exercise else "Упражнение"
         grip_label, grip_cb = await _resolve_grip_switch(session, data)
         timed = is_timed(exercise)
+        # Rest after the round, not between partners. The earlier exercise
+        # still offers the partner button; the clock starts on the later one.
+        between_partners = False
+        if grip_cb and isinstance(exercise, TemplateExercise):
+            from app.services.forearm_superset_migrate import find_superset_partner
+
+            partner = await find_superset_partner(session, exercise)
+            if partner and (partner.position, partner.id) > (
+                exercise.position,
+                exercise.id,
+            ):
+                between_partners = True
 
     pair_hint = _pair_hint(grip_label, grip_cb)
     base = (
@@ -4288,6 +4453,7 @@ async def _show_after_set(
         f"{pair_hint}"
     )
     from app.services.live_timers import DEFAULT_REST_SEC, remaining_seconds
+    from app.services.rest import countdown_remaining, countdown_started_unix
 
     if rest_total_override is not None:
         rest_total = int(rest_total_override)
@@ -4295,18 +4461,33 @@ async def _show_after_set(
         rest_total = int(data.get("rest_seconds") or 0)
         if with_rest and tg_user_id and rest_total <= 0 and data.get("rest_seconds") is None:
             rest_total = DEFAULT_REST_SEC
-    show_rest = bool(with_rest and tg_user_id and rest_total > 0)
+    show_rest = bool(with_rest and tg_user_id and rest_total > 0 and not between_partners)
     shown = rest_total
-    if show_rest and rest_started_at is not None:
-        shown = remaining_seconds(rest_started_at, rest_total)
+    anchor = rest_started_at
+    rest_already_spent = False
+    if show_rest:
+        if anchor is None:
+            anchor = countdown_started_unix(data.get("set_finished_at"))
+            if anchor is None:
+                import time
+
+                anchor = time.time()
+                shown = rest_total
+            else:
+                shown = countdown_remaining(data.get("set_finished_at"), rest_total)
+        else:
+            shown = remaining_seconds(anchor, rest_total)
         if shown <= 0:
             show_rest = False
+            rest_already_spent = True
     if show_rest:
         text = (
             f"{base}\n\n"
             f"{ui.ICO_REST} Отдых {format_clock(shown)} из {format_duration(rest_total)}\n"
             "Можно пропустить или сразу идти дальше."
         )
+    elif rest_already_spent:
+        text = f"{base}\n\n{ui.ICO_REST} Отдых закончился\n\nЧто дальше?"
     else:
         text = f"{base}\n\nЧто дальше?"
     kb = await _after_set_kb(
@@ -4335,7 +4516,7 @@ async def _show_after_set(
             grip_label=grip_label,
             grip_cb=grip_cb,
             show_time_fix=timed,
-            started_at=rest_started_at,
+            started_at=anchor,
         )
 
 
@@ -4491,6 +4672,7 @@ async def hold_stop(callback: CallbackQuery, state: FSMContext) -> None:
     if data.get("time_fix"):
         await callback.answer("Напиши секунды или выбери кнопку", show_alert=True)
         return
+    await state.update_data(**_finish_stamp(data, force=True))
     await _append_reps_and_continue(
         callback.message,
         state,
@@ -4550,6 +4732,7 @@ async def hold_preset(callback: CallbackQuery, state: FSMContext) -> None:
     if data.get("time_fix"):
         await _replace_last_duration(callback.message, state, seconds, edit=True)
     else:
+        await state.update_data(**_finish_stamp(data, force=True))
         await _append_reps_and_continue(
             callback.message,
             state,
@@ -4577,6 +4760,7 @@ async def typed_hold_seconds(message: Message, state: FSMContext) -> None:
     if data.get("time_fix"):
         await _replace_last_duration(message, state, seconds, edit=False)
         return
+    await state.update_data(**_finish_stamp(data, force=True))
     await _append_reps_and_continue(
         message,
         state,
@@ -4757,6 +4941,7 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
 
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        timed_hold = is_timed(exercise)
         user = await get_or_create_user(
             session, callback.from_user.id, callback.from_user.full_name or "Athlete"
         )
@@ -4772,9 +4957,16 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
         name = exercise.name if exercise else "Упражнение"
         exercise_name = name
 
-    await state.update_data(
-        current_set=next_no, drop_index=0, last_action_at=touch_action_iso()
+    window = _apply_set_window(
+        data, count_rest=True, anchor_finish=not timed_hold
     )
+    await state.update_data(
+        current_set=next_no,
+        drop_index=0,
+        last_action_at=touch_action_iso(),
+        **window,
+    )
+    await _remember_next_set_started(data.get("session_id"), window.get("set_started_at"))
     await _load_presets_into_state(
         state,
         user_id=user_id,
@@ -4809,7 +5001,10 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
         last_diff = ex_state.last_difficulty if ex_state else None
         if is_timed(exercise):
             plan_bit = f"\n\n{plan_html}" if plan_html else ""
-            header = f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{plan_bit}"
+            header = (
+                f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
+                f"{plan_bit}{rest_line(data)}"
+            )
             await _open_timed_hold(
                 callback.message,
                 state,
@@ -5001,7 +5196,21 @@ async def _flush_logged_and_open_partner(
         )
         partner_log = format_session_exercise(partner_set_rows)
         now_line = f"\n{ui.label_now(partner_log)}" if partner_log else ""
+        # Later partner → earlier partner completes the round, so rest counts.
+        # Earlier → later is the other half of the round, not a rest.
+        round_rest = (partner.position, partner.id) < (exercise.position, exercise.id)
+        partner_timed = bool(getattr(partner, "timed", False))
+        session_id = int(ws.id)
 
+    fsm = await state.get_data()
+    window = _apply_set_window(
+        fsm,
+        count_rest=round_rest,
+        anchor_finish=round_rest and not partner_timed,
+    )
+    # Partner card starts a fresh log. The previous exercise is already saved;
+    # next_set_started_at is written on that row when the round's rest counts.
+    window.pop("logged", None)
     await state.update_data(
         exercise_id=partner_id,
         free_exercise=None,
@@ -5012,7 +5221,10 @@ async def _flush_logged_and_open_partner(
         last_action_at=touch_action_iso(),
         machine_name=machine_name,
         live_suggest=None,
+        **window,
     )
+    if round_rest:
+        await _remember_next_set_started(session_id, window.get("set_started_at"))
     loaded = await _load_presets_into_state(
         state,
         user_id=user_id,

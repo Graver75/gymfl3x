@@ -40,8 +40,11 @@ from app.services.progression import (
 )
 from app.services.timed_migrate import (
     TIMED_MIGRATE_FLAG,
+    TIMED_MIGRATE_FLAG_V2,
     convert_timed_set_values,
     migrate_timed_planks,
+    migrate_timed_planks_v2,
+    name_looks_timed,
 )
 
 
@@ -116,6 +119,24 @@ def test_timed_excludes_bodyweight_and_suggests_seconds():
         sets_count=3,
     )
     assert same == 45
+
+
+def test_name_looks_timed_is_conservative():
+    assert name_looks_timed("Планка на локтях")
+    assert name_looks_timed("планка прямая")
+    assert name_looks_timed("Планка боковая 1")
+    assert name_looks_timed("Боковая планка")
+    assert name_looks_timed("Side Plank")
+    assert name_looks_timed("Статика")
+    assert name_looks_timed("Вис")
+    assert name_looks_timed("Вис на турнике")
+    assert name_looks_timed("Dead hold")
+    assert not name_looks_timed("Подъём ног к корпусу")
+    assert not name_looks_timed("Подъём коленей в висе")
+    assert not name_looks_timed("Подъём ног в висе")
+    assert not name_looks_timed("Жим лёжа")
+    assert not name_looks_timed("household")
+    assert not name_looks_timed("")
 
 
 def test_convert_reps_as_seconds_and_keep_weighted():
@@ -246,6 +267,131 @@ async def test_migration_converts_plank_and_is_idempotent(session: AsyncSession)
     assert again.skipped
     await session.refresh(clear)
     assert clear.duration_sec == 45 and clear.reps == 0
+
+
+async def test_v2_marks_plank_variants_and_skips_when_flag_set(session: AsyncSession):
+    """v1 is already set in prod, so v2 must run on its own flag."""
+    session.add(AppSetting(key=TIMED_MIGRATE_FLAG, value="1"))
+    user = User(telegram_id=9, display_name="C", short_code="C", onboarding_done=True)
+    session.add(user)
+    await session.flush()
+    tpl = WorkoutTemplate(name="Core", hashtag="c")
+    session.add(tpl)
+    await session.flush()
+    elbows = TemplateExercise(
+        template_id=tpl.id,
+        name="Планка на локтях",
+        bodyweight=True,
+        timed=False,
+        target_sets=3,
+        target_reps_min=30,
+        target_reps_max=60,
+    )
+    side = TemplateExercise(
+        template_id=tpl.id,
+        name="Планка боковая 1",
+        bodyweight=True,
+        timed=False,
+        position=1,
+    )
+    legs = TemplateExercise(
+        template_id=tpl.id,
+        name="Подъём ног к корпусу",
+        bodyweight=True,
+        position=2,
+    )
+    hanging = TemplateExercise(
+        template_id=tpl.id,
+        name="Подъём коленей в висе",
+        bodyweight=True,
+        position=3,
+    )
+    session.add_all([elbows, side, legs, hanging])
+    ws = WorkoutSession(
+        user_id=user.id,
+        template_id=tpl.id,
+        session_date=date(2026, 11, 3),
+        status=SessionStatus.finished,
+    )
+    session.add(ws)
+    await session.flush()
+    zero = SessionSet(
+        session_id=ws.id,
+        exercise_id=elbows.id,
+        exercise_name="Планка прямая",
+        reps=40,
+        weight=0,
+        sets_count=1,
+        difficulty=Difficulty.normal,
+        volume=40,
+        set_number=1,
+        drop_index=0,
+    )
+    weighted = SessionSet(
+        session_id=ws.id,
+        exercise_id=elbows.id,
+        exercise_name="Планка обратная",
+        reps=12,
+        weight=8,
+        sets_count=1,
+        difficulty=Difficulty.normal,
+        volume=96,
+        set_number=2,
+        drop_index=0,
+    )
+    already = SessionSet(
+        session_id=ws.id,
+        exercise_id=side.id,
+        exercise_name="Планка боковая 2",
+        reps=0,
+        weight=0,
+        sets_count=1,
+        difficulty=Difficulty.normal,
+        volume=0,
+        set_number=1,
+        drop_index=0,
+        duration_sec=30,
+    )
+    legs_set = SessionSet(
+        session_id=ws.id,
+        exercise_id=legs.id,
+        exercise_name="Подъём ног к корпусу",
+        reps=15,
+        weight=0,
+        sets_count=1,
+        difficulty=Difficulty.normal,
+        volume=15,
+        set_number=1,
+        drop_index=0,
+    )
+    session.add_all([zero, weighted, already, legs_set])
+    await session.commit()
+
+    stats = await migrate_timed_planks_v2(session)
+    assert stats.sets_converted == 1
+    assert weighted.id in stats.kept_ids
+    await session.refresh(elbows)
+    await session.refresh(side)
+    await session.refresh(legs)
+    await session.refresh(hanging)
+    await session.refresh(zero)
+    await session.refresh(weighted)
+    await session.refresh(already)
+    await session.refresh(legs_set)
+    assert elbows.timed and not elbows.bodyweight
+    assert side.timed and not side.bodyweight
+    assert legs.bodyweight and not legs.timed
+    assert hanging.bodyweight and not hanging.timed
+    assert zero.duration_sec == 40 and zero.reps == 0 and zero.weight == 0
+    assert weighted.duration_sec is None and weighted.reps == 12 and weighted.weight == 8
+    assert already.duration_sec == 30 and already.reps == 0
+    assert legs_set.reps == 15 and legs_set.duration_sec is None
+    assert await session.get(AppSetting, TIMED_MIGRATE_FLAG_V2) is not None
+
+    again = await migrate_timed_planks_v2(session)
+    assert again.skipped
+    await session.refresh(zero)
+    assert zero.duration_sec == 40 and zero.reps == 0
 
 
 async def test_logged_parts_keep_duration(session: AsyncSession):
