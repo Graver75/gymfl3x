@@ -11,7 +11,6 @@ from typing import Any
 from app.config import get_settings
 from app.db.session import SessionLocal
 from app.services.agent.context import AgentContext
-from app.services.llm_retry import agent_max_tokens, should_retry_empty_or_length
 from app.services.agent.drafts import get_open_draft
 from app.services.agent.gf_action import parse_gf_actions
 from app.services.agent.quick_btns import GF_BTNS_PROMPT
@@ -26,6 +25,7 @@ from app.services.agent.tools import (
 from app.services.coach_prompts import resolve_system_prompt_for, user_prompt_for
 from app.services.coach_usage import is_quota_exhausted, record_usage
 from app.services.llm_providers import (
+    chat_coach_thinking,
     generate_with_provider,
     generate_with_provider_tools,
     get_active_provider_id,
@@ -33,6 +33,15 @@ from app.services.llm_providers import (
     mark_tools_unsupported,
     provider_configured,
     provider_supports_tools,
+)
+from app.services.llm_retry import (
+    CONTINUE_USER_PROMPT,
+    agent_max_tokens,
+    continue_length_cut,
+    is_length_finish,
+    log_length_cut,
+    should_continue_length_cut,
+    should_retry_empty_or_length,
 )
 logger = logging.getLogger("gymflex.agent")
 
@@ -822,6 +831,7 @@ async def run_agent_turn(
                 user_id=user_id,
                 user_label=label,
                 on_progress=on_progress,
+                kind=prompt_kind,
             )
             if result2.actions or result2.submitted_draft_id:
                 result = result2
@@ -995,6 +1005,7 @@ async def _run_loop(
                 user_label=user_label,
                 on_progress=on_progress,
                 allowed_tools=allowed_tools,
+                kind=prompt_kind,
             )
             if out.status == "ok" or out.error != "tools_fallback":
                 return out
@@ -1021,6 +1032,7 @@ async def _run_loop(
         user_id=user_id,
         user_label=user_label,
         on_progress=on_progress,
+        kind=prompt_kind,
     )
 
 
@@ -1083,9 +1095,113 @@ async def _log_usage(
             error=getattr(result, "error", None),
             quota_id=getattr(result, "quota_id", None),
             quota_value=getattr(result, "quota_value", None),
+            finish_reason=getattr(result, "finish_reason", None),
         )
     except Exception:
         logger.debug("agent usage log failed", exc_info=True)
+
+
+def _gemini_contents_to_history(contents: list[dict[str, Any]]) -> list[dict[str, str]]:
+    hist: list[dict[str, str]] = []
+    for turn in contents or []:
+        role = turn.get("role") or "user"
+        out_role = "assistant" if role in {"model", "assistant"} else "user"
+        bits: list[str] = []
+        for part in turn.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("text"):
+                bits.append(str(part["text"]))
+            fc = part.get("functionCall") or part.get("function_call")
+            if isinstance(fc, dict) and fc.get("name"):
+                bits.append(f"[tool] {fc.get('name')}")
+            fr = part.get("functionResponse") or part.get("function_response")
+            if isinstance(fr, dict):
+                payload = fr.get("response")
+                rendered = json.dumps(payload, ensure_ascii=False, default=str)[:2000]
+                bits.append(f"[tool_result] {fr.get('name') or 'tool'}: {rendered}")
+        content = "\n".join(bit for bit in bits if bit).strip()
+        if content:
+            hist.append({"role": out_role, "content": content})
+    return hist
+
+
+def _openai_messages_to_history(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    hist: list[dict[str, str]] = []
+    for msg in messages or []:
+        role = msg.get("role") or "user"
+        if role == "system":
+            continue
+        if role == "tool":
+            content = str(msg.get("content") or "")[:2000].strip()
+            if content:
+                hist.append({"role": "user", "content": f"[tool_result] {content}"})
+            continue
+        content = msg.get("content")
+        text = content if isinstance(content, str) else ""
+        if not text.strip() and role == "assistant":
+            names: list[str] = []
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    name = fn.get("name") if isinstance(fn, dict) else None
+                    if name:
+                        names.append(str(name))
+            if names:
+                text = "tools: " + ", ".join(names)
+        if text.strip():
+            out_role = "assistant" if role == "assistant" else "user"
+            hist.append({"role": out_role, "content": text})
+    return hist
+
+
+async def _fetch_continuation(
+    *,
+    ctx: AgentContext,
+    provider_id: str,
+    system: str,
+    history: list[dict[str, str]],
+    text_so_far: str,
+    max_tokens: int,
+    thinking: str | None,
+    user_id: int,
+    user_label: str,
+    on_progress: ProgressCallback | None,
+    kind: str,
+) -> Any:
+    from app import ui_copy as ui
+
+    await _emit_progress(
+        on_progress,
+        f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · дописываю ответ…",
+    )
+    hist = list(history)
+    if (text_so_far or "").strip():
+        hist.append({"role": "assistant", "content": text_so_far})
+    used_pid, result = await generate_with_provider(
+        provider_id=provider_id,
+        system=system,
+        user_text=CONTINUE_USER_PROMPT,
+        history=hist,
+        max_tokens=max_tokens,
+        thinking=thinking,
+    )
+    await _log_usage(
+        session=ctx.session,
+        status=result.status,
+        provider=used_pid,
+        user_id=user_id,
+        user_label=user_label,
+        result=result,
+        request_text=CONTINUE_USER_PROMPT,
+        response_text=(result.text or "")[:2000]
+        if result.status == "ok"
+        else (result.error or "")[:500],
+        kind=getattr(ctx, "kind", None) or kind,
+        group_chat_db_id=getattr(ctx, "group_chat_db_id", None),
+        ctx=ctx,
+    )
+    return result
 
 
 async def _native_loop(
@@ -1100,12 +1216,14 @@ async def _native_loop(
     user_label: str,
     on_progress: ProgressCallback | None = None,
     allowed_tools: set[str] | frozenset[str] | None = None,
+    kind: str = "chat",
 ) -> AgentTurnResult:
     spec = get_provider_spec(provider_id)
     if spec is None:
         return AgentTurnResult(status="error", error="no_provider")
 
     tokens = agent_max_tokens(getattr(ctx, "kind", None))
+    thinking = chat_coach_thinking(getattr(ctx, "kind", None))
     from app import ui_copy as ui
 
     if spec.kind == "gemini":
@@ -1136,6 +1254,7 @@ async def _native_loop(
             gemini_contents=contents if spec.kind == "gemini" else None,
             gemini_declarations=decls if spec.kind == "gemini" else None,
             max_tokens=tokens,
+            thinking=thinking,
         )
         if should_retry_empty_or_length(
             status=result.status,
@@ -1163,6 +1282,7 @@ async def _native_loop(
                 gemini_contents=contents if spec.kind == "gemini" else None,
                 gemini_declarations=decls if spec.kind == "gemini" else None,
                 max_tokens=tokens,
+                thinking=thinking,
             )
         await _log_usage(
             session=ctx.session,
@@ -1187,8 +1307,52 @@ async def _native_loop(
             return AgentTurnResult(status="error", error=result.error)
 
         calls = result.tool_calls or []
+        if is_length_finish(result.finish_reason):
+            log_length_cut(
+                logger,
+                finish_reason=result.finish_reason,
+                output_tokens=result.output_tokens,
+                max_tokens=tokens,
+                text=result.text,
+            )
         if not calls:
-            final_text = (result.text or "").strip() or None
+            partial = result.text or ""
+            if should_continue_length_cut(
+                finish_reason=result.finish_reason,
+                text=partial,
+                tool_calls=calls,
+            ):
+                base_hist = (
+                    _gemini_contents_to_history(contents)
+                    if spec.kind == "gemini"
+                    else _openai_messages_to_history(openai_msgs)
+                )
+
+                async def fetch_next(text_so_far: str) -> Any:
+                    return await _fetch_continuation(
+                        ctx=ctx,
+                        provider_id=provider_id,
+                        system=system,
+                        history=base_hist,
+                        text_so_far=text_so_far,
+                        max_tokens=tokens,
+                        thinking=thinking,
+                        user_id=user_id,
+                        user_label=user_label,
+                        on_progress=on_progress,
+                        kind=kind,
+                    )
+
+                final_text = (
+                    await continue_length_cut(
+                        partial,
+                        fetch_next,
+                        max_tokens=tokens,
+                        log=logger,
+                    )
+                ).strip() or None
+                break
+            final_text = partial.strip() or None
             break
 
         label_line = _visible_tool_progress([tc.name for tc in calls])
@@ -1319,6 +1483,7 @@ async def _text_loop(
     user_id: int,
     user_label: str,
     on_progress: ProgressCallback | None = None,
+    kind: str = "chat",
 ) -> AgentTurnResult:
     hist = list(history or [])
     current_user = user_text
@@ -1331,12 +1496,14 @@ async def _text_loop(
             f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· думаю…",
         )
         tokens = agent_max_tokens(getattr(ctx, "kind", None))
+        thinking = chat_coach_thinking(getattr(ctx, "kind", None))
         used_pid, result = await generate_with_provider(
             provider_id=provider_id,
             system=system,
             user_text=current_user,
             history=hist,
             max_tokens=tokens,
+            thinking=thinking,
         )
         if should_retry_empty_or_length(
             status=result.status,
@@ -1362,6 +1529,7 @@ async def _text_loop(
                 user_text=current_user,
                 history=hist,
                 max_tokens=tokens,
+                thinking=thinking,
             )
         await _log_usage(
             session=ctx.session,
@@ -1381,8 +1549,47 @@ async def _text_loop(
         if result.status != "ok":
             return AgentTurnResult(status="error", error=result.error)
 
-        raw = (result.text or "").strip()
-        clean, actions = parse_gf_actions(raw)
+        raw = result.text or ""
+        if is_length_finish(result.finish_reason):
+            log_length_cut(
+                logger,
+                finish_reason=result.finish_reason,
+                output_tokens=result.output_tokens,
+                max_tokens=tokens,
+                text=raw,
+            )
+        if should_continue_length_cut(
+            finish_reason=result.finish_reason,
+            text=raw,
+            tool_calls=(),
+        ):
+            base_hist = list(hist)
+            if (current_user or "").strip():
+                base_hist.append({"role": "user", "content": current_user})
+
+            async def fetch_next(text_so_far: str) -> Any:
+                return await _fetch_continuation(
+                    ctx=ctx,
+                    provider_id=provider_id,
+                    system=system,
+                    history=base_hist,
+                    text_so_far=text_so_far,
+                    max_tokens=tokens,
+                    thinking=thinking,
+                    user_id=user_id,
+                    user_label=user_label,
+                    on_progress=on_progress,
+                    kind=kind,
+                )
+
+            raw = await continue_length_cut(
+                raw,
+                fetch_next,
+                max_tokens=tokens,
+                log=logger,
+            )
+
+        clean, actions = parse_gf_actions(raw.strip())
         if not actions:
             final_text = clean or None
             break

@@ -111,6 +111,7 @@ async def record_usage(
     error: str | None = None,
     quota_id: str | None = None,
     quota_value: str | None = None,
+    finish_reason: str | None = None,
 ) -> None:
     row = CoachUsageLog(
         status=status,
@@ -128,6 +129,7 @@ async def record_usage(
         error=(error or "")[:500] or None,
         quota_id=(quota_id or "")[:128] or None,
         quota_value=(quota_value or "")[:64] or None,
+        finish_reason=(finish_reason or "")[:32] or None,
     )
     session.add(row)
     try:
@@ -167,6 +169,7 @@ async def list_usage_logs(
                 "has_request": bool(h.request_text),
                 "has_response": bool(h.response_text),
                 "error": h.error,
+                "finish_reason": h.finish_reason,
                 "finished_at": h.created_at.isoformat() if h.created_at else None,
             }
         )
@@ -195,6 +198,7 @@ async def get_usage_log(
         "error": row.error,
         "quota_id": row.quota_id,
         "quota_value": row.quota_value,
+        "finish_reason": row.finish_reason,
         "finished_at": row.created_at.isoformat() if row.created_at else None,
     }
 

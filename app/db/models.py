@@ -722,6 +722,8 @@ class CoachUsageLog(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     quota_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     quota_value: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Provider stop reason (stop, length, …). Null on rows written before the column.
+    finish_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )

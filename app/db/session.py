@@ -41,6 +41,18 @@ async def init_db() -> None:
         await _add_missing_columns(conn)
 
 
+async def ensure_coach_usage_finish_reason(conn, usage_cols: set[str] | None = None) -> None:
+    """Add coach_usage_logs.finish_reason when missing. Safe to run twice."""
+    cols = usage_cols
+    if cols is None or "finish_reason" not in cols:
+        result = await conn.execute(text("PRAGMA table_info(coach_usage_logs)"))
+        cols = {row[1] for row in result}
+    if cols and "finish_reason" not in cols:
+        await conn.execute(
+            text("ALTER TABLE coach_usage_logs ADD COLUMN finish_reason VARCHAR(32)")
+        )
+
+
 async def _add_missing_columns(conn) -> None:
     result = await conn.execute(text("PRAGMA table_info(session_sets)"))
     cols = {row[1] for row in result}
@@ -326,6 +338,7 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(
             text("ALTER TABLE coach_usage_logs ADD COLUMN crew_id INTEGER")
         )
+    await ensure_coach_usage_finish_reason(conn, usage_cols)
 
     result = await conn.execute(text("PRAGMA table_info(crews)"))
     crew_cols = {row[1] for row in result}

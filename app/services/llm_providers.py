@@ -15,6 +15,7 @@ from app.config import Settings, get_settings
 from app.db.models import AppSetting
 from app.db.session import SessionLocal
 from app.services.gemini_client import GeminiResult, generate_content, ping_gemini
+from app.services.llm_retry import completion_timeout_sec
 from app.services.openai_llm import chat_completions, ping_openai_compatible
 
 logger = logging.getLogger("gymflex.llm_providers")
@@ -28,7 +29,16 @@ SETTING_TOKENN_MODEL = "tokenn_model_override"
 SETTING_TOKENN_WEB = "tokenn_web"
 SETTING_TOKENN_THINKING = "tokenn_thinking"
 
+# Text-suffix ladder only. medium is the floor (no suffix).
+# low/off are not Tokenn text commands. gemini-3.7-flash also cannot turn
+# thinking off: Google accepts low/medium/high for that model and rejects
+# budget 0 / "minimal". This gateway is not documented to forward
+# reasoning_effort or thinking_level, and an unknown field can 400 the
+# whole coach turn, so those levels collapse to medium.
 TOKENN_THINKING_LEVELS = ("medium", "high", "x-high")
+TOKENN_THINKING_FLOOR = "medium"
+# Chat coach is pinned here: the lowest level the gateway actually exposes.
+CHAT_COACH_THINKING = TOKENN_THINKING_FLOOR
 _THINKING_SUFFIX = {
     "high": "think_hard",
     "x-high": "ultrathink",
@@ -480,7 +490,19 @@ def normalize_tokenn_thinking(raw: str | None) -> str:
         return "x-high"
     if level in {"high", "think_hard", "hard"}:
         return "high"
+    # low / off / min / none have no suffix and no verified request field.
     return "medium"
+
+
+def chat_coach_thinking(kind: str | None) -> str | None:
+    """Thinking override for an agent turn.
+
+    DM and group chat stay on ``medium`` (no suffix), the Tokenn floor.
+    ``None`` keeps the admin-selected level (admin chat, other tasks).
+    """
+    if (kind or "").strip().lower() in {"chat", "chat_group"}:
+        return CHAT_COACH_THINKING
+    return None
 
 
 def apply_tokenn_thinking_suffix(text: str, level: str | None) -> str:
@@ -509,9 +531,11 @@ def apply_tokenn_thinking_suffix(text: str, level: str | None) -> str:
 def _apply_thinking_to_messages(
     messages: list[dict[str, Any]], level: str
 ) -> list[dict[str, Any]]:
-    """Copy messages; suffix only the last plain-string user content."""
-    if normalize_tokenn_thinking(level) == "medium":
-        return messages
+    """Copy messages; suffix only the last plain-string user content.
+
+    medium strips think_hard / ultrathink so the chat-coach floor is a
+    request with no thinking keyword.
+    """
     out = [dict(m) for m in messages]
     for i in range(len(out) - 1, -1, -1):
         msg = out[i]
@@ -1102,10 +1126,13 @@ async def generate_with_provider(
     model: str | None = None,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
+    thinking: str | None = None,
 ) -> tuple[str, GeminiResult]:
     """Returns (provider_id_used, result). Never raises.
 
     Optional image_bytes enables multimodal (Gemini inline_data / OpenAI image_url).
+    ``thinking`` overrides the saved Tokenn level for this call (chat coach
+    passes the gateway floor). Other providers ignore it.
     """
     settings = get_settings()
     pid = provider_id or await get_active_provider_id()
@@ -1114,9 +1141,9 @@ async def generate_with_provider(
         return pid, GeminiResult(status="error", error=f"provider {pid} not configured")
 
     tokens = int(max_tokens) if max_tokens else 1024
-    timeout = settings.nn_timeout_sec
-    if tokens > 2000 or image_bytes:
-        timeout = max(timeout, 120.0)
+    timeout = completion_timeout_sec(
+        tokens, settings.nn_timeout_sec, has_image=bool(image_bytes)
+    )
     model_id = (model or "").strip() or spec.model
     tokenn_web: bool | None = None
     send_user = user_text
@@ -1127,7 +1154,10 @@ async def generate_with_provider(
         if not (model or "").strip():
             model_id = str(opts["model"])
         tokenn_web = bool(opts["web"])
-        send_user = apply_tokenn_thinking_suffix(user_text, opts["thinking"])
+        level = opts["thinking"]
+        if thinking is not None:
+            level = normalize_tokenn_thinking(thinking)
+        send_user = apply_tokenn_thinking_suffix(user_text, level)
     if spec.kind == "gemini":
         result = await generate_content(
             system=system,
@@ -1172,12 +1202,14 @@ async def generate_with_provider_tools(
     gemini_declarations: list[dict[str, Any]] | None = None,
     max_tokens: int | None = None,
     model: str | None = None,
+    thinking: str | None = None,
 ) -> tuple[str, Any]:
     """Native tool-calling round. Returns (provider_id, GeminiResult). Never raises.
 
     OpenAI path uses ``messages`` + OpenAI-shaped ``tools``.
     Gemini path uses ``gemini_contents`` + ``gemini_declarations``.
     On tools-related failure marks provider unsupported for TTL.
+    ``thinking`` overrides the saved Tokenn level for this call.
     """
     from app.services.gemini_client import GeminiResult, generate_content_tools
     from app.services.openai_llm import chat_completions_tools
@@ -1191,9 +1223,7 @@ async def generate_with_provider_tools(
         return pid, GeminiResult(status="error", error="tools_unsupported")
 
     tokens = int(max_tokens) if max_tokens else 1024
-    timeout = settings.nn_timeout_sec
-    if tokens > 2000:
-        timeout = max(timeout, 120.0)
+    timeout = completion_timeout_sec(tokens, settings.nn_timeout_sec)
     model_id = (model or "").strip() or spec.model
     tokenn_web: bool | None = None
     send_messages = messages
@@ -1204,7 +1234,10 @@ async def generate_with_provider_tools(
         if not (model or "").strip():
             model_id = str(opts["model"])
         tokenn_web = bool(opts["web"])
-        send_messages = _apply_thinking_to_messages(messages, opts["thinking"])
+        level = opts["thinking"]
+        if thinking is not None:
+            level = normalize_tokenn_thinking(thinking)
+        send_messages = _apply_thinking_to_messages(messages, level)
 
     if spec.kind == "gemini":
         decls = gemini_declarations or []

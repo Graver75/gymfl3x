@@ -23,6 +23,10 @@ def test_normalize_thinking() -> None:
     assert normalize_tokenn_thinking("xhigh") == "x-high"
     assert normalize_tokenn_thinking(None) == "medium"
     assert normalize_tokenn_thinking("min") == "medium"
+    # low/off are not a separate Tokenn rung; they stay on the medium floor.
+    assert normalize_tokenn_thinking("low") == "medium"
+    assert normalize_tokenn_thinking("off") == "medium"
+    assert normalize_tokenn_thinking("none") == "medium"
 
 
 def test_thinking_suffix_idempotent() -> None:

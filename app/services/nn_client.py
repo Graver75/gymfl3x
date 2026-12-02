@@ -549,6 +549,7 @@ async def request_coach_detailed(
                 error=result.error,
                 quota_id=result.quota_id,
                 quota_value=result.quota_value,
+                finish_reason=result.finish_reason,
             )
     except Exception:
         logger.exception("Usage log failed")
