@@ -7587,14 +7587,16 @@ async def adm_agent_run_detail(callback: CallbackQuery) -> None:
         return
     from app.db.session import SessionLocal
     from app.keyboards import admin_agent_run_detail_kb
+    from app.services.agent.self_feedback import feedback_for_run
     from app.services.agent_runs import format_agent_run_card, get_agent_run
 
     async with SessionLocal() as session:
         row = await get_agent_run(session, run_id)
+        notes = await feedback_for_run(session, run_id) if row else []
+        text = format_agent_run_card(row, feedback=notes) if row else ""
     if not row:
         await callback.answer("Не найдено", show_alert=True)
         return
-    text = format_agent_run_card(row)
     try:
         await safe_edit_text(
             callback.message,
@@ -7611,6 +7613,134 @@ async def adm_agent_run_detail(callback: CallbackQuery) -> None:
         except Exception:
             await callback.answer("Карточка слишком длинная", show_alert=True)
             return
+    await callback.answer()
+
+
+def _agfb_codes(data: str, *, detail: bool = False) -> tuple[int, str, str]:
+    parts = (data or "").split(":")
+    # list:    adm:agfb:{page}:{kind}:{sev}
+    # detail:  adm:agfbi:{run}:{page}:{kind}:{sev}
+    try:
+        if detail:
+            page = int(parts[3]) if len(parts) > 3 else 0
+            kind = parts[4] if len(parts) > 4 else "all"
+            sev = parts[5] if len(parts) > 5 else "all"
+        else:
+            page = int(parts[2]) if len(parts) > 2 else 0
+            kind = parts[3] if len(parts) > 3 else "all"
+            sev = parts[4] if len(parts) > 4 else "all"
+    except ValueError:
+        return 0, "all", "all"
+    return max(0, page), kind, sev
+
+
+@router.callback_query(F.data.startswith("adm:agfb:"))
+async def adm_agent_feedback(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_kb
+    from app.services.agent.self_feedback import (
+        feedback_counts,
+        feedback_for_runs,
+        format_feedback_list,
+        list_feedback_runs,
+        resolve_filter,
+    )
+
+    page, kind_code, sev_code = _agfb_codes(callback.data)
+    kind_code, sev_code, kind, severity = resolve_filter(kind_code, sev_code)
+    page_size = 8
+    async with SessionLocal() as session:
+        items, total = await list_feedback_runs(
+            session,
+            kind=kind,
+            severity=severity,
+            offset=page * page_size,
+            limit=page_size,
+        )
+        grouped = await feedback_for_runs(session, [int(row.id) for row in items])
+    await safe_edit_text(
+        callback.message,
+        format_feedback_list(total=total, kind_code=kind_code, sev_code=sev_code),
+        reply_markup=admin_agent_feedback_kb(
+            items,
+            page=page,
+            total=total,
+            page_size=page_size,
+            kind_code=kind_code,
+            sev_code=sev_code,
+            counts=feedback_counts(grouped, kind=kind, severity=severity),
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agfbi:"))
+async def adm_agent_feedback_detail(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    try:
+        run_id = int(parts[2])
+    except (ValueError, IndexError):
+        await callback.answer("Битый id", show_alert=True)
+        return
+    page, kind_code, sev_code = _agfb_codes(callback.data, detail=True)
+    from app.services.agent.self_feedback import resolve_filter
+
+    kind_code, sev_code, _kind, _sev = resolve_filter(kind_code, sev_code)
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_detail_kb
+    from app.services.agent.self_feedback import feedback_for_run, format_feedback_detail
+    from app.services.agent_runs import get_agent_run
+
+    async with SessionLocal() as session:
+        row = await get_agent_run(session, run_id)
+        notes = await feedback_for_run(session, run_id) if row else []
+        text = format_feedback_detail(row, notes) if row else ""
+    if not row:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_agent_feedback_detail_kb(run_id, page, kind_code, sev_code),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agfba:"))
+async def adm_agent_feedback_aggregate(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    kind_code = callback.data.split(":")[-1] or "all"
+    from app.services.agent.self_feedback import resolve_filter
+
+    kind_code, _sev_code, kind, _severity = resolve_filter(kind_code, "all")
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_agg_kb
+    from app.services.agent.self_feedback import aggregate_feedback, format_feedback_aggregate
+
+    async with SessionLocal() as session:
+        groups, scanned = await aggregate_feedback(session, kind=kind)
+    await safe_edit_text(
+        callback.message,
+        format_feedback_aggregate(groups, scanned=scanned, kind_code=kind_code),
+        reply_markup=admin_agent_feedback_agg_kb(kind_code),
+    )
     await callback.answer()
 
 

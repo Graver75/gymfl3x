@@ -25,6 +25,12 @@ class AgentContext:
     allowed_tools: set[str] | None = None
     # Trace for agent_runs: [{name, args, ok, error?}]
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    # Developer-only self-feedback (never copied into the user reply).
+    feedback_items: list[dict[str, Any]] = field(default_factory=list)
+    feedback_bounced: bool = False
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    finish_reason: str | None = None
     # Admin chat: [{t, q}] suggested next buttons from tool payloads.
     followups: list[dict[str, str]] = field(default_factory=list)
     # Sticky panel hint from last admin tool (sessions|votes|crews|…).

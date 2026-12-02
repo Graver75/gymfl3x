@@ -329,7 +329,30 @@ async def _build_system(
                 "Пользователь их не увидит. Не пиши [действия: …].",
             ]
         )
-    return "\n".join(parts)
+    system = "\n".join(parts)
+    from app.services.agent.self_feedback import feedback_system_suffix
+
+    extra = feedback_system_suffix()
+    if extra:
+        system = f"{system}\n\n{extra}"
+    return system
+
+
+def _visible_tool_progress(names: list[str]) -> str | None:
+    """Progress line for the user. Hide the developer-only feedback tool."""
+    from app.services.agent.self_feedback import REPORT_FRICTION
+
+    labels = [
+        tool_progress_label(name)
+        for name in names
+        if name and name != REPORT_FRICTION
+    ]
+    if not labels:
+        return None
+    label_line = " · ".join(labels[:3])
+    if len(labels) > 3:
+        label_line += f" · +{len(labels) - 3}"
+    return label_line
 
 
 def _looks_like_fake_actions(text: str | None) -> bool:
@@ -529,6 +552,11 @@ async def run_agent_turn(
                     ]
                 )
             system = "\n".join(system_parts)
+            from app.services.agent.self_feedback import feedback_system_suffix
+
+            extra_fb = feedback_system_suffix()
+            if extra_fb:
+                system = f"{system}\n\n{extra_fb}"
         else:
             wants_edit = _edit_intent(question) or _confirm_intent(
                 question, history
@@ -820,6 +848,21 @@ async def run_agent_turn(
         if getattr(ctx, "admin_card_html", None) and not result.admin_card_html:
             result.admin_card_html = ctx.admin_card_html
 
+        from app.services.agent.self_feedback import (
+            collect_run_feedback,
+            maybe_reflect,
+            scrub_user_reply,
+        )
+
+        if result.text:
+            cleaned = scrub_user_reply(result.text)
+            if cleaned != result.text:
+                result.text = cleaned or None
+        reflected: list[dict[str, Any]] = []
+        if result.status == "ok":
+            reflected = await maybe_reflect(ctx, provider_id=pid)
+        feedback_items = collect_run_feedback(ctx, extra=reflected)
+
         await _persist_agent_run(
             session,
             user_id=user_id,
@@ -830,6 +873,9 @@ async def run_agent_turn(
             tool_trace=list(ctx.tool_trace),
             ctx_chars=ctx_chars,
             elapsed_ms=int((time.monotonic() - started) * 1000),
+            ctx=ctx,
+            feedback_items=feedback_items,
+            bot=bot,
         )
         await session.commit()
         return result
@@ -846,29 +892,58 @@ async def _persist_agent_run(
     tool_trace: list[dict[str, Any]],
     ctx_chars: int | None = None,
     elapsed_ms: int | None = None,
+    ctx: AgentContext | None = None,
+    feedback_items: list[dict[str, Any]] | None = None,
+    bot: Any | None = None,
 ) -> None:
     try:
-        from app.db.models import AgentRun
+        from app.db.models import AgentRun, AgentRunFeedback
 
-        session.add(
-            AgentRun(
-                user_id=user_id,
-                user_label=(user_label or "")[:64] or None,
-                kind=kind,
-                question=(question or "")[:4000] or None,
-                status=result.status,
-                error=(result.error or None),
-                submitted_draft_id=result.submitted_draft_id,
-                actions_json=json.dumps(result.actions or [], ensure_ascii=False),
-                steps_json=json.dumps(tool_trace or [], ensure_ascii=False, default=str)[
-                    :50_000
-                ],
-                final_text=((result.text or "")[:4000] or None),
-                ctx_chars=ctx_chars,
-                elapsed_ms=elapsed_ms,
-            )
+        row = AgentRun(
+            user_id=user_id,
+            user_label=(user_label or "")[:64] or None,
+            kind=kind,
+            question=(question or "")[:4000] or None,
+            status=result.status,
+            error=(result.error or None),
+            submitted_draft_id=result.submitted_draft_id,
+            actions_json=json.dumps(result.actions or [], ensure_ascii=False),
+            steps_json=json.dumps(tool_trace or [], ensure_ascii=False, default=str)[
+                :50_000
+            ],
+            final_text=((result.text or "")[:4000] or None),
+            ctx_chars=ctx_chars,
+            elapsed_ms=elapsed_ms,
+            prompt_tokens=int(getattr(ctx, "prompt_tokens", 0) or 0),
+            output_tokens=int(getattr(ctx, "output_tokens", 0) or 0),
+            finish_reason=(
+                str(getattr(ctx, "finish_reason", "") or "")[:32] or None
+            ),
         )
+        session.add(row)
         await session.flush()
+        for item in feedback_items or []:
+            detail = item.get("detail")
+            session.add(
+                AgentRunFeedback(
+                    agent_run_id=row.id,
+                    kind=str(item.get("kind") or "note")[:24],
+                    severity=str(item.get("severity") or "low")[:8],
+                    tool_name=(str(item.get("tool_name") or "")[:64] or None),
+                    title=str(item.get("title") or "")[:200],
+                    body=str(item.get("body") or "")[:4000],
+                    detail_json=(
+                        json.dumps(detail, ensure_ascii=False)[:4000] if detail else None
+                    ),
+                    dedupe_key=str(item.get("dedupe_key") or "")[:64],
+                    source=str(item.get("source") or "friction")[:24],
+                )
+            )
+        if feedback_items:
+            await session.flush()
+            from app.services.agent.self_feedback import notify_high_feedback
+
+            await notify_high_feedback(bot, session, row, feedback_items)
     except Exception:
         logger.debug("agent_run persist failed", exc_info=True)
 
@@ -943,7 +1018,18 @@ async def _log_usage(
     response_text: str | None = None,
     kind: str = "chat_agent",
     group_chat_db_id: int | None = None,
+    ctx: AgentContext | None = None,
 ) -> None:
+    if ctx is not None:
+        ctx.prompt_tokens = int(getattr(ctx, "prompt_tokens", 0) or 0) + int(
+            getattr(result, "prompt_tokens", 0) or 0
+        )
+        ctx.output_tokens = int(getattr(ctx, "output_tokens", 0) or 0) + int(
+            getattr(result, "output_tokens", 0) or 0
+        )
+        finish = getattr(result, "finish_reason", None)
+        if finish:
+            ctx.finish_reason = str(finish)[:32]
     try:
         quota_cost = 0
         if provider == "tokenn" and status == "ok":
@@ -1073,6 +1159,7 @@ async def _native_loop(
             else (result.error or "")[:500],
             kind=getattr(ctx, "kind", None) or "chat_agent",
             group_chat_db_id=getattr(ctx, "group_chat_db_id", None),
+            ctx=ctx,
         )
         if result.status != "ok":
             err = (result.error or "").lower()
@@ -1086,14 +1173,12 @@ async def _native_loop(
             final_text = (result.text or "").strip() or None
             break
 
-        labels = [tool_progress_label(tc.name) for tc in calls]
-        label_line = " · ".join(labels[:3])
-        if len(labels) > 3:
-            label_line += f" · +{len(labels) - 3}"
-        await _emit_progress(
-            on_progress,
-            f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
-        )
+        label_line = _visible_tool_progress([tc.name for tc in calls])
+        if label_line:
+            await _emit_progress(
+                on_progress,
+                f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
+            )
 
         # Execute tools and append results
         if spec.kind == "gemini":
@@ -1273,6 +1358,7 @@ async def _text_loop(
             else (result.error or "")[:500],
             kind=getattr(ctx, "kind", None) or "chat_agent",
             group_chat_db_id=getattr(ctx, "group_chat_db_id", None),
+            ctx=ctx,
         )
         if result.status != "ok":
             return AgentTurnResult(status="error", error=result.error)
@@ -1283,14 +1369,14 @@ async def _text_loop(
             final_text = clean or None
             break
 
-        labels = [tool_progress_label(str(a.get("name") or "")) for a in actions]
-        label_line = " · ".join(labels[:3])
-        if len(labels) > 3:
-            label_line += f" · +{len(labels) - 3}"
-        await _emit_progress(
-            on_progress,
-            f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
+        label_line = _visible_tool_progress(
+            [str(a.get("name") or "") for a in actions]
         )
+        if label_line:
+            await _emit_progress(
+                on_progress,
+                f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
+            )
 
         results: list[dict[str, Any]] = []
         for act in actions:

@@ -1777,33 +1777,60 @@ def _filtered_tools(allowed: set[str] | frozenset[str] | None) -> list[Tool]:
 def openai_tools_schema(
     allowed: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    return [
+    from app.services.agent.self_feedback import (
+        parameters_with_feedback,
+        report_friction_schema,
+    )
+
+    tools = [
         {
             "type": "function",
             "function": {
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.params_schema,
+                "parameters": parameters_with_feedback(t.params_schema),
             },
         }
         for t in _filtered_tools(allowed)
     ]
+    friction = report_friction_schema()
+    if friction is not None:
+        tools.append(friction)
+    return tools
 
 
 def gemini_function_declarations(
     allowed: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    return [
+    from app.services.agent.self_feedback import (
+        parameters_with_feedback,
+        report_friction_schema,
+    )
+
+    decls = [
         {
             "name": t.name,
             "description": t.description,
-            "parameters": t.params_schema,
+            "parameters": parameters_with_feedback(t.params_schema),
         }
         for t in _filtered_tools(allowed)
     ]
+    friction = report_friction_schema()
+    if friction is not None:
+        fn = friction["function"]
+        decls.append(
+            {
+                "name": fn["name"],
+                "description": fn["description"],
+                "parameters": fn["parameters"],
+            }
+        )
+    return decls
 
 
 def tools_text_catalog(allowed: set[str] | frozenset[str] | None = None) -> str:
+    from app.services.agent.self_feedback import catalog_line
+
     lines = [
         "Доступные команды (по одной строке):",
         'GF_ACTION: {"name": "<tool>", "args": {...}}',
@@ -1815,6 +1842,9 @@ def tools_text_catalog(allowed: set[str] | frozenset[str] | None = None) -> str:
         lines.append(f"- {t.name}({', '.join(props)}) — {t.description}")
         if req:
             lines.append(f"  required: {', '.join(req)}")
+    extra = catalog_line()
+    if extra:
+        lines.append(extra)
     return "\n".join(lines)
 
 
@@ -1822,6 +1852,46 @@ async def execute_tool(
     ctx: AgentContext, name: str, args: dict[str, Any] | None
 ) -> dict[str, Any]:
     from app.services.agent.admin_tools import ADMIN_TOOLS_BY_NAME
+    from app.services.agent.self_feedback import (
+        REPORT_FRICTION,
+        absorb_feedback,
+        feedback_enabled,
+        friction_should_bounce,
+        split_feedback_args,
+    )
+
+    clean_args, pending = split_feedback_args(name, args)
+    if name == REPORT_FRICTION:
+        # Meta-tool: log only. Not a user-facing action and not a failure.
+        if not feedback_enabled():
+            return {"ok": True, "logged": False, "skipped": True, "reason": "disabled"}
+        if friction_should_bounce(ctx):
+            ctx.feedback_bounced = True
+            return {
+                "ok": True,
+                "logged": False,
+                "skipped": True,
+                "reason": "too_early",
+                "hint": (
+                    "report_friction необязателен и сейчас пропущен — это не ошибка. "
+                    "Сначала сделай запрос юзера. Потом вызови его только если было "
+                    "реальное трение; иначе просто ответь."
+                ),
+            }
+        if pending:
+            absorb_feedback(ctx, pending)
+        ctx.tool_trace.append(
+            {
+                "name": name,
+                "args": {"logged": True, "n": len(pending)},
+                "ok": True,
+                "error": None,
+            }
+        )
+        return {"ok": True, "logged": True}
+    if pending and feedback_enabled():
+        absorb_feedback(ctx, pending)
+    args = clean_args
 
     tool = TOOLS_BY_NAME.get(name) or ADMIN_TOOLS_BY_NAME.get(name)
     if tool is None:
