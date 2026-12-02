@@ -30,7 +30,7 @@ async def test_group_open_draft_ignores_new_program_name():
             new=AsyncMock(),
         ) as open_new,
         patch(
-            "app.services.agent.tools.is_member",
+            "app.services.crew.is_member",
             new=AsyncMock(return_value=True),
         ),
         patch(
@@ -66,7 +66,7 @@ async def test_group_open_draft_defaults_to_chat_crew():
             new=AsyncMock(return_value=fake_row),
         ) as open_crew,
         patch(
-            "app.services.agent.tools.is_member",
+            "app.services.crew.is_member",
             new=AsyncMock(return_value=True),
         ),
         patch(

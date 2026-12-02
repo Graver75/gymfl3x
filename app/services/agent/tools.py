@@ -1119,6 +1119,87 @@ async def _close_session(ctx: AgentContext, args: dict[str, Any]) -> dict[str, A
     )
 
 
+async def _list_program_drafts(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Open named variants. Does not include the live program or the edit scratchpad."""
+    from app.services.program_drafts import list_program_drafts, source_label
+
+    crew_id = ctx.resolve_crew_id(args.get("crew_id"))
+    if crew_id is None:
+        return _err("Нет программы.")
+    if not await ctx.can_access_crew(crew_id):
+        return _err("Нет доступа к этой программе.")
+    rows = await list_program_drafts(ctx.session, crew_id)
+    return _ok(
+        crew_id=crew_id,
+        drafts=[
+            {
+                "id": int(row.id),
+                "name": row.name,
+                "source": source_label(row.source),
+                "author": (
+                    row.author.display_name
+                    if row.author is not None
+                    else None
+                ),
+            }
+            for row in rows
+        ],
+    )
+
+
+async def _save_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Save a full suggested program as a named variant. Live program stays."""
+    from app.services.agent.drafts import draft_dict
+    from app.services.program_drafts import (
+        create_program_draft,
+        detach_live_ids,
+        normalize_coach_program,
+    )
+    from app.services.program_proposal import compact_program
+
+    crew_id = ctx.resolve_crew_id(args.get("crew_id"))
+    if crew_id is None:
+        return _err("Нет программы, к которой привязать вариант.")
+    if not await ctx.can_access_crew(crew_id):
+        return _err("Нет доступа к этой программе.")
+    name = str(args.get("name") or "").strip()
+    if len(name) < 2:
+        return _err("Нужно название варианта (name).")
+    if bool(args.get("from_open_draft")):
+        if ctx.draft is None:
+            return _err("Нет открытого черновика правок. Передай program или сначала open_draft.")
+        data = draft_dict(ctx.draft)
+        if ctx.draft.crew_id != crew_id:
+            data = detach_live_ids(data)
+    else:
+        payload = args.get("program") if isinstance(args.get("program"), dict) else args
+        try:
+            data = normalize_coach_program(payload)
+        except ValueError as exc:
+            return _err(str(exc))
+    if not (data.get("templates") or []):
+        return _err("В варианте нет дней.")
+    row = await create_program_draft(
+        ctx.session,
+        crew_id=crew_id,
+        author_user_id=int(ctx.user.id),
+        name=name,
+        source="coach",
+        data=data,
+    )
+    ctx.log(f"save_program_draft#{row.id} {name}")
+    return _ok(
+        program_draft_id=int(row.id),
+        name=row.name,
+        crew_id=crew_id,
+        program=compact_program(data),
+        note=(
+            "Вариант сохранён. Живая программа не изменилась. "
+            "В тусовке выбор между вариантами — /drafts."
+        ),
+    )
+
+
 # ── registry ──────────────────────────────────────────────────────────────
 
 _TOOLS: list[Tool] = [
@@ -1664,6 +1745,43 @@ _TOOLS: list[Tool] = [
         handler=None,
         mutates=True,
     ),
+    Tool(
+        name="list_program_drafts",
+        description=(
+            "Открытые именованные варианты программы (черновики на выбор). "
+            "Это не open_draft и не живая программа."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "crew_id": {"type": "integer"},
+            },
+        },
+        handler=_list_program_drafts,
+    ),
+    Tool(
+        name="save_program_draft",
+        description=(
+            "Сохранить полный вариант программы как именованный черновик. "
+            "Живая программа НЕ меняется. Вызывай, когда просят вариант, "
+            "альтернативу или черновик на выбор, а не немедленную правку. "
+            "program: {templates:[{name, exercises:[{name, sets, reps_min, reps_max, "
+            "weight_step}]}], schedule:{Пн: имя дня}}. "
+            "from_open_draft=true — снять текущий open_draft как вариант."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "crew_id": {"type": "integer"},
+                "from_open_draft": {"type": "boolean"},
+                "program": {"type": "object"},
+            },
+            "required": ["name"],
+        },
+        handler=_save_program_draft,
+        mutates=True,
+    ),
 ]
 
 # Wire P2/P3 handlers (avoid circular import at class body time)
@@ -1695,6 +1813,8 @@ TOOL_PROGRESS_RU: dict[str, str] = {
     "get_session": "открываю сессию",
     "close_session": "закрываю сессию",
     "get_vote_status": "смотрю голосование",
+    "list_program_drafts": "смотрю варианты программы",
+    "save_program_draft": "сохраняю вариант программы",
     "get_progress_summary": "смотрю прогресс",
     "get_crew_attendance": "смотрю посещаемость тусовки",
     "report_bug": "пишу баг-репорт",
@@ -1736,6 +1856,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "get_vote_status",
         "get_progress_summary",
         "get_crew_attendance",
+        "list_program_drafts",
     }
 )
 

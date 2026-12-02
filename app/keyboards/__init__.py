@@ -2179,6 +2179,7 @@ def program_card_kb(
                 cta(ui.BTN_PROGRAM_EDIT, "prop:start")
             ]
         )
+    rows.append([btn(ui.BTN_PROGRAM_DRAFTS, "pd:list")])
     rows.append(
         [
             InlineKeyboardButton(
@@ -2210,10 +2211,12 @@ def program_pick_kb(programs: list[tuple[int, str, bool]], active_id: int | None
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def program_empty_kb(*, can_pick: bool) -> InlineKeyboardMarkup | None:
-    if not can_pick:
-        return None
-    return InlineKeyboardMarkup(inline_keyboard=[[btn(ui.BTN_PROGRAM_PICK, "prog:pick")]])
+def program_empty_kb(*, can_pick: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_pick:
+        rows.append([btn(ui.BTN_PROGRAM_PICK, "prog:pick")])
+    rows.append([btn(ui.BTN_PROGRAM_DRAFTS, "pd:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def admin_prog_access_users_kb(rows: list[tuple[int, str]]) -> InlineKeyboardMarkup:

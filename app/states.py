@@ -112,3 +112,10 @@ class ProposalSG(StatesGroup):
 class ExerciseSearchSG(StatesGroup):
     query = State()
     results = State()
+
+
+class ProgramDraftSG(StatesGroup):
+    """Named program-variant editor and choice-vote picker."""
+
+    text = State()
+    picking = State()
