@@ -95,8 +95,15 @@ CORE_RULES = """Русскоязычный фитнес-тренер бота Gy
   - факт: …
   - совет: …
   **Итог:** …
-• Лёгкий Markdown только: **жирный**, *курсив*, списки, ##.
+• Лёгкий Markdown: **жирный**, *курсив*, списки, ##, `код`.
   Сырой HTML запрещён. Тон — внутри блоков, не отдельным разделом.
+• Таблица — для короткого сравнения (упражнения, дни, люди, факт/план).
+  Узкую бот покажет моноширинным блоком, широкую — картинкой.
+  Компакт: до 4 колонок и 8 строк, заголовок 1–3 слова (Упр, кг, повт, Пн),
+  в ячейках «80×8», не предложения.
+  | Упр | Факт | План |
+  |---|---|---|
+  | Жим | 80×8 | 82×8 |
 Чужие данные не выдумывай. Для live_set приоритет у актуального JSON."""
 
 # Backward-compat alias (legacy seeds / imports)
@@ -1070,6 +1077,8 @@ PROMPT_SEED_FLAGS: dict[str, tuple[str, str]] = {
     "attendance_open_today_core_v1": (SETTING_CORE, "__core__"),
     "attendance_open_today_chat_v1": (f"{SETTING_PREFIX}chat", "chat"),
     "attendance_open_today_chat_group_v1": (f"{SETTING_PREFIX}chat_group", "chat_group"),
+    # CORE_RULES: tables are supported; keep them compact.
+    "coach_tables_system_v1": (SETTING_CORE, "__core__"),
 }
 
 

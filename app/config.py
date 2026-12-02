@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     agent_feedback: bool = Field(default=True, alias="AGENT_FEEDBACK")
     agent_feedback_notify: bool = Field(default=True, alias="AGENT_FEEDBACK_NOTIFY")
     agent_feedback_reflect: str = Field(default="off", alias="AGENT_FEEDBACK_REFLECT")
+    # off | daily | weekly — push a short note summary to admins
+    agent_feedback_digest: str = Field(default="off", alias="AGENT_FEEDBACK_DIGEST")
 
     @field_validator("admin_telegram_ids", mode="before")
     @classmethod
@@ -111,6 +113,16 @@ class Settings(BaseSettings):
             return "always"
         if text in {"fail", "error", "errors", "failure"}:
             return "fail"
+        return "off"
+
+    @field_validator("agent_feedback_digest", mode="before")
+    @classmethod
+    def parse_agent_feedback_digest(cls, value: object) -> str:
+        text = str(value or "off").strip().lower()
+        if text in {"day", "daily", "1", "on"}:
+            return "daily"
+        if text in {"week", "weekly", "7"}:
+            return "weekly"
         return "off"
 
 

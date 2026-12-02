@@ -19,6 +19,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,6 +80,35 @@ KIND_LABELS: dict[str, str] = {
     "friction": "трение",
     "note": "заметка",
 }
+KIND_EMOJI: dict[str, str] = {
+    "bug": "🐞",
+    "tool_failure": "🛠",
+    "improve": "💡",
+    "missing_data": "❓",
+    "friction": "⚠️",
+    "missing_tool": "🧩",
+    "confusing": "😕",
+    "note": "📝",
+}
+SEV_EMOJI: dict[str, str] = {
+    "high": "🔴",
+    "medium": "🟠",
+    "low": "🟢",
+    "info": "⚪",
+}
+_COUNT_ORDER: tuple[str, ...] = (
+    "bug",
+    "tool_failure",
+    "missing_data",
+    "friction",
+    "improve",
+    "missing_tool",
+    "confusing",
+    "note",
+)
+_MSK = ZoneInfo("Europe/Moscow")
+_TG_LIMIT = 4000
+_BODY_CHUNK = 900
 
 _LEAK_RE = re.compile(
     r"report_friction|debug_note|would_improve|would_automate|"
@@ -851,7 +881,9 @@ async def aggregate_feedback(
                 "kind": row.kind,
                 "severity": row.severity or "low",
                 "title": row.title or "",
+                "body": row.body or "",
                 "tool": row.tool_name,
+                "latest_at": row.created_at,
                 "run_ids": [],
             }
             groups[key] = group
@@ -864,23 +896,185 @@ async def aggregate_feedback(
     return ranked[:top], len(rows)
 
 
-def format_feedback_item_line(item: Any) -> str:
+def _item_fields(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return {
+            "kind": str(item.get("kind") or ""),
+            "severity": str(item.get("severity") or ""),
+            "title": str(item.get("title") or ""),
+            "body": str(item.get("body") or ""),
+            "tool": item.get("tool_name") or item.get("tool"),
+            "when": item.get("latest_at") or item.get("created_at"),
+        }
+    return {
+        "kind": str(getattr(item, "kind", "") or ""),
+        "severity": str(getattr(item, "severity", "") or ""),
+        "title": str(getattr(item, "title", "") or ""),
+        "body": str(getattr(item, "body", "") or ""),
+        "tool": getattr(item, "tool_name", None),
+        "when": getattr(item, "created_at", None),
+    }
+
+
+def format_msk(when: datetime | None) -> str:
+    """Clock time in Europe/Moscow, ``dd.mm HH:MM``."""
+    stamp = _as_utc(when)
+    if stamp is None:
+        return "—"
+    return stamp.astimezone(_MSK).strftime("%d.%m %H:%M")
+
+
+def _kind_emoji(kind: str) -> str:
+    return KIND_EMOJI.get(kind, "📝")
+
+
+def _sev_emoji(severity: str) -> str:
+    return SEV_EMOJI.get(severity, "⚪")
+
+
+def _quote(text: str, *, expandable: bool) -> str:
     from app import ui_copy as ui
 
-    if isinstance(item, dict):
-        kind = str(item.get("kind") or "")
-        sev = str(item.get("severity") or "")
-        title = str(item.get("title") or "")
-        tool = item.get("tool_name") or item.get("tool")
-    else:
-        kind = str(getattr(item, "kind", "") or "")
-        sev = str(getattr(item, "severity", "") or "")
-        title = str(getattr(item, "title", "") or "")
-        tool = getattr(item, "tool_name", None)
-    mark = {"high": "🔴", "medium": "🟠", "low": "🟡", "info": "·"}.get(sev, "·")
-    label = KIND_LABELS.get(kind, kind or "?")
-    tool_bit = f" {tool}" if tool else ""
-    return f"{mark} {ui.esc(label)}{ui.esc(tool_bit)} — {ui.esc(_clip(title, 180))}"
+    tag = "blockquote expandable" if expandable else "blockquote"
+    return f"<{tag}>{ui.esc(text)}</blockquote>"
+
+
+def _body_quotes(body: str) -> list[str]:
+    from app import ui_copy as ui
+
+    text = str(body or "").strip()
+    if not text:
+        return []
+    expandable = len(text) > 160 or "\n" in text
+    pieces: list[str] = []
+    buf = ""
+    for char in text:
+        trial = buf + char
+        if buf and len(ui.esc(trial)) > _BODY_CHUNK:
+            pieces.append(buf)
+            buf = char
+        else:
+            buf = trial
+    if buf:
+        pieces.append(buf)
+    return [_quote(part, expandable=expandable) for part in pieces]
+
+
+def format_note_blocks(item: Any, *, when: datetime | None = None) -> list[str]:
+    """One or more HTML blocks: emoji, bold title, tool, Moscow time, body."""
+    from app import ui_copy as ui
+
+    fields = _item_fields(item)
+    title = _clip(fields["title"].strip() or "без заголовка", 180)
+    kind = fields["kind"]
+    sev = fields["severity"]
+    head = f"{_kind_emoji(kind)} {_sev_emoji(sev)} <b>{ui.esc(title)}</b>"
+    meta: list[str] = []
+    tool = str(fields["tool"] or "").strip()
+    if tool:
+        meta.append(f"<code>{ui.esc(tool)}</code>")
+    stamp = when if when is not None else fields["when"]
+    if stamp is not None:
+        meta.append(ui.esc(format_msk(stamp)))
+    lines = [head]
+    if meta:
+        lines.append(" · ".join(meta))
+    quotes = _body_quotes(fields["body"] if fields["body"].strip() != title else "")
+    if not quotes:
+        return ["\n".join(lines)]
+    first = "\n".join(lines + [quotes[0]])
+    return [first, *quotes[1:]]
+
+
+def format_feedback_item_line(item: Any) -> str:
+    """Single escaped line for the older agent-run card."""
+    from app import ui_copy as ui
+
+    fields = _item_fields(item)
+    title = _clip(fields["title"] or fields["body"], 80)
+    tool = str(fields["tool"] or "").strip()
+    tool_bit = f" · {ui.esc(tool)}" if tool else ""
+    return (
+        f"{_kind_emoji(fields['kind'])} {_sev_emoji(fields['severity'])} "
+        f"{ui.esc(title)}{tool_bit}"
+    )
+
+
+def _tags_balanced(text: str) -> bool:
+    opens = len(re.findall(r"<blockquote(?: expandable)?>", text))
+    if opens != text.count("</blockquote>"):
+        return False
+    if text.count("<b>") != text.count("</b>"):
+        return False
+    if text.count("<code>") != text.count("</code>"):
+        return False
+    if text.count("<i>") != text.count("</i>"):
+        return False
+    return True
+
+
+def split_feedback_messages(text: str, limit: int = _TG_LIMIT) -> list[str]:
+    """Split HTML on blank lines so every message stays under the Telegram cap."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    if len(raw) <= limit and _tags_balanced(raw):
+        return [raw]
+    blocks = [part.strip() for part in re.split(r"\n\s*\n", raw) if part.strip()]
+    chunks: list[str] = []
+    buf = ""
+    for block in blocks:
+        if len(block) > limit:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            # A single oversized block is already tag-balanced; hard-split by lines
+            # only if it still exceeds the cap (should be rare after body chunking).
+            if len(block) <= 4096:
+                chunks.append(block)
+            else:
+                for i in range(0, len(block), limit):
+                    chunks.append(block[i : i + limit])
+            continue
+        candidate = f"{buf}\n\n{block}" if buf else block
+        if buf and len(candidate) > limit:
+            chunks.append(buf)
+            buf = block
+        else:
+            buf = candidate
+    if buf:
+        chunks.append(buf)
+    return [part for part in chunks if part]
+
+
+def _type_counts(items: list[Any]) -> str:
+    counts: dict[str, int] = {}
+    for item in items:
+        kind = _item_fields(item)["kind"] or "note"
+        counts[kind] = counts.get(kind, 0) + 1
+    bits = [
+        f"{_kind_emoji(kind)}{counts[kind]}"
+        for kind in _COUNT_ORDER
+        if counts.get(kind)
+    ]
+    return " ".join(bits)
+
+
+def format_run_line(run: Any, items: list[Any], *, index: int | None = None) -> str:
+    """One compact list row: time, user, question, notes by type, tokens."""
+    from app import ui_copy as ui
+
+    when = format_msk(getattr(run, "created_at", None))
+    who = ui.esc(getattr(run, "user_label", None) or "?")
+    question = _clip(getattr(run, "question", None) or "—", 32)
+    notes = _type_counts(items) or "—"
+    pin = int(getattr(run, "prompt_tokens", 0) or 0)
+    pout = int(getattr(run, "output_tokens", 0) or 0)
+    prefix = f"{index}. " if index else ""
+    return (
+        f"{prefix}<b>{ui.esc(when)}</b> {who} · «{ui.esc(question)}» "
+        f"· {notes} · {pin}+{pout}"
+    )
 
 
 def resolve_filter(kind_code: str | None, sev_code: str | None) -> tuple[str, str, str | None, str | None]:
@@ -920,71 +1114,147 @@ def feedback_counts(
     return out
 
 
+def _filter_caption(kind_code: str, sev_code: str) -> str:
+    from app import ui_copy as ui
+
+    if kind_code == "all":
+        kind_label = "все"
+    else:
+        kind = KIND_CODES.get(kind_code) or ""
+        kind_label = f"{_kind_emoji(kind)} {KIND_LABELS.get(kind, kind_code)}"
+    sev_label = "любая" if sev_code == "all" else f"{_sev_emoji(SEV_CODES.get(sev_code) or '')} {sev_code}"
+    return f"{ui.esc(kind_label)} · {ui.esc(sev_label)}"
+
+
 def format_feedback_list(
-    *, total: int, kind_code: str, sev_code: str
+    runs: list[Any],
+    grouped: dict[int, list[Any]],
+    *,
+    total: int,
+    page: int,
+    page_size: int,
+    kind_code: str,
+    sev_code: str,
 ) -> str:
     from app import ui_copy as ui
 
-    kind_label = "все типы" if kind_code == "all" else KIND_LABELS.get(
-        KIND_CODES.get(kind_code) or "", kind_code
-    )
-    sev_label = "любая" if sev_code == "all" else sev_code
-    return (
-        f"{ui.BTN_ADM_AGENT_FEEDBACK}\n"
-        f"Ходы: {total}. Фильтр: {ui.esc(kind_label)} · {ui.esc(sev_label)}.\n"
-        "Нажми ход — вопрос, tools, токены, заметки. Юзерам это не показывается."
-    )
+    pages = max(1, (total + page_size - 1) // page_size) if total else 1
+    lines = [
+        f"<b>{ui.esc(ui.BTN_ADM_AGENT_FEEDBACK)}</b>",
+        f"{page + 1}/{pages} · {_filter_caption(kind_code, sev_code)} · {total}",
+    ]
+    if not runs:
+        lines.append("")
+        lines.append("<i>Пока пусто.</i>")
+        return "\n".join(lines)
+    lines.append("")
+    start = page * page_size
+    for offset, run in enumerate(runs, start=1):
+        notes = grouped.get(int(run.id), [])
+        lines.append(format_run_line(run, notes, index=start + offset))
+    text = "\n".join(lines)
+    parts = split_feedback_messages(text)
+    return parts[0] if parts else text
 
 
-def format_feedback_detail(run: Any, items: list[Any]) -> str:
-    from app import ui_copy as ui
-
-    steps: list[dict[str, Any]] = []
+def _tool_names(run: Any) -> list[str]:
     try:
         steps = json.loads(getattr(run, "steps_json", None) or "[]")
     except json.JSONDecodeError:
-        steps = []
-    tool_names: list[str] = []
+        return []
+    names: list[str] = []
+    if not isinstance(steps, list):
+        return names
     for step in steps:
         if not isinstance(step, dict):
             continue
         name = str(step.get("name") or "").strip()
-        if name and name not in tool_names:
-            tool_names.append(name)
-    lines = [
-        f"<b>Заметки · ход #{int(run.id)}</b>",
-        f"user: {ui.esc(getattr(run, 'user_label', None) or getattr(run, 'user_id', None) or '?')}"
-        f" · {ui.esc(getattr(run, 'kind', None) or '?')} · {ui.esc(getattr(run, 'status', None) or '?')}",
-        f"tokens: {int(getattr(run, 'prompt_tokens', 0) or 0)} in + "
-        f"{int(getattr(run, 'output_tokens', 0) or 0)} out"
-        + (
-            f" · finish {ui.esc(run.finish_reason)}"
-            if getattr(run, "finish_reason", None)
-            else ""
-        ),
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _section_quote(title: str, text: str | None) -> str:
+    from app import ui_copy as ui
+
+    body = str(text or "").strip()
+    head = f"<b>{ui.esc(title)}</b>"
+    if not body:
+        return f"{head}\n<i>—</i>"
+    return "\n".join([head, *_body_quotes(body)])
+
+
+def format_feedback_detail_pages(run: Any, items: list[Any]) -> list[str]:
+    """Detail screen, split into messages that stay under 4096 characters."""
+    from app import ui_copy as ui
+
+    when = format_msk(getattr(run, "created_at", None))
+    who = ui.esc(getattr(run, "user_label", None) or getattr(run, "user_id", None) or "?")
+    pin = int(getattr(run, "prompt_tokens", 0) or 0)
+    pout = int(getattr(run, "output_tokens", 0) or 0)
+    finish = getattr(run, "finish_reason", None)
+    finish_bit = f" · finish <code>{ui.esc(finish)}</code>" if finish else ""
+    tools = _tool_names(run)
+    tool_line = " · ".join(f"<code>{ui.esc(name)}</code>" for name in tools[:16]) or "<i>—</i>"
+    header_parts = [
+        f"<b>Ход #{int(run.id)}</b>",
+        f"{ui.esc(when)} МСК · {who} · {ui.esc(getattr(run, 'kind', None) or '?')}",
         "",
-        f"<b>Q:</b> {ui.esc(_clip(getattr(run, 'question', None), 400))}",
-        f"<b>tools:</b> {ui.esc(', '.join(tool_names[:12]) or '—')}",
+        _section_quote("Вопрос", getattr(run, "question", None)),
+        "",
+        _section_quote("Ответ", getattr(run, "final_text", None)),
+        "",
+        f"<b>Tools</b>\n{tool_line}",
+        "",
+        f"<b>Токены</b>\n{pin} in + {pout} out{finish_bit}",
     ]
     if getattr(run, "error", None):
-        lines.append(f"<b>err:</b> {ui.esc(_clip(run.error, 200))}")
-    lines.append("")
+        header_parts.extend(["", f"<b>Ошибка</b>\n{_quote(str(run.error), expandable=False)}"])
+    header_parts.extend(["", f"<b>Заметки</b> · {len(items)}"])
+    blocks: list[str] = ["\n".join(header_parts)]
     if not items:
-        lines.append("<i>Заметок нет.</i>")
+        blocks.append("<i>Заметок нет.</i>")
     else:
-        lines.append(f"<b>feedback</b> ({len(items)})")
-        for item in items[:12]:
-            lines.append(format_feedback_item_line(item))
-            body = str(getattr(item, "body", "") or "")
-            title = str(getattr(item, "title", "") or "")
-            if body and body != title:
-                lines.append(f"  {ui.esc(_clip(body, 220))}")
-        if len(items) > 12:
-            lines.append(f"<i>…ещё {len(items) - 12}</i>")
-    text = "\n".join(lines)
-    if len(text) > 3500:
-        text = text[:3480].rstrip() + "\n…\n<i>обрезано</i>"
-    return text
+        run_when = getattr(run, "created_at", None)
+        for item in items:
+            blocks.extend(format_note_blocks(item, when=run_when))
+    pages = _pack_blocks(blocks, continuation=f"<b>Ход #{int(run.id)}</b> · ещё")
+    return pages
+
+
+def format_feedback_detail(run: Any, items: list[Any]) -> str:
+    pages = format_feedback_detail_pages(run, items)
+    return pages[0] if pages else ""
+
+
+def _pack_blocks(blocks: list[str], *, continuation: str) -> list[str]:
+    pages: list[str] = []
+    buf = ""
+    for block in blocks:
+        piece = block.strip()
+        if not piece:
+            continue
+        if len(piece) > _TG_LIMIT:
+            if buf:
+                pages.append(buf)
+                buf = ""
+            pages.extend(split_feedback_messages(piece, _TG_LIMIT))
+            continue
+        candidate = f"{buf}\n\n{piece}" if buf else piece
+        if buf and len(candidate) > _TG_LIMIT:
+            pages.append(buf)
+            buf = f"{continuation}\n\n{piece}" if continuation else piece
+            if len(buf) > _TG_LIMIT:
+                pages.extend(split_feedback_messages(buf, _TG_LIMIT))
+                buf = ""
+        else:
+            buf = candidate
+    if buf:
+        pages.append(buf)
+    if len(pages) > 1:
+        total = len(pages)
+        pages = [f"{page}\n\n<i>{i}/{total}</i>" for i, page in enumerate(pages, 1)]
+    return [page for page in pages if page and len(page) <= 4096] or pages
 
 
 def format_feedback_aggregate(
@@ -992,35 +1262,108 @@ def format_feedback_aggregate(
 ) -> str:
     from app import ui_copy as ui
 
-    kind_label = "все" if kind_code == "all" else KIND_LABELS.get(
-        KIND_CODES.get(kind_code) or "", kind_code
-    )
-    recurring = [g for g in groups if int(g.get("n") or 0) >= 2]
-    singles = [g for g in groups if int(g.get("n") or 0) < 2]
-    lines = [
-        f"<b>Частые заметки</b> · {ui.esc(kind_label)}",
-        f"Просмотрено последних записей: {scanned}.",
-        "",
+    caption = "все" if kind_code == "all" else _filter_caption(kind_code, "all")
+    ordered = sorted(groups, key=lambda g: (-int(g.get("n") or 0), str(g.get("title") or "")))
+    blocks = [
+        f"<b>Частые</b>",
+        f"{ui.esc(caption)} · записей {scanned}",
     ]
-    if not groups:
-        lines.append("<i>Пока пусто.</i>")
-    if recurring:
-        lines.append(f"<b>Повторы</b> ({len(recurring)})")
-        for group in recurring[:10]:
-            lines.append(
-                f"×{int(group['n'])} {format_feedback_item_line(group)}"
+    if not ordered:
+        blocks.append("<i>Пока пусто.</i>")
+    for group in ordered[:12]:
+        when = group.get("latest_at")
+        card = "\n".join(format_note_blocks(group, when=when if isinstance(when, datetime) else None))
+        runs = " ".join(f"#{rid}" for rid in (group.get("run_ids") or [])[:4])
+        extra = f"\nходы {ui.esc(runs)}" if runs else ""
+        blocks.append(f"<b>×{int(group.get('n') or 0)}</b>\n{card}{extra}")
+    text = "\n\n".join(blocks)
+    parts = split_feedback_messages(text)
+    return parts[0] if parts else text
+
+
+def format_feedback_digest(items: list[Any], *, period_label: str) -> str:
+    """Short admin summary of new notes. Empty string when there is nothing to say."""
+    from app import ui_copy as ui
+
+    if not items:
+        return ""
+    counts: dict[str, int] = {}
+    for item in items:
+        kind = _item_fields(item)["kind"] or "note"
+        counts[kind] = counts.get(kind, 0) + 1
+    bits = [
+        f"{_kind_emoji(kind)} {counts[kind]}"
+        for kind in _COUNT_ORDER
+        if counts.get(kind)
+    ]
+    blocks = [
+        f"<b>Заметки · {ui.esc(period_label)}</b>",
+        " · ".join(bits) or "—",
+    ]
+    serious = [
+        item
+        for item in items
+        if _item_fields(item)["severity"] in {"high", "medium"}
+    ][:5]
+    shown = serious or list(items)[:5]
+    if shown:
+        blocks.append("<b>Главное</b>")
+        for item in shown:
+            fields = _item_fields(item)
+            when = fields["when"] if isinstance(fields["when"], datetime) else None
+            blocks.append("\n".join(format_note_blocks(item, when=when)[:1]))
+    blocks.append("<i>Админка → Заметки агента</i>")
+    text = "\n\n".join(blocks)
+    parts = split_feedback_messages(text)
+    return parts[0] if parts else ""
+
+
+async def recent_feedback(session: AsyncSession, *, hours: int) -> list[Any]:
+    from app.db.models import AgentRunFeedback
+
+    rows = list(
+        (
+            await session.execute(
+                select(AgentRunFeedback)
+                .order_by(AgentRunFeedback.id.desc())
+                .limit(300)
             )
-            runs = ", ".join(f"#{rid}" for rid in group.get("run_ids") or [])
-            if runs:
-                lines.append(f"  ходы {ui.esc(runs)}")
-        lines.append("")
-    if singles:
-        lines.append("<b>По одному</b>")
-        for group in singles[:8]:
-            lines.append(format_feedback_item_line(group))
-    elif groups and not recurring:
-        lines.append("<i>Повторов пока нет.</i>")
-    text = "\n".join(lines)
-    if len(text) > 3500:
-        text = text[:3480].rstrip() + "\n…"
-    return text
+        )
+        .scalars()
+        .all()
+    )
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, hours))
+    kept = []
+    for row in rows:
+        stamp = _as_utc(row.created_at)
+        if stamp is not None and stamp >= cutoff:
+            kept.append(row)
+    return kept
+
+
+async def send_admin_feedback_digest(bot: Any, settings: Any) -> None:
+    """Optional push. No-op unless AGENT_FEEDBACK_DIGEST is daily or weekly."""
+    mode = str(getattr(settings, "agent_feedback_digest", "off") or "off")
+    if mode not in {"daily", "weekly"} or bot is None:
+        return
+    now_msk = datetime.now(_MSK)
+    if mode == "weekly" and now_msk.weekday() != 0:
+        return
+    hours = 24 * 7 if mode == "weekly" else 24
+    label = "7 дней" if mode == "weekly" else "сутки"
+    try:
+        from app.db.session import SessionLocal
+
+        async with SessionLocal() as session:
+            items = await recent_feedback(session, hours=hours)
+        text = format_feedback_digest(items, period_label=label)
+        if not text:
+            return
+        ids = list(getattr(settings, "admin_telegram_ids", None) or [])
+        for tid in ids:
+            try:
+                await bot.send_message(int(tid), text)
+            except Exception:
+                logger.debug("feedback digest failed tg=%s", tid, exc_info=True)
+    except Exception:
+        logger.debug("feedback digest failed", exc_info=True)
