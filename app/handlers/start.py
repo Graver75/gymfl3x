@@ -201,6 +201,9 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
             "Кнопки меню внизу — /start каждый раз не нужен."
         )
         await message.answer(text, reply_markup=main_menu(user=user))
+        from app.middlewares.crew_sync import schedule_crew_sync
+
+        schedule_crew_sync(message.bot, message.from_user.id, force=True)
         if payload == "workout":
             from app.handlers.workout import start_workout_from_deeplink
 

@@ -24,6 +24,7 @@ class WorkoutSG(StatesGroup):
     custom_weight = State()
     reps = State()
     custom_reps = State()
+    timed = State()
     set_rpe = State()
     after_set = State()
     difficulty = State()
@@ -86,6 +87,7 @@ class ProfileSG(StatesGroup):
     edit_name = State()
     edit_code = State()
     edit_age = State()
+    edit_height = State()
     add_coach_memory = State()
 
 
@@ -113,3 +115,10 @@ class ProposalSG(StatesGroup):
 class ExerciseSearchSG(StatesGroup):
     query = State()
     results = State()
+
+
+class ProgramDraftSG(StatesGroup):
+    """Named program-variant editor and choice-vote picker."""
+
+    text = State()
+    picking = State()

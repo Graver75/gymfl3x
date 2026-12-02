@@ -18,7 +18,8 @@ def format_agent_tools_footer(tool_trace: list[dict[str, Any]] | None) -> str:
         if not isinstance(step, dict):
             continue
         name = str(step.get("name") or "").strip()
-        if not name:
+        if not name or name == "report_friction":
+            # Developer-only meta tool. Never list it under the user reply.
             continue
         if name not in counts:
             order.append(name)

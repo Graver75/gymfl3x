@@ -281,13 +281,22 @@ def _deny_archive_touch(actor: User, item: ExerciseArchive) -> str | None:
     return "Нельзя менять чужое / общий без суперадмина"
 
 
+def _load_kind(obj) -> str:
+    if getattr(obj, "timed", False):
+        return "на время"
+    if getattr(obj, "bodyweight", False):
+        return "свой вес"
+    return "внешний вес"
+
+
 def _exercise_text(ex: TemplateExercise, template_name: str) -> str:
     from app.data.muscle_groups import format_muscles_ru, parse_muscle_groups
 
     machine = getattr(ex, "machine_name", None) or "—"
     pair = getattr(ex, "superset_pair_key", None) or "—"
-    load = "свой вес" if getattr(ex, "bodyweight", False) else "внешний вес"
+    load = _load_kind(ex)
     muscles = format_muscles_ru(parse_muscle_groups(getattr(ex, "muscle_groups", None)))
+    unit = " с" if getattr(ex, "timed", False) else ""
     return (
         f"{ex.name}\n"
         f"Шаблон: {template_name}\n"
@@ -296,7 +305,7 @@ def _exercise_text(ex: TemplateExercise, template_name: str) -> str:
         f"Суперсет-пара: {pair}\n"
         f"Нагрузка: {load}\n"
         f"Позиция: {ex.position + 1}\n"
-        f"Цель: {ex.target_sets}×{ex.target_reps_min}-{ex.target_reps_max}\n"
+        f"Цель: {ex.target_sets}×{ex.target_reps_min}-{ex.target_reps_max}{unit}\n"
         f"Шаг веса: {ex.weight_step:g} кг"
     )
 
@@ -2120,6 +2129,9 @@ async def adm_ex_bw_toggle(callback: CallbackQuery, state: FSMContext) -> None:
         if not ex:
             await callback.answer("Упражнение удалено", show_alert=True)
             return
+        if getattr(ex, "timed", False):
+            await callback.answer("Это упражнение на время — подход в секундах", show_alert=True)
+            return
         new_bw = not bool(ex.bodyweight)
         n = await set_bodyweight_for_exercise_name(session, ex.name, new_bw)
         await session.refresh(ex)
@@ -3035,7 +3047,7 @@ async def adm_archive_view(callback: CallbackQuery) -> None:
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Мышцы: {format_muscles_ru(parse_muscle_groups(item.muscle_groups))}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Цель: {item.target_sets}×{item.target_reps_min}-{item.target_reps_max}, "
             f"шаг {item.weight_step:g} кг\n"
             f"Сейчас в шаблонах: {', '.join(names) if names else 'нигде (только архив)'}"
@@ -3215,7 +3227,7 @@ async def adm_arch_muscles_done(callback: CallbackQuery) -> None:
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Мышцы: {format_muscles_ru(keys)}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Цель: {item.target_sets}×{item.target_reps_min}-{item.target_reps_max}, "
             f"шаг {item.weight_step:g} кг\n"
             f"Сейчас в шаблонах: {', '.join(names) if names else 'нигде (только архив)'}"
@@ -3298,7 +3310,7 @@ async def adm_archive_pair_save(message: Message, state: FSMContext) -> None:
             f"{item.name}\n"
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Обновлено копий в шаблонах: {n}"
         )
         item_pk = item.id
@@ -3324,6 +3336,9 @@ async def adm_archive_bw_toggle(callback: CallbackQuery) -> None:
         if deny:
             await callback.answer(deny, show_alert=True)
             return
+        if getattr(item, "timed", False):
+            await callback.answer("Это упражнение на время — подход в секундах", show_alert=True)
+            return
         new_bw = not bool(item.bodyweight)
         n = await set_bodyweight_for_exercise_name(
             session, item.name, new_bw, owner_user_id=item.owner_user_id
@@ -3345,7 +3360,7 @@ async def adm_archive_bw_toggle(callback: CallbackQuery) -> None:
             f"{item.name}\n"
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Обновлено копий в шаблонах: {n}"
         )
         item_pk = item.id
@@ -3971,10 +3986,12 @@ async def adm_retention(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 def _backup_stem_path(stem: str):
-    from app.services.backup import backups_dir
+    from app.services.backup import backups_dir, resolve_backup_zip
 
-    safe = "".join(c for c in stem if c.isalnum() or c in {"_", "-"})
-    return backups_dir() / f"gymflex_{safe}.zip"
+    path = resolve_backup_zip(stem)
+    if path is not None:
+        return path
+    return backups_dir() / "__invalid__.zip"
 
 
 async def _render_backups_home(message, *, edit: bool = True) -> None:
@@ -4235,6 +4252,48 @@ async def adm_bak_view(callback: CallbackQuery) -> None:
         reply_markup=admin_backup_detail_kb(stem),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:bak:dl:"))
+async def adm_bak_dl(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    if not await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin"):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    stem = callback.data.split(":")[-1]
+    from aiogram.types import FSInputFile
+
+    from app.services.backup import (
+        TELEGRAM_BOT_UPLOAD_LIMIT,
+        format_backup_download_caption,
+        format_size,
+        read_manifest,
+        resolve_backup_zip,
+    )
+
+    path = resolve_backup_zip(stem)
+    if path is None or not path.is_file():
+        await callback.answer("Файл не найден", show_alert=True)
+        return
+    size = path.stat().st_size
+    if size > TELEGRAM_BOT_UPLOAD_LIMIT:
+        await callback.answer(
+            f"Архив слишком большой для Telegram ({format_size(size)}, лимит 50 МБ).",
+            show_alert=True,
+        )
+        return
+    await callback.answer("Отправляю…")
+    caption = format_backup_download_caption(path, read_manifest(path) or {})
+    try:
+        await callback.message.answer_document(
+            document=FSInputFile(path),
+            caption=caption,
+        )
+    except Exception as exc:
+        await callback.message.answer(
+            f"❌ Не удалось отправить архив: {ui.esc(str(exc)[:300])}"
+        )
 
 
 @router.callback_query(F.data.startswith("adm:bak:del:"))
@@ -7762,14 +7821,16 @@ async def adm_agent_run_detail(callback: CallbackQuery) -> None:
         return
     from app.db.session import SessionLocal
     from app.keyboards import admin_agent_run_detail_kb
+    from app.services.agent.self_feedback import feedback_for_run
     from app.services.agent_runs import format_agent_run_card, get_agent_run
 
     async with SessionLocal() as session:
         row = await get_agent_run(session, run_id)
+        notes = await feedback_for_run(session, run_id) if row else []
+        text = format_agent_run_card(row, feedback=notes) if row else ""
     if not row:
         await callback.answer("Не найдено", show_alert=True)
         return
-    text = format_agent_run_card(row)
     try:
         await safe_edit_text(
             callback.message,
@@ -7786,6 +7847,134 @@ async def adm_agent_run_detail(callback: CallbackQuery) -> None:
         except Exception:
             await callback.answer("Карточка слишком длинная", show_alert=True)
             return
+    await callback.answer()
+
+
+def _agfb_codes(data: str, *, detail: bool = False) -> tuple[int, str, str]:
+    parts = (data or "").split(":")
+    # list:    adm:agfb:{page}:{kind}:{sev}
+    # detail:  adm:agfbi:{run}:{page}:{kind}:{sev}
+    try:
+        if detail:
+            page = int(parts[3]) if len(parts) > 3 else 0
+            kind = parts[4] if len(parts) > 4 else "all"
+            sev = parts[5] if len(parts) > 5 else "all"
+        else:
+            page = int(parts[2]) if len(parts) > 2 else 0
+            kind = parts[3] if len(parts) > 3 else "all"
+            sev = parts[4] if len(parts) > 4 else "all"
+    except ValueError:
+        return 0, "all", "all"
+    return max(0, page), kind, sev
+
+
+@router.callback_query(F.data.startswith("adm:agfb:"))
+async def adm_agent_feedback(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_kb
+    from app.services.agent.self_feedback import (
+        feedback_counts,
+        feedback_for_runs,
+        format_feedback_list,
+        list_feedback_runs,
+        resolve_filter,
+    )
+
+    page, kind_code, sev_code = _agfb_codes(callback.data)
+    kind_code, sev_code, kind, severity = resolve_filter(kind_code, sev_code)
+    page_size = 8
+    async with SessionLocal() as session:
+        items, total = await list_feedback_runs(
+            session,
+            kind=kind,
+            severity=severity,
+            offset=page * page_size,
+            limit=page_size,
+        )
+        grouped = await feedback_for_runs(session, [int(row.id) for row in items])
+    await safe_edit_text(
+        callback.message,
+        format_feedback_list(total=total, kind_code=kind_code, sev_code=sev_code),
+        reply_markup=admin_agent_feedback_kb(
+            items,
+            page=page,
+            total=total,
+            page_size=page_size,
+            kind_code=kind_code,
+            sev_code=sev_code,
+            counts=feedback_counts(grouped, kind=kind, severity=severity),
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agfbi:"))
+async def adm_agent_feedback_detail(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    try:
+        run_id = int(parts[2])
+    except (ValueError, IndexError):
+        await callback.answer("Битый id", show_alert=True)
+        return
+    page, kind_code, sev_code = _agfb_codes(callback.data, detail=True)
+    from app.services.agent.self_feedback import resolve_filter
+
+    kind_code, sev_code, _kind, _sev = resolve_filter(kind_code, sev_code)
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_detail_kb
+    from app.services.agent.self_feedback import feedback_for_run, format_feedback_detail
+    from app.services.agent_runs import get_agent_run
+
+    async with SessionLocal() as session:
+        row = await get_agent_run(session, run_id)
+        notes = await feedback_for_run(session, run_id) if row else []
+        text = format_feedback_detail(row, notes) if row else ""
+    if not row:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_agent_feedback_detail_kb(run_id, page, kind_code, sev_code),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agfba:"))
+async def adm_agent_feedback_aggregate(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    kind_code = callback.data.split(":")[-1] or "all"
+    from app.services.agent.self_feedback import resolve_filter
+
+    kind_code, _sev_code, kind, _severity = resolve_filter(kind_code, "all")
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_agg_kb
+    from app.services.agent.self_feedback import aggregate_feedback, format_feedback_aggregate
+
+    async with SessionLocal() as session:
+        groups, scanned = await aggregate_feedback(session, kind=kind)
+    await safe_edit_text(
+        callback.message,
+        format_feedback_aggregate(groups, scanned=scanned, kind_code=kind_code),
+        reply_markup=admin_agent_feedback_agg_kb(kind_code),
+    )
     await callback.answer()
 
 

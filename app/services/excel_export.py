@@ -7,6 +7,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from app.services.clock import today_in_bot_tz
 from typing import Any, Iterable
 
 from openpyxl import Workbook
@@ -59,6 +60,7 @@ HISTORY_SET_HEADERS = [
     "Объём, кг",
     "План кг",
     "План повт.",
+    "Секунды",
 ]
 
 DIFFICULTY_RU = {
@@ -202,6 +204,7 @@ class SetRow:
     planned_kg: float | None = None
     planned_reps: int | None = None
     muscle: str = UNKNOWN_MUSCLE
+    duration_sec: int | None = None
 
 
 @dataclass
@@ -246,6 +249,7 @@ class ExerciseProgress:
     name: str
     points: list[ProgressPoint]
     bodyweight: bool
+    timed: bool = False
 
 
 def week_start(d: date) -> date:
@@ -267,19 +271,22 @@ def progress_series(
                 continue
             per_ses.setdefault(st.exercise, []).append(st)
         for name, sets in per_ses.items():
-            slot = by_ex.setdefault(name, {"points": [], "has_weight": False})
+            slot = by_ex.setdefault(name, {"points": [], "has_weight": False, "timed": False})
             weights = [s.weight for s in sets]
             if any(w > 0 for w in weights):
                 slot["has_weight"] = True
+            durs = [int(s.duration_sec) for s in sets if s.duration_sec]
+            if durs and not slot["has_weight"]:
+                slot["timed"] = True
             slot["points"].append(
                 ProgressPoint(
                     day=ses.day,
                     max_weight=round(max(weights), 2),
                     best_e1rm=round(max(epley_1rm(s.weight, s.reps) for s in sets), 1),
                     volume=round(sum(s.volume for s in sets), 1),
-                    max_reps=max(int(s.reps) for s in sets),
+                    max_reps=max(durs) if durs and not slot["has_weight"] else max(int(s.reps) for s in sets),
                     sets=len(sets),
-                    total_reps=sum(int(s.reps) for s in sets),
+                    total_reps=sum(durs) if durs and not slot["has_weight"] else sum(int(s.reps) for s in sets),
                 )
             )
     ranked = sorted(
@@ -292,7 +299,12 @@ def progress_series(
     )
     picked = ranked if top <= 0 else ranked[:top]
     return [
-        ExerciseProgress(name=name, points=slot["points"], bodyweight=not slot["has_weight"])
+        ExerciseProgress(
+            name=name,
+            points=slot["points"],
+            bodyweight=not slot["has_weight"],
+            timed=bool(slot.get("timed")),
+        )
         for name, slot in picked
     ]
 
@@ -361,7 +373,7 @@ def muscle_split(
     recent_weeks: int = RECENT_WEEKS,
 ) -> list[dict[str, Any]]:
     """Primary-muscle split: sets/tonnage recent window and all time, sorted by all-time sets."""
-    today = today or date.today()
+    today = today or today_in_bot_tz()
     since = today - timedelta(days=7 * recent_weeks)
     agg: dict[str, dict[str, float]] = {}
     total_sets = 0
@@ -431,6 +443,7 @@ def set_rows(sessions: Iterable[SessionRow]) -> list[list[Any]]:
                     st.volume,
                     st.planned_kg,
                     st.planned_reps,
+                    st.duration_sec,
                 ]
             )
     return out
@@ -552,6 +565,7 @@ async def load_history_data(
                         planned_kg=s.planned_kg,
                         planned_reps=s.planned_reps,
                         muscle=resolve(s.exercise_id, s.exercise_name or ""),
+                        duration_sec=s.duration_sec,
                     )
                     for s in sets
                 ],
@@ -742,7 +756,7 @@ def _render_summary(ws: Worksheet, user: User, data: HistoryData, progress: list
         ("Подходов", data.n_sets, INT_FMT),
         ("Тоннаж всего, кг", round(sum(s.tonnage for s in data.sessions), 1), "#,##0"),
         ("Тренировок в неделю (в среднем)", round(len(data.sessions) / weeks, 2), "0.00"),
-        ("Выгружено", date.today(), DATE_FMT),
+        ("Выгружено", today_in_bot_tz(), DATE_FMT),
     ]
     r = 3
     for label, value, fmt in facts:
@@ -782,7 +796,10 @@ def _render_progress(
         r = 3
     for ex in progress:
         first, last_pt = ex.points[0], ex.points[-1]
-        if ex.bodyweight:
+        if ex.timed:
+            delta = last_pt.max_reps - first.max_reps
+            tip = f"{ex.name}  ·  {len(ex.points)} трен.  ·  {first.max_reps}→{last_pt.max_reps} с ({delta:+d})"
+        elif ex.bodyweight:
             delta = last_pt.max_reps - first.max_reps
             tip = f"{ex.name}  ·  {len(ex.points)} трен.  ·  {first.max_reps}→{last_pt.max_reps} повт. ({delta:+d})"
         else:
@@ -792,12 +809,14 @@ def _render_progress(
                 f"e1RM {first.best_e1rm}→{last_pt.best_e1rm} кг ({delta:+.1f})"
             )
         ws.cell(row=r, column=1, value=tip).font = _TITLE_FONT
-        if ex.bodyweight:
-            headers = ["Дата", "Подпись", "Макс. повторы", "Подходов", "Повторов всего"]
+        if ex.timed or ex.bodyweight:
+            unit = "Макс. секунды" if ex.timed else "Макс. повторы"
+            total_h = "Секунд всего" if ex.timed else "Повторов всего"
+            headers = ["Дата", "Подпись", unit, "Подходов", total_h]
             rows = [[p.day, _fmt_day(p.day), p.max_reps, p.sets, p.total_reps] for p in ex.points]
             formats = {2: INT_FMT, 3: INT_FMT, 4: INT_FMT}
             val_col, end_col = 3, 3
-            y_title = "повторы"
+            y_title = "секунды" if ex.timed else "повторы"
             colors = [CLR_TEAL]
         else:
             headers = ["Дата", "Подпись", "Макс. вес, кг", "e1RM, кг", "Объём, кг"]
@@ -988,6 +1007,6 @@ async def export_user_history_xlsx(
     data = await load_history_data(session, int(user.id))
     payload = build_history_workbook(user, data)
     code = re.sub(r"[^\w\-]+", "_", (user.short_code or f"u{user.id}"))[:16]
-    stamp = date.today().strftime("%Y%m%d")
+    stamp = today_in_bot_tz().strftime("%Y%m%d")
     fname = f"gymflex_history_{code}_{stamp}.xlsx"
     return payload, fname, len(data.sessions), data.n_sets

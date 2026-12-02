@@ -370,6 +370,12 @@ async def get_progress_summary(ctx: AgentContext, args: dict[str, Any]) -> dict[
             )
             slot["sets"] += 1
             kg = float(s.weight or 0)
+            dur = getattr(s, "duration_sec", None)
+            if dur:
+                prev = (slot.get("best") or {}).get("sec") or 0
+                if int(dur) >= int(prev):
+                    slot["best"] = {"sec": int(dur), "date": str(ws.session_date)}
+                continue
             if kg >= float(slot["max_kg"]):
                 slot["max_kg"] = kg
                 slot["best"] = {"kg": kg, "reps": int(s.reps or 0), "date": str(ws.session_date)}
@@ -424,20 +430,16 @@ async def get_crew_attendance(ctx: AgentContext, args: dict[str, Any]) -> dict[s
 
 
 async def log_set(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
-    """Log one set into the active session: name + kg + reps."""
+    """Log one set into the active session: name + kg + reps, or seconds for a hold."""
+    from app.services.progression import is_timed
+    from app.services.timed_migrate import is_timed_name
+
     ws = await _active_session(ctx)
     if ws is None:
         return _err("Нет активной тренировки — сначала начни сессию в боте.")
     name = str(args.get("name") or "").strip()
     if len(name) < 2:
         return _err("Укажи name упражнения.")
-    try:
-        kg = float(args.get("kg") if args.get("kg") is not None else args.get("weight"))
-        reps = int(args.get("reps"))
-    except (TypeError, ValueError):
-        return _err("Нужны kg и reps числами.")
-    if not (0 <= kg <= 1000 and 1 <= reps <= 100):
-        return _err("kg/reps вне диапазона.")
     exercises = list((ws.template.exercises if ws.template else []) or [])
     ex = None
     want = name_key(name)
@@ -445,6 +447,27 @@ async def log_set(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
         if name_key(row.name) == want or name.lower() in (row.name or "").lower():
             ex = row
             break
+    timed = bool((ex and is_timed(ex)) or is_timed_name(name) or args.get("seconds") is not None)
+    if timed:
+        raw = args.get("seconds") if args.get("seconds") is not None else args.get("reps")
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            return _err("Для упражнения на время нужны seconds (или reps как секунды).")
+        if not 1 <= seconds <= 3600:
+            return _err("Секунды вне диапазона 1…3600.")
+        kg = 0.0
+        reps = 0
+        duration_sec = seconds
+    else:
+        duration_sec = None
+        try:
+            kg = float(args.get("kg") if args.get("kg") is not None else args.get("weight"))
+            reps = int(args.get("reps"))
+        except (TypeError, ValueError):
+            return _err("Нужны kg и reps числами.")
+        if not (0 <= kg <= 1000 and 1 <= reps <= 100):
+            return _err("kg/reps вне диапазона.")
     # next set_number for this exercise
     ex_id = int(ex.id) if ex else None
     existing_nums = [
@@ -463,17 +486,20 @@ async def log_set(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
             weight=kg,
             sets_count=1,
             difficulty=Difficulty.normal,
-            volume=max(reps, 1) * kg,
+            volume=0.0 if duration_sec else max(reps, 1) * kg,
+            duration_sec=duration_sec,
             set_number=set_number,
             drop_index=0,
         )
     )
     await ctx.session.flush()
-    ctx.log(f"log_set(«{name}» {kg}×{reps})")
+    label = f"{duration_sec} с" if duration_sec else f"{kg}×{reps}"
+    ctx.log(f"log_set(«{name}» {label})")
     return _ok(
         session_id=ws.id,
         name=ex.name if ex else name,
         kg=kg,
         reps=reps,
+        seconds=duration_sec,
         set_number=set_number,
     )

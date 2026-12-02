@@ -474,6 +474,7 @@ async def request_coach_detailed(
         "exercise",
         "month",
         "chat",
+        "chat_group",
     }:
         tokens = 3072
     elif tokens is None and kind == "live_set":

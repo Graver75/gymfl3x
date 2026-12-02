@@ -30,6 +30,10 @@ ACTION_LABELS: dict[str, str] = {
     "tpl.delete": "шаблон удалён",
     "tpl.rename": "шаблон переименован",
     "proposal.approved": "согласовано предложение",
+    "draft.applied": "вариант применён",
+    "draft.archive": "программа в истории",
+    "choice.applied": "выбор варианта",
+    "choice.kept": "оставили текущую",
 }
 
 

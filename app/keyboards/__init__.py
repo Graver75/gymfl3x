@@ -130,6 +130,16 @@ def profile_kb(
         ]
     )
     rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_WEIGHT, callback_data="profile:edit:weight"
+            ),
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_HEIGHT, callback_data="profile:edit:height"
+            ),
+        ]
+    )
+    rows.append(
         [InlineKeyboardButton(text=ui.BTN_PROFILE_PROGRESS, callback_data="profile:progress")]
     )
     rows.append(
@@ -906,6 +916,32 @@ def sets_kb(target_sets: int, last_sets: int | None = None) -> InlineKeyboardMar
     )
 
 
+def hold_timer_kb(
+    presets: list[int],
+    *,
+    show_fix: bool = False,
+    show_replace: bool = False,
+) -> InlineKeyboardMarkup:
+    from app.services.progression import format_duration
+
+    rows: list[list[InlineKeyboardButton]] = []
+    chips = [
+        InlineKeyboardButton(text=format_duration(int(sec)), callback_data=f"wo:tsec:{int(sec)}")
+        for sec in presets
+        if int(sec) > 0
+    ]
+    for i in range(0, len(chips), 4):
+        rows.append(chips[i : i + 4])
+    rows.append([InlineKeyboardButton(text="⏹ Стоп", callback_data="wo:thold:stop")])
+    rows.append([InlineKeyboardButton(text="⌨️ Ввести секунды", callback_data="wo:thold:manual")])
+    if show_fix:
+        rows.append([InlineKeyboardButton(text="✏️ Поправить последний", callback_data="wo:thold:fix")])
+    if show_replace:
+        rows.append([InlineKeyboardButton(text=ui.BTN_REPLACE_EX, callback_data="wo:repl")])
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="wo:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def after_set_kb(
     target_sets: int,
     done_sets: int,
@@ -913,13 +949,44 @@ def after_set_kb(
     show_coach: bool = False,
     grip_switch_label: str | None = None,
     grip_switch_cb: str | None = None,
+    rest_label: str | None = None,
+    show_time_fix: bool = False,
 ) -> InlineKeyboardMarkup:
-    """After a set: for grip supersets hide «Ещё подход» — continue only via partner."""
+    """After a set.
+
+    A superset still offers the partner, and also another set of this
+    exercise plus a way to leave the pair for the rest of the workout.
+    """
     rows: list[list[InlineKeyboardButton]] = []
+    if rest_label is not None:
+        rows.append(
+            [
+                btn("−15", "wo:rest:-"),
+                btn(rest_label, "wo:rest:noop"),
+                btn("+15", "wo:rest:+"),
+            ]
+        )
+        rows.append(
+            [
+                btn("Пропустить", "wo:rest:skip"),
+                btn("Готов к следующему подходу", "wo:rest:ready"),
+            ]
+        )
     paired = bool(grip_switch_label and grip_switch_cb)
     if paired:
         rows.append(
             [InlineKeyboardButton(text=grip_switch_label, callback_data=grip_switch_cb)]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=ui.same_exercise_set_label(target_sets, done_sets),
+                    callback_data="wo:more",
+                )
+            ]
+        )
+        rows.append(
+            [InlineKeyboardButton(text=ui.BTN_SS_LEAVE, callback_data="wo:ss:off")]
         )
     else:
         more = ui.more_set_label(target_sets, done_sets)
@@ -933,6 +1000,8 @@ def after_set_kb(
     )
     if show_coach:
         rows.append([ai(ui.BTN_COACH_SET, "wo:coach")])
+    if show_time_fix:
+        rows.append([btn("✏️ Поправить время", "wo:thold:fix")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1615,6 +1684,7 @@ def admin_backup_history_kb(items: list, *, page: int = 0) -> InlineKeyboardMark
 def admin_backup_detail_kb(stem: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [btn(ui.BTN_ADM_BACKUP_DOWNLOAD, f"adm:bak:dl:{stem}")],
             [btn("🗑️ Удалить", f"adm:bak:del:{stem}")],
             [btn(ui.BTN_BACK, "adm:bak:hist:0")],
         ]
@@ -1814,6 +1884,13 @@ def admin_nn_load_kb(
         [
             InlineKeyboardButton(
                 text=ui.BTN_ADM_AGENT_RUNS, callback_data="adm:agruns:0"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_ADM_AGENT_FEEDBACK, callback_data="adm:agfb:0:all:all"
             )
         ]
     )
@@ -2191,6 +2268,7 @@ def program_card_kb(
                 cta(ui.BTN_PROGRAM_EDIT, "prop:start")
             ]
         )
+    rows.append([btn(ui.BTN_PROGRAM_DRAFTS, "pd:list")])
     rows.append(
         [
             InlineKeyboardButton(
@@ -2222,10 +2300,12 @@ def program_pick_kb(programs: list[tuple[int, str, bool]], active_id: int | None
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def program_empty_kb(*, can_pick: bool) -> InlineKeyboardMarkup | None:
-    if not can_pick:
-        return None
-    return InlineKeyboardMarkup(inline_keyboard=[[btn(ui.BTN_PROGRAM_PICK, "prog:pick")]])
+def program_empty_kb(*, can_pick: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_pick:
+        rows.append([btn(ui.BTN_PROGRAM_PICK, "prog:pick")])
+    rows.append([btn(ui.BTN_PROGRAM_DRAFTS, "pd:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def admin_prog_access_users_kb(rows: list[tuple[int, str]]) -> InlineKeyboardMarkup:
@@ -3035,6 +3115,155 @@ def admin_agent_run_detail_kb(run_id: int, page: int) -> InlineKeyboardMarkup:
     )
 
 
+def admin_agent_feedback_kb(
+    items: list,
+    *,
+    page: int,
+    total: int,
+    page_size: int,
+    kind_code: str,
+    sev_code: str,
+    counts: dict[int, tuple[int, str]],
+) -> InlineKeyboardMarkup:
+    """counts: run_id → (n_items, worst severity)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for row in items:
+        rid = int(getattr(row, "id", 0) or 0)
+        n, worst = counts.get(rid, (0, ""))
+        mark = {"high": "🔴", "medium": "🟠", "low": "🟡", "info": "·"}.get(worst, "✓")
+        who = getattr(row, "user_label", None) or "?"
+        extra = f" ·{n}" if n else ""
+        label = f"{mark} #{rid} {who}{extra}"[:64]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"adm:agfbi:{rid}:{page}:{kind_code}:{sev_code}",
+                )
+            ]
+        )
+    pages = max(1, (total + page_size - 1) // page_size) if total else 1
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_PREV,
+                callback_data=f"adm:agfb:{page - 1}:{kind_code}:{sev_code}",
+            )
+        )
+    if pages > 1:
+        nav.append(
+            InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop")
+        )
+    if page + 1 < pages:
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_NEXT,
+                callback_data=f"adm:agfb:{page + 1}:{kind_code}:{sev_code}",
+            )
+        )
+    if nav:
+        rows.append(nav)
+
+    def _mark(code: str, current: str, label: str) -> str:
+        return f"✓ {label}" if code == current else label
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("all", kind_code, "все"),
+                callback_data=f"adm:agfb:0:all:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("bug", kind_code, "баг"),
+                callback_data=f"adm:agfb:0:bug:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("fail", kind_code, "сбой"),
+                callback_data=f"adm:agfb:0:fail:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("tool", kind_code, "tool"),
+                callback_data=f"adm:agfb:0:tool:{sev_code}",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("data", kind_code, "данные"),
+                callback_data=f"adm:agfb:0:data:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("conf", kind_code, "текст"),
+                callback_data=f"adm:agfb:0:conf:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("idea", kind_code, "идея"),
+                callback_data=f"adm:agfb:0:idea:{sev_code}",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("all", sev_code, "любая"),
+                callback_data=f"adm:agfb:0:{kind_code}:all",
+            ),
+            InlineKeyboardButton(
+                text=_mark("low", sev_code, "low"),
+                callback_data=f"adm:agfb:0:{kind_code}:low",
+            ),
+            InlineKeyboardButton(
+                text=_mark("med", sev_code, "med"),
+                callback_data=f"adm:agfb:0:{kind_code}:med",
+            ),
+            InlineKeyboardButton(
+                text=_mark("high", sev_code, "high"),
+                callback_data=f"adm:agfb:0:{kind_code}:high",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="↻ Частые",
+                callback_data=f"adm:agfba:{kind_code}",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_agent_feedback_detail_kb(
+    run_id: int, page: int, kind_code: str, sev_code: str
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_BACK,
+                    callback_data=f"adm:agfb:{page}:{kind_code}:{sev_code}",
+                )
+            ]
+        ]
+    )
+
+
+def admin_agent_feedback_agg_kb(kind_code: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_BACK,
+                    callback_data=f"adm:agfb:0:{kind_code}:all",
+                )
+            ]
+        ]
+    )
+
+
 def admin_nn_log_chunk_kb(
     log_id: int, which: str, chunk: int, page: int, *, has_prev: bool, has_next: bool
 ) -> InlineKeyboardMarkup:
@@ -3757,12 +3986,14 @@ def history_delete_session_kb(session_id: int) -> InlineKeyboardMarkup:
 
 
 def history_edit_sets_kb(sets: list, session_id: int) -> InlineKeyboardMarkup:
-    from app.services.progression import format_segment
+    from app.services.progression import duration_of, format_segment
 
     rows = []
     for s in sets:
         drop = f" d{s.drop_index}" if (s.drop_index or 0) else ""
-        seg = format_segment(int(s.reps or 0), float(s.weight or 0))
+        seg = format_segment(
+            int(s.reps or 0), float(s.weight or 0), duration_sec=duration_of(s)
+        )
         label = f"#{s.set_number}{drop}: {seg} · {s.exercise_name}"
         rows.append(
             [InlineKeyboardButton(text=label[:64], callback_data=f"hist:es:{s.id}")]
@@ -3773,15 +4004,25 @@ def history_edit_sets_kb(sets: list, session_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def history_edit_set_kb(set_id: int, session_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def history_edit_set_kb(
+    set_id: int, session_id: int, *, timed: bool = False
+) -> InlineKeyboardMarkup:
+    if timed:
+        rows = [
+            [InlineKeyboardButton(text="⏱ Изменить секунды", callback_data=f"hist:er:{set_id}")],
+        ]
+    else:
+        rows = [
             [InlineKeyboardButton(text="⚖️ Изменить вес", callback_data=f"hist:ew:{set_id}")],
             [InlineKeyboardButton(text="🔢 Изменить повторы", callback_data=f"hist:er:{set_id}")],
+        ]
+    rows.extend(
+        [
             [bad("🗑️ Удалить подход", f"hist:edel:{set_id}")],
             [btn("⬅️ К подходам", f"hist:edit:{session_id}")],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def history_back_kb(to: str = "hist:home") -> InlineKeyboardMarkup:

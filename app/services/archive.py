@@ -62,11 +62,13 @@ async def upsert_archive(
     muscle_groups: str | None = None,
     superset_pair_key: str | None = None,
     bodyweight: bool | None = None,
+    timed: bool | None = None,
     overwrite_targets: bool = False,
     overwrite_machine: bool = False,
     overwrite_muscle_groups: bool = False,
     overwrite_pair_key: bool = False,
     overwrite_bodyweight: bool = False,
+    overwrite_timed: bool = False,
 ) -> ExerciseArchive | None:
     """Upsert into shared (owner=None) or personal pool.
 
@@ -81,6 +83,9 @@ async def upsert_archive(
     machine = _norm_machine(machine_name)
     pair = _norm_pair_key(superset_pair_key)
     bw = bool(bodyweight) if bodyweight is not None else False
+    is_timed = bool(timed) if timed is not None else False
+    if is_timed:
+        bw = False
     if item is None:
         if not create_missing:
             return None
@@ -92,6 +97,7 @@ async def upsert_archive(
             muscle_groups=muscle_groups,
             superset_pair_key=pair,
             bodyweight=bw if bodyweight is not None else False,
+            timed=is_timed,
             target_sets=target_sets or 3,
             target_reps_min=target_reps_min or 8,
             target_reps_max=target_reps_max or 12,
@@ -125,6 +131,13 @@ async def upsert_archive(
         item.bodyweight = bool(bodyweight) if bodyweight is not None else False
     elif bodyweight and not item.bodyweight:
         item.bodyweight = True
+    if overwrite_timed:
+        item.timed = bool(timed) if timed is not None else False
+        if item.timed:
+            item.bodyweight = False
+    elif timed and not item.timed:
+        item.timed = True
+        item.bodyweight = False
     return item
 
 
@@ -339,12 +352,28 @@ async def resolve_bodyweight_for_name(
     session: AsyncSession, name: str
 ) -> bool:
     arch = await _any_archive_by_name(session, name)
+    if arch and getattr(arch, "timed", False):
+        return False
     if arch and arch.bodyweight:
         return True
     for ex in await list_instances_by_name(session, name):
+        if getattr(ex, "timed", False):
+            return False
         if ex.bodyweight:
             return True
     return False
+
+
+async def resolve_timed_for_name(session: AsyncSession, name: str) -> bool:
+    arch = await _any_archive_by_name(session, name)
+    if arch and getattr(arch, "timed", False):
+        return True
+    for ex in await list_instances_by_name(session, name):
+        if getattr(ex, "timed", False):
+            return True
+    from app.services.timed_migrate import is_timed_name
+
+    return is_timed_name(name)
 
 
 async def resolve_muscle_groups_for_name(
@@ -627,6 +656,7 @@ async def add_exercise_to_template(
     muscle_groups: str | None = None,
     superset_pair_key: str | None = None,
     bodyweight: bool | None = None,
+    timed: bool | None = None,
     archive_owner_id: int | None = None,
 ) -> tuple[TemplateExercise | None, str]:
     """archive_owner_id=None → shared; set → personal «Мои упражнения»."""
@@ -652,6 +682,9 @@ async def add_exercise_to_template(
     bw = bool(bodyweight) if bodyweight is not None else await resolve_bodyweight_for_name(
         session, name
     )
+    hold = bool(timed) if timed is not None else await resolve_timed_for_name(session, name)
+    if hold:
+        bw = False
     muscles = muscle_groups
     if muscles is None:
         muscles = await resolve_muscle_groups_for_name(session, name)
@@ -665,6 +698,7 @@ async def add_exercise_to_template(
         muscle_groups=muscles,
         superset_pair_key=pair,
         bodyweight=bw,
+        timed=hold,
         position=pos,
         target_sets=target_sets,
         target_reps_min=target_reps_min,
@@ -684,11 +718,13 @@ async def add_exercise_to_template(
         muscle_groups=muscles,
         superset_pair_key=pair,
         bodyweight=bw,
+        timed=hold,
         overwrite_targets=True,
         overwrite_machine=bool(machine_name is not None),
         overwrite_muscle_groups=bool(muscle_groups is not None),
         overwrite_pair_key=bool(superset_pair_key is not None),
         overwrite_bodyweight=bool(bodyweight is not None),
+        overwrite_timed=bool(timed is not None) or hold,
     )
     if machine is not None:
         await set_machine_for_exercise_name(

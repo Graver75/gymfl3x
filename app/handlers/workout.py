@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from aiogram import F, Router
+from aiogram import BaseMiddleware, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -31,6 +31,7 @@ from app.filters import PrivateChat
 from app.services.timeutil import utc_now
 from app.keyboards import (
     after_set_kb,
+    hold_timer_kb,
     as_last_confirm_kb,
     pin_weight_kb,
     difficulty_kb,
@@ -70,9 +71,14 @@ from app.services.history import (
 from app.services.metrics_log import log_exercise_note
 from app.services.progression import (
     DIFFICULTY_LABELS,
+    duration_of,
+    format_clock,
+    format_duration,
     format_logged_parts,
     format_session_exercise,
     is_bodyweight,
+    is_timed,
+    suggest_next_duration,
     suggest_next_weight,
 )
 from app.services.recap import build_personal_retrospective
@@ -112,6 +118,36 @@ logger = logging.getLogger("gymflex.workout")
 router = Router(name="workout")
 router.message.filter(PrivateChat())
 router.callback_query.filter(PrivateChat())
+
+
+class _CancelLiveTimerMiddleware(BaseMiddleware):
+    """Drop the hold/rest ticker when the athlete leaves that screen.
+
+    Rest ± buttons keep the ticker; everything else cancels it first.
+    """
+
+    async def __call__(self, handler, event, data):
+        raw = getattr(event, "data", None) or ""
+        # ± keeps the rest clock. Leaving a superset also keeps it and
+        # restarts the ticker from the same anchor inside the handler.
+        if raw == "wo:ss:off" or (
+            raw.startswith("wo:rest:") and raw.rsplit(":", 1)[-1] in {"+", "-", "noop"}
+        ):
+            return await handler(event, data)
+        chat = getattr(event, "chat", None)
+        if chat is None:
+            message = getattr(event, "message", None)
+            chat = getattr(message, "chat", None)
+        user = getattr(event, "from_user", None)
+        if chat is not None and user is not None:
+            from app.services.live_timers import cancel as cancel_live
+
+            await cancel_live(chat.id, user.id)
+        return await handler(event, data)
+
+
+router.message.middleware(_CancelLiveTimerMiddleware())
+router.callback_query.middleware(_CancelLiveTimerMiddleware())
 
 
 def _user_log_level(user: User) -> LogLevel:
@@ -302,6 +338,8 @@ def _logged_parts_from_sets(rows: list[SessionSet]) -> list[dict]:
             "reps": int(s.reps or 0),
             "rpe": s.rpe_1_10,
         }
+        if duration_of(s):
+            part["duration_sec"] = duration_of(s)
         if s.planned_kg is not None:
             part["planned_kg"] = float(s.planned_kg)
         if s.planned_reps is not None:
@@ -364,15 +402,17 @@ def _apply_part_to_row(
     exercise_id: int | None,
     exercise_name: str,
 ) -> None:
-    r = int(part["reps"])
-    w = float(part["weight"])
+    dur = duration_of(part)
+    r = 0 if dur else int(part["reps"])
+    w = 0.0 if dur else float(part["weight"])
     row.exercise_id = exercise_id
     row.exercise_name = exercise_name
     row.reps = r
     row.weight = w
+    row.duration_sec = dur
     row.sets_count = 1
     row.difficulty = difficulty
-    row.volume = max(r, 1) * w
+    row.volume = 0.0 if dur else max(r, 1) * w
     row.set_number = int(part["set_number"])
     row.drop_index = int(part["drop_index"])
     row.rpe_1_10 = part.get("rpe")
@@ -854,6 +894,143 @@ def _reps_screen_text(exercise, data: dict, *, weight_line: str | None = None) -
     )
 
 
+def _target_label(exercise) -> str:
+    sets = int(getattr(exercise, "target_sets", None) or 3)
+    lo = int(getattr(exercise, "target_reps_min", None) or 8)
+    hi = int(getattr(exercise, "target_reps_max", None) or lo)
+    if is_timed(exercise):
+        if lo == hi:
+            return f"{sets}×{lo} с"
+        return f"{sets}×{lo}–{hi} с"
+    return f"{sets}×{lo}-{hi}"
+
+
+def _timed_presets(exercise, last_sec: int | None, difficulty: Difficulty | None, sets_done: int) -> tuple[list[int], str]:
+    lo = int(getattr(exercise, "target_reps_min", None) or 30)
+    hi = int(getattr(exercise, "target_reps_max", None) or max(lo, 60))
+    values = [lo, hi, 30, 45, 60, 90]
+    hint = ""
+    if last_sec and int(last_sec) > 0:
+        nxt, note = suggest_next_duration(
+            exercise=exercise,
+            last_duration=int(last_sec),
+            difficulty=difficulty,
+            sets_count=sets_done,
+        )
+        values.extend([int(last_sec), int(nxt)])
+        hint = f"Дальше: {format_duration(nxt)} — {note}"
+    uniq: list[int] = []
+    seen: set[int] = set()
+    for raw in values:
+        sec = int(raw)
+        if sec <= 0 or sec in seen or sec > 3600:
+            continue
+        seen.add(sec)
+        uniq.append(sec)
+        if len(uniq) >= 8:
+            break
+    return uniq, hint
+
+
+def _hold_screen_text(header: str, data: dict, *, elapsed: int, hint: str, fixing: bool) -> str:
+    if fixing:
+        return (
+            f"{header}\n\nПоследний подход: {format_logged_parts(data.get('logged') or [])}\n"
+            "Новая длительность в секундах (или кнопка):"
+        )
+    lines = [
+        header,
+        "",
+        _set_prompt(data),
+        f"{ui.ICO_REST} {format_clock(elapsed)}",
+    ]
+    if hint:
+        lines.append(hint)
+    lines.append("Стоп записывает секунды. Можно нажать готовое время или написать число.")
+    return "\n".join(lines)
+
+
+async def _open_timed_hold(
+    message: Message,
+    state: FSMContext,
+    *,
+    exercise,
+    tg_user_id: int,
+    edit: bool,
+    header: str,
+    last_sec: int | None = None,
+    difficulty: Difficulty | None = None,
+    show_replace: bool = False,
+    fixing: bool = False,
+) -> None:
+    """Show the hold clock (or the manual-fix prompt) for a timed exercise."""
+    import time
+
+    from app.services.live_timers import elapsed_seconds, start_ticker
+
+    data = await state.get_data()
+    logged = list(data.get("logged") or [])
+    presets, hint = _timed_presets(
+        exercise, last_sec, difficulty, _unique_set_count(logged)
+    )
+    await state.update_data(
+        draft_weight=0.0,
+        time_fix=bool(fixing),
+        hold_started_at=None if fixing else datetime.now(timezone.utc).isoformat(),
+    )
+    await state.set_state(WorkoutSG.timed)
+    data = await state.get_data()
+    text = _hold_screen_text(header, data, elapsed=0, hint=hint, fixing=fixing)
+    kb = hold_timer_kb(
+        presets,
+        show_fix=bool(logged) and not fixing,
+        show_replace=show_replace and not fixing,
+    )
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+        sent = message
+    else:
+        sent = await message.answer(text, reply_markup=kb)
+    if fixing or sent.chat is None:
+        return
+    started = time.time()
+    box = {
+        "kind": "hold",
+        "started": started,
+        "header": header,
+        "hint": hint,
+        "presets": presets,
+        "show_fix": bool(logged),
+        "show_replace": show_replace,
+    }
+
+    async def _render():
+        fresh = await state.get_data()
+        body = _hold_screen_text(
+            box["header"],
+            fresh,
+            elapsed=elapsed_seconds(box["started"]),
+            hint=box["hint"],
+            fixing=False,
+        )
+        markup = hold_timer_kb(
+            box["presets"],
+            show_fix=box["show_fix"],
+            show_replace=box["show_replace"],
+        )
+        return body, markup
+
+    await start_ticker(
+        message.bot,
+        chat_id=sent.chat.id,
+        user_id=tg_user_id,
+        message_id=sent.message_id,
+        kind="hold",
+        box=box,
+        render=_render,
+    )
+
+
 def _ex_title(name: str, data: dict | None = None, exercise=None) -> str:
     machine = None
     if exercise is not None:
@@ -1201,6 +1378,8 @@ async def _after_set_kb(
     *,
     grip_switch_label: str | None = None,
     grip_switch_cb: str | None = None,
+    rest_label: str | None = None,
+    show_time_fix: bool = False,
 ):
     return after_set_kb(
         target_sets,
@@ -1208,7 +1387,15 @@ async def _after_set_kb(
         show_coach=await coach_button_visible(),
         grip_switch_label=grip_switch_label,
         grip_switch_cb=grip_switch_cb,
+        rest_label=rest_label,
+        show_time_fix=show_time_fix,
     )
+
+
+def _pair_hint(grip_label: str | None, grip_cb: str | None) -> str:
+    if grip_label and grip_cb:
+        return ui.superset_after_set_hint()
+    return ""
 
 
 async def _resolve_grip_switch(
@@ -1218,11 +1405,17 @@ async def _resolve_grip_switch(
 
     A→B (partner later in template): plain «→ партнёр».
     B→A (partner earlier): «→ партнёр · круг» — rest happens after the pair.
+
+    ``superset_off`` in FSM hides the partner for the rest of this workout
+    without clearing the program pair or the sets already logged.
     """
     from app.services.forearm_superset_migrate import find_superset_partner
+    from app.services.workout_ui import superset_is_off
 
     exercise = await resolve_exercise(session, data)
     if not isinstance(exercise, TemplateExercise) or not exercise.id:
+        return None, None
+    if superset_is_off(data, getattr(exercise, "superset_pair_key", None)):
         return None, None
     partner = await find_superset_partner(session, exercise)
     if not partner:
@@ -2071,7 +2264,8 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
             "target_reps_max": item.target_reps_max,
             "weight_step": item.weight_step,
             "machine_name": None,
-            "bodyweight": bool(getattr(item, "bodyweight", False)),
+            "bodyweight": bool(getattr(item, "bodyweight", False)) and not bool(getattr(item, "timed", False)),
+            "timed": bool(getattr(item, "timed", False)),
         }
         machine_name = await _resolve_machine(
             session, name=item.name, exercise=item
@@ -2117,6 +2311,21 @@ async def workout_arch_pick(callback: CallbackQuery, state: FSMContext) -> None:
         return
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        if is_timed(exercise):
+            header = (
+                f"{_ex_title(exercise_name, data)}\n{ui.label_target(_target_label(exercise))}"
+                f"{loaded['hint']}{now_line}"
+            )
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=exercise,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+            )
+            await callback.answer()
+            return
         if is_bodyweight(exercise):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -2270,6 +2479,15 @@ async def _open_template_exercise_card(
         await callback.answer(toast or f"Продолжаем с подхода {next_set}")
         return
 
+    extra = now_line
+    pr_line = format_pr_line(pr)
+    if pr_line:
+        extra += f"\n{ui.label_pr(pr_line)}"
+    if note:
+        extra += f"\n{ui.ICO_NOTE} Заметка: {note}"
+    if plan_html:
+        extra += f"\n\n{plan_html}"
+
     async with SessionLocal() as session:
         exercise = await session.get(TemplateExercise, exercise_id)
         user = await get_or_create_user(
@@ -2277,6 +2495,25 @@ async def _open_template_exercise_card(
         )
         ex_state = await _get_state(session, user.id, exercise_id)
         last_reps = ex_state.last_reps if ex_state else None
+        last_diff = ex_state.last_difficulty if ex_state else None
+        if is_timed(exercise):
+            header = (
+                f"{_ex_title(exercise.name, data, exercise)}\n"
+                f"{ui.label_target(_target_label(exercise))}{loaded['hint']}{extra}"
+            )
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=exercise,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+                last_sec=last_reps,
+                difficulty=last_diff,
+                show_replace=show_repl,
+            )
+            await callback.answer(toast)
+            return
         if is_bodyweight(exercise):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -2291,14 +2528,6 @@ async def _open_template_exercise_card(
                 exercise, ex_state, data, show_replace=show_repl
             )
 
-    extra = now_line
-    pr_line = format_pr_line(pr)
-    if pr_line:
-        extra += f"\n{ui.label_pr(pr_line)}"
-    if note:
-        extra += f"\n{ui.ICO_NOTE} Заметка: {note}"
-    if plan_html:
-        extra += f"\n\n{plan_html}"
     if is_bodyweight(exercise):
         await callback.message.edit_text(
             f"{_ex_title(exercise.name, data, exercise)}\n{ui.label_target(target)}"
@@ -2778,7 +3007,8 @@ async def _apply_replacement(
             "target_reps_max": item.target_reps_max,
             "weight_step": item.weight_step,
             "machine_name": None,
-            "bodyweight": bool(getattr(item, "bodyweight", False)),
+            "bodyweight": bool(getattr(item, "bodyweight", False)) and not bool(getattr(item, "timed", False)),
+            "timed": bool(getattr(item, "timed", False)),
         }
         machine_name = await _resolve_machine(
             session, name=item.name, exercise=item
@@ -2839,6 +3069,21 @@ async def _apply_replacement(
     data = await state.get_data()
     async with SessionLocal() as session:
         exercise = await resolve_exercise(session, data)
+        if is_timed(exercise):
+            header = (
+                f"{_ex_title(exercise_name, data)}\n{ui.label_target(_target_label(exercise))}"
+                f"{loaded['hint']}"
+            )
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=exercise,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+            )
+            await callback.answer(ok_msg)
+            return
         if is_bodyweight(exercise):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -3201,7 +3446,8 @@ async def replace_new(callback: CallbackQuery, state: FSMContext) -> None:
                     "name": "?",
                     "machine_name": None,
                     "muscle_groups": parse_muscle_groups(source.muscle_groups),
-                    "bodyweight": bool(source.bodyweight),
+                    "bodyweight": bool(source.bodyweight) and not bool(getattr(source, "timed", False)),
+                    "timed": bool(getattr(source, "timed", False)),
                     "target_sets": source.target_sets,
                     "target_reps_min": source.target_reps_min,
                     "target_reps_max": source.target_reps_max,
@@ -3610,6 +3856,11 @@ def _live_set_rows(parts: list[dict]) -> list[dict]:
             row["prpe"] = p.get("planned_rpe")
         if p.get("plan_source"):
             row["psrc"] = p.get("plan_source")
+        if duration_of(p):
+            row["sec"] = duration_of(p)
+            row["kg"] = 0
+            row["reps"] = 0
+            row["timed"] = True
         rows.append(row)
     return rows
 
@@ -3725,7 +3976,10 @@ async def workout_live_coach(callback: CallbackQuery, state: FSMContext) -> None
         live["machine_name"] = machine_name
     if pair_key:
         live["superset_pair_key"] = pair_key
-    if is_bodyweight(exercise):
+    if is_timed(exercise):
+        live["timed"] = True
+        live["draft_weight"] = 0
+    elif is_bodyweight(exercise):
         live["bodyweight"] = True
         # Keep draft at 0 so AI / FSM stay in reps-only mode
         live["draft_weight"] = 0
@@ -4046,6 +4300,7 @@ async def _append_reps_and_continue(
     edit: bool = False,
     from_user_id: int | None = None,
     from_user_name: str = "Athlete",
+    duration_sec: int | None = None,
 ) -> None:
     data = await state.get_data()
     logged = list(data.get("logged") or [])
@@ -4053,13 +4308,23 @@ async def _append_reps_and_continue(
     drop_index = int(data.get("drop_index") or 0)
     from app.services.week_plan import planned_target_from_fsm
 
-    part: dict = {
-        "set_number": set_number,
-        "drop_index": drop_index,
-        "weight": float(data.get("draft_weight") if data.get("draft_weight") is not None else 20.0),
-        "reps": reps,
-        "rpe": None,
-    }
+    if duration_sec is not None and int(duration_sec) > 0:
+        part: dict = {
+            "set_number": set_number,
+            "drop_index": drop_index,
+            "weight": 0.0,
+            "reps": 0,
+            "duration_sec": int(duration_sec),
+            "rpe": None,
+        }
+    else:
+        part = {
+            "set_number": set_number,
+            "drop_index": drop_index,
+            "weight": float(data.get("draft_weight") if data.get("draft_weight") is not None else 20.0),
+            "reps": reps,
+            "rpe": None,
+        }
     planned = planned_target_from_fsm(
         data, set_number=set_number, drop_index=drop_index
     )
@@ -4074,6 +4339,9 @@ async def _append_reps_and_continue(
     # Consume one-shot live tip after it was stamped onto this set
     if planned and planned.get("plan_source") == "live":
         updates["live_suggest"] = None
+    if duration_sec is not None and int(duration_sec) > 0:
+        updates["draft_reps"] = int(duration_sec)
+        updates["draft_weight"] = 0.0
     await state.update_data(**updates)
 
     log_level = LogLevel.minimal
@@ -4095,10 +4363,25 @@ async def _append_reps_and_continue(
             await target.answer(text, reply_markup=rpe_kb())
         return
 
-    await _show_after_set(target, state, edit=edit)
+    await _show_after_set(
+        target,
+        state,
+        edit=edit,
+        with_rest=from_user_id is not None,
+        tg_user_id=from_user_id,
+    )
 
 
-async def _show_after_set(target: Message, state: FSMContext, *, edit: bool = False) -> None:
+async def _show_after_set(
+    target: Message,
+    state: FSMContext,
+    *,
+    edit: bool = False,
+    with_rest: bool = False,
+    tg_user_id: int | None = None,
+    rest_started_at: float | None = None,
+    rest_total_override: int | None = None,
+) -> None:
     data = await state.get_data()
     logged = data.get("logged") or []
     await state.set_state(WorkoutSG.after_set)
@@ -4112,24 +4395,152 @@ async def _show_after_set(target: Message, state: FSMContext, *, edit: bool = Fa
         target_sets = exercise.target_sets if exercise else 3
         name = exercise.name if exercise else "Упражнение"
         grip_label, grip_cb = await _resolve_grip_switch(session, data)
+        timed = is_timed(exercise)
 
-    pair_hint = ""
-    if grip_label and grip_cb:
-        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
-    text = (
+    pair_hint = _pair_hint(grip_label, grip_cb)
+    base = (
         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
-        f"{rest_line(data)}{pair_hint}\n\nЧто дальше?"
+        f"{pair_hint}"
     )
+    from app.services.live_timers import DEFAULT_REST_SEC, remaining_seconds
+
+    if rest_total_override is not None:
+        rest_total = int(rest_total_override)
+    else:
+        rest_total = int(data.get("rest_seconds") or 0)
+        if with_rest and tg_user_id and rest_total <= 0 and data.get("rest_seconds") is None:
+            rest_total = DEFAULT_REST_SEC
+    show_rest = bool(with_rest and tg_user_id and rest_total > 0)
+    shown = rest_total
+    if show_rest and rest_started_at is not None:
+        shown = remaining_seconds(rest_started_at, rest_total)
+        if shown <= 0:
+            show_rest = False
+    if show_rest:
+        text = (
+            f"{base}\n\n"
+            f"{ui.ICO_REST} Отдых {format_clock(shown)} из {format_duration(rest_total)}\n"
+            "Можно пропустить или сразу идти дальше."
+        )
+    else:
+        text = f"{base}\n\nЧто дальше?"
     kb = await _after_set_kb(
         target_sets,
         _unique_set_count(logged),
         grip_switch_label=grip_label,
         grip_switch_cb=grip_cb,
+        rest_label=format_clock(shown) if show_rest else None,
+        show_time_fix=timed,
     )
     if edit:
         await target.edit_text(text, reply_markup=kb)
+        sent = target
     else:
-        await target.answer(text, reply_markup=kb)
+        sent = await target.answer(text, reply_markup=kb)
+    if show_rest and sent.chat is not None:
+        await state.update_data(rest_seconds=rest_total)
+        await _start_rest_ticker(
+            sent,
+            state,
+            tg_user_id=int(tg_user_id),
+            base=base,
+            rest_total=rest_total,
+            target_sets=target_sets,
+            done_sets=_unique_set_count(logged),
+            grip_label=grip_label,
+            grip_cb=grip_cb,
+            show_time_fix=timed,
+            started_at=rest_started_at,
+        )
+
+
+async def _start_rest_ticker(
+    message: Message,
+    state: FSMContext,
+    *,
+    tg_user_id: int,
+    base: str,
+    rest_total: int,
+    target_sets: int,
+    done_sets: int,
+    grip_label: str | None,
+    grip_cb: str | None,
+    show_time_fix: bool,
+    started_at: float | None = None,
+) -> None:
+    import time
+
+    from app.services.live_timers import remaining_seconds, start_ticker
+
+    started = time.time() if started_at is None else float(started_at)
+    box = {"kind": "rest", "started": started, "total": int(rest_total)}
+
+    async def _markup(remain: int):
+        return await _after_set_kb(
+            target_sets,
+            done_sets,
+            grip_switch_label=grip_label,
+            grip_switch_cb=grip_cb,
+            rest_label=format_clock(remain),
+            show_time_fix=show_time_fix,
+        )
+
+    def _text(remain: int) -> str:
+        total = int(box["total"])
+        return (
+            f"{base}\n\n"
+            f"{ui.ICO_REST} Отдых {format_clock(remain)} из {format_duration(total)}\n"
+            "Можно пропустить или сразу идти дальше."
+        )
+
+    async def _render():
+        remain = remaining_seconds(box["started"], int(box["total"]))
+        return _text(remain), await _markup(remain)
+
+    async def _on_done():
+        done_kb = await _after_set_kb(
+            target_sets,
+            done_sets,
+            grip_switch_label=grip_label,
+            grip_switch_cb=grip_cb,
+            show_time_fix=show_time_fix,
+        )
+        done_text = f"{base}\n\n{ui.ICO_REST} Отдых закончился\n\nЧто дальше?"
+        try:
+            await message.bot.edit_message_text(
+                done_text,
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                reply_markup=done_kb,
+            )
+        except Exception:
+            logger.info("rest timer final edit skipped", exc_info=True)
+        if int(box["total"]) > 0:
+            try:
+                await message.bot.send_message(
+                    message.chat.id,
+                    f"{ui.ICO_REST} Отдых закончился — можно следующий подход",
+                )
+            except Exception:
+                logger.info("rest timer notify skipped", exc_info=True)
+
+    def _stop() -> bool:
+        total = int(box["total"])
+        if total <= 0:
+            return False
+        return remaining_seconds(box["started"], total) <= 0
+
+    await start_ticker(
+        message.bot,
+        chat_id=message.chat.id,
+        user_id=tg_user_id,
+        message_id=message.message_id,
+        kind="rest",
+        box=box,
+        render=_render,
+        stop_when=_stop,
+        on_done=_on_done,
+    )
 
 
 @router.callback_query(WorkoutSG.set_rpe, F.data.startswith("wo:rpe:"))
@@ -4145,8 +4556,248 @@ async def pick_set_rpe(callback: CallbackQuery, state: FSMContext) -> None:
         else:
             logged[-1]["rpe"] = int(raw)
         await state.update_data(logged=logged)
-    await _show_after_set(callback.message, state, edit=True)
+    await _show_after_set(
+        callback.message,
+        state,
+        edit=True,
+        with_rest=callback.from_user is not None,
+        tg_user_id=callback.from_user.id if callback.from_user else None,
+    )
     await callback.answer()
+
+
+def _hold_elapsed(data: dict) -> int:
+    raw = data.get("hold_started_at")
+    if not raw:
+        return 1
+    try:
+        started = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return 1
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return min(3600, max(1, int((datetime.now(timezone.utc) - started).total_seconds())))
+
+
+async def _replace_last_duration(
+    target: Message,
+    state: FSMContext,
+    seconds: int,
+    *,
+    edit: bool,
+) -> None:
+    data = await state.get_data()
+    logged = list(data.get("logged") or [])
+    if not logged:
+        await target.answer("Пока нечего править")
+        return
+    logged[-1]["duration_sec"] = int(seconds)
+    logged[-1]["reps"] = 0
+    logged[-1]["weight"] = 0.0
+    await state.update_data(logged=logged, time_fix=False, draft_weight=0.0, draft_reps=int(seconds))
+    await _show_after_set(target, state, edit=edit, with_rest=False)
+
+
+@router.callback_query(WorkoutSG.timed, F.data == "wo:thold:stop")
+async def hold_stop(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    if data.get("time_fix"):
+        await callback.answer("Напиши секунды или выбери кнопку", show_alert=True)
+        return
+    await _append_reps_and_continue(
+        callback.message,
+        state,
+        0,
+        edit=True,
+        from_user_id=callback.from_user.id,
+        from_user_name=callback.from_user.full_name or "Athlete",
+        duration_sec=_hold_elapsed(data),
+    )
+    await callback.answer("Записал")
+
+
+@router.callback_query(WorkoutSG.timed, F.data == "wo:thold:manual")
+async def hold_manual(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer("Напиши секунды в чат, например 45 или 90", show_alert=True)
+
+
+@router.callback_query(F.data == "wo:thold:fix")
+async def hold_fix(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    if not data.get("logged"):
+        await callback.answer("Пока нечего править", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+    if exercise is None:
+        await callback.answer("Упражнение потеряно", show_alert=True)
+        return
+    header = _ex_title(exercise.name, data, exercise)
+    await _open_timed_hold(
+        callback.message,
+        state,
+        exercise=exercise,
+        tg_user_id=callback.from_user.id,
+        edit=True,
+        header=header,
+        fixing=True,
+    )
+    await callback.answer()
+
+
+@router.callback_query(WorkoutSG.timed, F.data.startswith("wo:tsec:"))
+async def hold_preset(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.message is None or callback.from_user is None:
+        return
+    try:
+        seconds = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("Не понял секунды", show_alert=True)
+        return
+    if seconds <= 0 or seconds > 3600:
+        await callback.answer("От 1 до 3600 секунд", show_alert=True)
+        return
+    data = await state.get_data()
+    if data.get("time_fix"):
+        await _replace_last_duration(callback.message, state, seconds, edit=True)
+    else:
+        await _append_reps_and_continue(
+            callback.message,
+            state,
+            0,
+            edit=True,
+            from_user_id=callback.from_user.id,
+            from_user_name=callback.from_user.full_name or "Athlete",
+            duration_sec=seconds,
+        )
+    await callback.answer()
+
+
+@router.message(WorkoutSG.timed)
+async def typed_hold_seconds(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    try:
+        seconds = int((message.text or "").strip())
+        if seconds <= 0 or seconds > 3600:
+            raise ValueError
+    except ValueError:
+        await message.answer("Целое число секунд, например 45 или 90.")
+        return
+    data = await state.get_data()
+    if data.get("time_fix"):
+        await _replace_last_duration(message, state, seconds, edit=False)
+        return
+    await _append_reps_and_continue(
+        message,
+        state,
+        0,
+        edit=False,
+        from_user_id=message.from_user.id,
+        from_user_name=message.from_user.full_name or "Athlete",
+        duration_sec=seconds,
+    )
+
+
+@router.callback_query(WorkoutSG.after_set, F.data.startswith("wo:rest:"))
+async def rest_controls(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.message is None or callback.from_user is None:
+        return
+    action = callback.data.rsplit(":", 1)[-1]
+    if action == "noop":
+        await callback.answer()
+        return
+    if action == "skip":
+        await _show_after_set(callback.message, state, edit=True, with_rest=False)
+        await callback.answer("Отдых пропущен")
+        return
+    if action == "ready":
+        # Inside a superset the rest timer's «готов» still moves to the partner.
+        # Another set of this exercise is wo:more; leaving the pair clears that.
+        data = await state.get_data()
+        async with SessionLocal() as session:
+            _label, grip_cb = await _resolve_grip_switch(session, data)
+        if grip_cb:
+            partner_id = int(grip_cb.rsplit(":", 1)[-1])
+            await _flush_logged_and_open_partner(callback, state, partner_id)
+            return
+        await next_set(callback, state)
+        return
+    if action not in {"+", "-"}:
+        await callback.answer()
+        return
+    import time
+
+    from app.services.live_timers import (
+        REST_STEP_SEC,
+        clamp_rest,
+        live_box,
+        remaining_seconds,
+    )
+
+    chat_id = callback.message.chat.id
+    user_id = callback.from_user.id
+    box = live_box(chat_id, user_id)
+    data = await state.get_data()
+    total = int((box or {}).get("total") or data.get("rest_seconds") or 90)
+    started = float((box or {}).get("started") or time.time())
+    delta = REST_STEP_SEC if action == "+" else -REST_STEP_SEC
+    new_total = clamp_rest(total + delta)
+    elapsed = int(time.time() - started)
+    if new_total < elapsed:
+        new_total = elapsed
+    if box is not None:
+        box["total"] = new_total
+        box["started"] = started
+    await state.update_data(rest_seconds=new_total)
+    remain = remaining_seconds(started, new_total)
+    if new_total <= 0 or remain <= 0:
+        from app.services.live_timers import cancel as cancel_live
+
+        await cancel_live(chat_id, user_id)
+        await state.update_data(rest_seconds=0)
+        await _show_after_set(callback.message, state, edit=True, with_rest=False)
+        if new_total > 0:
+            try:
+                await callback.message.answer(
+                    f"{ui.ICO_REST} Отдых закончился — можно следующий подход"
+                )
+            except Exception:
+                logger.info("rest notify skipped", exc_info=True)
+        await callback.answer("Отдых закончился" if new_total else "Без таймера")
+        return
+    # Refresh the visible clock immediately; the ticker keeps editing afterwards.
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+        grip_label, grip_cb = await _resolve_grip_switch(session, data)
+        timed = is_timed(exercise)
+        target_sets = exercise.target_sets if exercise else 3
+        name = exercise.name if exercise else "Упражнение"
+    logged = data.get("logged") or []
+    pair_hint = _pair_hint(grip_label, grip_cb)
+    base = f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{pair_hint}"
+    text = (
+        f"{base}\n\n"
+        f"{ui.ICO_REST} Отдых {format_clock(remain)} из {format_duration(new_total)}\n"
+        "Можно пропустить или сразу идти дальше."
+    )
+    kb = await _after_set_kb(
+        target_sets,
+        _unique_set_count(logged),
+        grip_switch_label=grip_label,
+        grip_switch_cb=grip_cb,
+        rest_label=format_clock(remain),
+        show_time_fix=timed,
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        logger.info("rest adjust edit skipped", exc_info=True)
+    await callback.answer(format_clock(remain))
 
 
 @router.callback_query(WorkoutSG.after_set, F.data.startswith("wo:grip:"))
@@ -4158,19 +4809,56 @@ async def switch_superset_grip(callback: CallbackQuery, state: FSMContext) -> No
     await _flush_logged_and_open_partner(callback, state, partner_id)
 
 
+@router.callback_query(WorkoutSG.after_set, F.data == "wo:ss:off")
+async def leave_superset(callback: CallbackQuery, state: FSMContext) -> None:
+    """Drop the pair for this workout. Sets, summary rows and the rest clock stay."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+    from app.services.forearm_superset_migrate import norm_pair_key
+    from app.services.workout_ui import remember_superset_exit
+
+    pair_key = getattr(exercise, "superset_pair_key", None) if exercise else None
+    if not norm_pair_key(pair_key):
+        await callback.answer("Это упражнение не в суперсете", show_alert=True)
+        return
+    logged = list(data.get("logged") or [])
+    off = remember_superset_exit(data.get("superset_off"), pair_key)
+    await state.update_data(superset_off=off, logged=logged)
+
+    from app.services.live_timers import cancel as cancel_live
+    from app.services.live_timers import live_box, rest_clock_anchor
+
+    anchor = rest_clock_anchor(
+        live_box(callback.message.chat.id, callback.from_user.id)
+    )
+    # Stop the old ticker before redrawing. Its closure still has the partner
+    # button and would paint it back over the normal keyboard.
+    await cancel_live(callback.message.chat.id, callback.from_user.id)
+    if anchor:
+        started, total = anchor
+        await _show_after_set(
+            callback.message,
+            state,
+            edit=True,
+            with_rest=True,
+            tg_user_id=callback.from_user.id,
+            rest_started_at=started,
+            rest_total_override=total,
+        )
+    else:
+        await _show_after_set(callback.message, state, edit=True, with_rest=False)
+    await callback.answer("Дальше обычный режим. Записанные подходы на месте.")
+
+
 @router.callback_query(WorkoutSG.after_set, F.data == "wo:more")
 async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
         return
     data = await state.get_data()
-    # Old keyboards may still show «Ещё подход» on a pair — redirect to partner
-    async with SessionLocal() as session:
-        _label, grip_cb = await _resolve_grip_switch(session, data)
-    if grip_cb:
-        partner_id = int(grip_cb.rsplit(":", 1)[-1])
-        await _flush_logged_and_open_partner(callback, state, partner_id)
-        return
-
+    # Same exercise, including inside a superset. The partner is wo:grip only.
     logged = data.get("logged") or []
     max_logged = max((int(p["set_number"]) for p in logged), default=0)
     cur = int(data.get("current_set") or 0)
@@ -4233,6 +4921,22 @@ async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
         if data.get("exercise_id"):
             ex_state = await _get_state(session, user.id, data["exercise_id"])
         last_reps = ex_state.last_reps if ex_state else None
+        last_diff = ex_state.last_difficulty if ex_state else None
+        if is_timed(exercise):
+            plan_bit = f"\n\n{plan_html}" if plan_html else ""
+            header = f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{plan_bit}"
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=exercise,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+                last_sec=duration_of(last_main) or last_reps,
+                difficulty=last_diff,
+            )
+            await callback.answer()
+            return
         if is_bodyweight(exercise):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -4304,8 +5008,9 @@ async def _flush_logged_and_open_partner(
 
         mains = [p for p in logged if int(p["drop_index"]) == 0]
         work = mains[-1] if mains else logged[-1]
-        weight = float(work["weight"])
-        reps = int(work["reps"])
+        hold = duration_of(work)
+        weight = 0.0 if hold or is_timed(exercise) else float(work["weight"])
+        reps = int(hold or 0) if hold or is_timed(exercise) else int(work["reps"])
         sets_count = _unique_set_count(logged)
         if ex_id:
             db_set_rows = await _load_exercise_set_rows(
@@ -4319,17 +5024,27 @@ async def _flush_logged_and_open_partner(
             if ex_state is None:
                 ex_state = UserExerciseState(user_id=user.id, exercise_id=ex_id)
                 session.add(ex_state)
-            suggested, _note = suggest_next_weight(
-                phase=user.phase,
-                exercise=exercise,
-                weight=weight,
-                reps=reps,
-                sets_count=sets_count,
-                difficulty=difficulty,
-                state=ex_state,
-            )
-            ex_state.working_weight = weight
-            ex_state.suggested_weight = suggested
+            if hold or is_timed(exercise):
+                _nxt, _note = suggest_next_duration(
+                    exercise=exercise,
+                    last_duration=reps or None,
+                    difficulty=difficulty,
+                    sets_count=sets_count,
+                )
+                ex_state.working_weight = 0
+                ex_state.suggested_weight = None
+            else:
+                suggested, _note = suggest_next_weight(
+                    phase=user.phase,
+                    exercise=exercise,
+                    weight=weight,
+                    reps=reps,
+                    sets_count=sets_count,
+                    difficulty=difficulty,
+                    state=ex_state,
+                )
+                ex_state.working_weight = weight
+                ex_state.suggested_weight = suggested
             ex_state.last_reps = reps if reps > 0 else None
             ex_state.last_sets = sets_count
             ex_state.last_difficulty = difficulty
@@ -4438,6 +5153,25 @@ async def _flush_logged_and_open_partner(
         )
         ex_state_p = await _get_state(session, user.id, partner_id)
         last_reps = ex_state_p.last_reps if ex_state_p else None
+        last_diff = ex_state_p.last_difficulty if ex_state_p else None
+        if is_timed(partner):
+            flush_note = f"{ui.ICO_DONE} {ui.b(from_name)}: {format_logged_parts(logged)}"
+            header = (
+                f"{flush_note}\n\n{_ex_title(partner_name, data)}\n"
+                f"{ui.label_target(_target_label(partner))}{loaded.get('hint') or ''}{now_line}"
+            )
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=partner,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+                last_sec=last_reps,
+                difficulty=last_diff,
+            )
+            await callback.answer("Следующий хват")
+            return
         if is_bodyweight(partner):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -4543,6 +5277,19 @@ async def drop_set(callback: CallbackQuery, state: FSMContext) -> None:
         if data.get("exercise_id"):
             ex_state = await _get_state(session, user.id, data["exercise_id"])
         last_reps = ex_state.last_reps if ex_state else None
+        if is_timed(exercise):
+            header = f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
+            await _open_timed_hold(
+                callback.message,
+                state,
+                exercise=exercise,
+                tg_user_id=callback.from_user.id,
+                edit=True,
+                header=header,
+                last_sec=duration_of(last) or last_reps,
+            )
+            await callback.answer()
+            return
         if is_bodyweight(exercise):
             await state.update_data(draft_weight=0.0)
             await state.set_state(WorkoutSG.reps)
@@ -4614,6 +5361,19 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
                 ex_state = await _get_state(session, user.id, data["exercise_id"])
             last_reps = ex_state.last_reps if ex_state else None
             data = await state.get_data()
+            if is_timed(exercise):
+                header = _ex_title(exercise.name, data, exercise)
+                await _open_timed_hold(
+                    callback.message,
+                    state,
+                    exercise=exercise,
+                    tg_user_id=callback.from_user.id,
+                    edit=True,
+                    header=header,
+                    last_sec=last_reps,
+                )
+                await callback.answer("Подход отменён")
+                return
             if is_bodyweight(exercise):
                 await state.update_data(draft_weight=0.0)
                 await state.set_state(WorkoutSG.reps)
@@ -4643,9 +5403,7 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
         name = exercise.name if exercise else "Упражнение"
         grip_label, grip_cb = await _resolve_grip_switch(session, data)
     data = await state.get_data()
-    pair_hint = ""
-    if grip_label and grip_cb:
-        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+    pair_hint = _pair_hint(grip_label, grip_cb)
     await callback.message.edit_text(
         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
         f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
@@ -4689,8 +5447,9 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
 
     mains = [p for p in logged if int(p["drop_index"]) == 0]
     work = mains[-1] if mains else logged[-1]
-    weight = float(work["weight"])
-    reps = int(work["reps"])
+    hold = duration_of(work)
+    weight = 0.0 if hold else float(work["weight"])
+    reps = int(hold or 0) if hold else int(work["reps"])
     sets_count = _unique_set_count(logged)
 
     async with SessionLocal() as session:
@@ -4743,21 +5502,34 @@ async def pick_difficulty(callback: CallbackQuery, state: FSMContext) -> None:
             if ex_state is None:
                 ex_state = UserExerciseState(user_id=user.id, exercise_id=ex_id)
                 session.add(ex_state)
-            suggested, note = suggest_next_weight(
-                phase=user.phase,
-                exercise=exercise,
-                weight=weight,
-                reps=reps,
-                sets_count=sets_count,
-                difficulty=difficulty,
-                state=ex_state,
-            )
+            if hold or is_timed(exercise):
+                _nxt, note = suggest_next_duration(
+                    exercise=exercise,
+                    last_duration=reps or None,
+                    difficulty=difficulty,
+                    sets_count=sets_count,
+                )
+                suggested = 0.0
+            else:
+                suggested, note = suggest_next_weight(
+                    phase=user.phase,
+                    exercise=exercise,
+                    weight=weight,
+                    reps=reps,
+                    sets_count=sets_count,
+                    difficulty=difficulty,
+                    state=ex_state,
+                )
             if difficulty in (Difficulty.hard, Difficulty.failure):
                 ex_state.hard_streak = (ex_state.hard_streak or 0) + 1
             else:
                 ex_state.hard_streak = 0
-            ex_state.working_weight = weight
-            ex_state.suggested_weight = suggested
+            if hold or is_timed(exercise):
+                ex_state.working_weight = 0
+                ex_state.suggested_weight = None
+            else:
+                ex_state.working_weight = weight
+                ex_state.suggested_weight = suggested
             ex_state.last_reps = reps if reps > 0 else None
             ex_state.last_sets = sets_count
             ex_state.last_difficulty = difficulty
@@ -4896,6 +5668,16 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
             f"Лог: {format_logged_parts(logged)}\nКак в целом прошло упражнение?",
             reply_markup=difficulty_kb(),
         )
+    elif current == WorkoutSG.timed.state:
+        async with SessionLocal() as session:
+            exercise = await resolve_exercise(session, data)
+        logged = data.get("logged") or []
+        if logged:
+            await _show_after_set(callback.message, state, edit=True)
+            await callback.answer()
+            return
+        current = WorkoutSG.weight.state
+        data = await state.get_data()
     elif current == WorkoutSG.set_rpe.state:
         logged = list(data.get("logged") or [])
         if logged:
@@ -4935,9 +5717,7 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                     target_sets = exercise.target_sets if exercise else 3
                     name = exercise.name if exercise else "Упражнение"
                     grip_label, grip_cb = await _resolve_grip_switch(session, data)
-                    pair_hint = ""
-                    if grip_label and grip_cb:
-                        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+                    pair_hint = _pair_hint(grip_label, grip_cb)
                     await callback.message.edit_text(
                         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
                         f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
@@ -4977,9 +5757,7 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                 target_sets = exercise.target_sets if exercise else 3
                 name = exercise.name if exercise else "Упражнение"
                 grip_label, grip_cb = await _resolve_grip_switch(session, data)
-            pair_hint = ""
-            if grip_label and grip_cb:
-                pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+            pair_hint = _pair_hint(grip_label, grip_cb)
             await callback.message.edit_text(
                 f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
                 f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
