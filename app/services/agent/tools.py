@@ -172,7 +172,8 @@ async def _search_exercises(ctx: AgentContext, args: dict[str, Any]) -> dict[str
                 "name": r.name,
                 "machine_name": r.machine_name,
                 "muscle_groups": r.muscle_groups,
-                "bodyweight": bool(r.bodyweight),
+                "bodyweight": bool(r.bodyweight) and not bool(getattr(r, "timed", False)),
+                "timed": bool(getattr(r, "timed", False)),
                 "target_sets": r.target_sets,
                 "target_reps_min": r.target_reps_min,
                 "target_reps_max": r.target_reps_max,
@@ -212,6 +213,7 @@ async def _get_exercise_history(ctx: AgentContext, args: dict[str, Any]) -> dict
             {
                 "kg": s.weight,
                 "reps": s.reps,
+                "sec": getattr(s, "duration_sec", None),
                 "set": s.set_number,
                 "session_id": s.session_id,
             }
@@ -1119,6 +1121,87 @@ async def _close_session(ctx: AgentContext, args: dict[str, Any]) -> dict[str, A
     )
 
 
+async def _list_program_drafts(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Open named variants. Does not include the live program or the edit scratchpad."""
+    from app.services.program_drafts import list_program_drafts, source_label
+
+    crew_id = ctx.resolve_crew_id(args.get("crew_id"))
+    if crew_id is None:
+        return _err("Нет программы.")
+    if not await ctx.can_access_crew(crew_id):
+        return _err("Нет доступа к этой программе.")
+    rows = await list_program_drafts(ctx.session, crew_id)
+    return _ok(
+        crew_id=crew_id,
+        drafts=[
+            {
+                "id": int(row.id),
+                "name": row.name,
+                "source": source_label(row.source),
+                "author": (
+                    row.author.display_name
+                    if row.author is not None
+                    else None
+                ),
+            }
+            for row in rows
+        ],
+    )
+
+
+async def _save_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Save a full suggested program as a named variant. Live program stays."""
+    from app.services.agent.drafts import draft_dict
+    from app.services.program_drafts import (
+        create_program_draft,
+        detach_live_ids,
+        normalize_coach_program,
+    )
+    from app.services.program_proposal import compact_program
+
+    crew_id = ctx.resolve_crew_id(args.get("crew_id"))
+    if crew_id is None:
+        return _err("Нет программы, к которой привязать вариант.")
+    if not await ctx.can_access_crew(crew_id):
+        return _err("Нет доступа к этой программе.")
+    name = str(args.get("name") or "").strip()
+    if len(name) < 2:
+        return _err("Нужно название варианта (name).")
+    if bool(args.get("from_open_draft")):
+        if ctx.draft is None:
+            return _err("Нет открытого черновика правок. Передай program или сначала open_draft.")
+        data = draft_dict(ctx.draft)
+        if ctx.draft.crew_id != crew_id:
+            data = detach_live_ids(data)
+    else:
+        payload = args.get("program") if isinstance(args.get("program"), dict) else args
+        try:
+            data = normalize_coach_program(payload)
+        except ValueError as exc:
+            return _err(str(exc))
+    if not (data.get("templates") or []):
+        return _err("В варианте нет дней.")
+    row = await create_program_draft(
+        ctx.session,
+        crew_id=crew_id,
+        author_user_id=int(ctx.user.id),
+        name=name,
+        source="coach",
+        data=data,
+    )
+    ctx.log(f"save_program_draft#{row.id} {name}")
+    return _ok(
+        program_draft_id=int(row.id),
+        name=row.name,
+        crew_id=crew_id,
+        program=compact_program(data),
+        note=(
+            "Вариант сохранён. Живая программа не изменилась. "
+            "В тусовке выбор между вариантами — /drafts."
+        ),
+    )
+
+
 # ── registry ──────────────────────────────────────────────────────────────
 
 _TOOLS: list[Tool] = [
@@ -1650,7 +1733,10 @@ _TOOLS: list[Tool] = [
     ),
     Tool(
         name="log_set",
-        description="Записать подход в активную сессию: name, kg, reps.",
+        description=(
+            "Записать подход в активную сессию: name, kg, reps. "
+            "Для упражнения на время (планка) передай seconds — длительность в секундах, kg не нужен."
+        ),
         params_schema={
             "type": "object",
             "properties": {
@@ -1658,10 +1744,48 @@ _TOOLS: list[Tool] = [
                 "kg": {"type": "number"},
                 "weight": {"type": "number"},
                 "reps": {"type": "integer"},
+                "seconds": {"type": "integer", "description": "Секунды удержания для упражнения на время"},
             },
             "required": ["name", "reps"],
         },
         handler=None,
+        mutates=True,
+    ),
+    Tool(
+        name="list_program_drafts",
+        description=(
+            "Открытые именованные варианты программы (черновики на выбор). "
+            "Это не open_draft и не живая программа."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "crew_id": {"type": "integer"},
+            },
+        },
+        handler=_list_program_drafts,
+    ),
+    Tool(
+        name="save_program_draft",
+        description=(
+            "Сохранить полный вариант программы как именованный черновик. "
+            "Живая программа НЕ меняется. Вызывай, когда просят вариант, "
+            "альтернативу или черновик на выбор, а не немедленную правку. "
+            "program: {templates:[{name, exercises:[{name, sets, reps_min, reps_max, "
+            "weight_step}]}], schedule:{Пн: имя дня}}. "
+            "from_open_draft=true — снять текущий open_draft как вариант."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "crew_id": {"type": "integer"},
+                "from_open_draft": {"type": "boolean"},
+                "program": {"type": "object"},
+            },
+            "required": ["name"],
+        },
+        handler=_save_program_draft,
         mutates=True,
     ),
 ]
@@ -1695,6 +1819,8 @@ TOOL_PROGRESS_RU: dict[str, str] = {
     "get_session": "открываю сессию",
     "close_session": "закрываю сессию",
     "get_vote_status": "смотрю голосование",
+    "list_program_drafts": "смотрю варианты программы",
+    "save_program_draft": "сохраняю вариант программы",
     "get_progress_summary": "смотрю прогресс",
     "get_crew_attendance": "смотрю посещаемость тусовки",
     "report_bug": "пишу баг-репорт",
@@ -1736,6 +1862,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "get_vote_status",
         "get_progress_summary",
         "get_crew_attendance",
+        "list_program_drafts",
     }
 )
 
@@ -1771,33 +1898,60 @@ def _filtered_tools(allowed: set[str] | frozenset[str] | None) -> list[Tool]:
 def openai_tools_schema(
     allowed: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    return [
+    from app.services.agent.self_feedback import (
+        parameters_with_feedback,
+        report_friction_schema,
+    )
+
+    tools = [
         {
             "type": "function",
             "function": {
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.params_schema,
+                "parameters": parameters_with_feedback(t.params_schema),
             },
         }
         for t in _filtered_tools(allowed)
     ]
+    friction = report_friction_schema()
+    if friction is not None:
+        tools.append(friction)
+    return tools
 
 
 def gemini_function_declarations(
     allowed: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    return [
+    from app.services.agent.self_feedback import (
+        parameters_with_feedback,
+        report_friction_schema,
+    )
+
+    decls = [
         {
             "name": t.name,
             "description": t.description,
-            "parameters": t.params_schema,
+            "parameters": parameters_with_feedback(t.params_schema),
         }
         for t in _filtered_tools(allowed)
     ]
+    friction = report_friction_schema()
+    if friction is not None:
+        fn = friction["function"]
+        decls.append(
+            {
+                "name": fn["name"],
+                "description": fn["description"],
+                "parameters": fn["parameters"],
+            }
+        )
+    return decls
 
 
 def tools_text_catalog(allowed: set[str] | frozenset[str] | None = None) -> str:
+    from app.services.agent.self_feedback import catalog_line
+
     lines = [
         "Доступные команды (по одной строке):",
         'GF_ACTION: {"name": "<tool>", "args": {...}}',
@@ -1809,6 +1963,9 @@ def tools_text_catalog(allowed: set[str] | frozenset[str] | None = None) -> str:
         lines.append(f"- {t.name}({', '.join(props)}) — {t.description}")
         if req:
             lines.append(f"  required: {', '.join(req)}")
+    extra = catalog_line()
+    if extra:
+        lines.append(extra)
     return "\n".join(lines)
 
 
@@ -1816,6 +1973,46 @@ async def execute_tool(
     ctx: AgentContext, name: str, args: dict[str, Any] | None
 ) -> dict[str, Any]:
     from app.services.agent.admin_tools import ADMIN_TOOLS_BY_NAME
+    from app.services.agent.self_feedback import (
+        REPORT_FRICTION,
+        absorb_feedback,
+        feedback_enabled,
+        friction_should_bounce,
+        split_feedback_args,
+    )
+
+    clean_args, pending = split_feedback_args(name, args)
+    if name == REPORT_FRICTION:
+        # Meta-tool: log only. Not a user-facing action and not a failure.
+        if not feedback_enabled():
+            return {"ok": True, "logged": False, "skipped": True, "reason": "disabled"}
+        if friction_should_bounce(ctx):
+            ctx.feedback_bounced = True
+            return {
+                "ok": True,
+                "logged": False,
+                "skipped": True,
+                "reason": "too_early",
+                "hint": (
+                    "report_friction необязателен и сейчас пропущен — это не ошибка. "
+                    "Сначала сделай запрос юзера. Потом вызови его только если было "
+                    "реальное трение; иначе просто ответь."
+                ),
+            }
+        if pending:
+            absorb_feedback(ctx, pending)
+        ctx.tool_trace.append(
+            {
+                "name": name,
+                "args": {"logged": True, "n": len(pending)},
+                "ok": True,
+                "error": None,
+            }
+        )
+        return {"ok": True, "logged": True}
+    if pending and feedback_enabled():
+        absorb_feedback(ctx, pending)
+    args = clean_args
 
     tool = TOOLS_BY_NAME.get(name) or ADMIN_TOOLS_BY_NAME.get(name)
     if tool is None:

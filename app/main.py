@@ -24,6 +24,7 @@ from app.middlewares import (
     EnsureCallbackAnsweredMiddleware,
 )
 from app.middlewares.net_retry import NetRetryMiddleware
+from app.middlewares.pd_consent import PdConsentMiddleware
 from app.services.archive import backfill_archive
 from app.services.reminders import (
     send_evening_recaps,
@@ -126,6 +127,11 @@ async def main() -> None:
         bw_n = await seed_bodyweight_flags(session)
         if bw_n:
             logger.info("Bodyweight flag seed: ~%s rows", bw_n)
+        from app.services.timed_migrate import migrate_timed_planks
+
+        timed_stats = await migrate_timed_planks(session)
+        if not timed_stats.skipped:
+            logger.info("Timed plank migration: %s", timed_stats.as_dict())
         from app.services.hammer_shoulder_migrate import migrate_hammer_shoulder_merge
 
         hammer = await migrate_hammer_shoulder_merge(session)
@@ -142,6 +148,9 @@ async def main() -> None:
     dp = Dispatcher(storage=storage)
     # Outer: clear FSM *before* handler filters, otherwise state-bound chat
     # handlers swallow «Админка» / menu taps (first press no-op, second works).
+    # First: no handler (and no DB write) runs in private chat before PD consent.
+    dp.message.outer_middleware(PdConsentMiddleware())
+    dp.callback_query.outer_middleware(PdConsentMiddleware())
     dp.message.outer_middleware(ClearStateOnMenuMiddleware())
     dp.message.middleware(ChatTailInboundMiddleware())
     # Outer: also wraps unmatched callbacks so stale FSM buttons get answered.
@@ -190,6 +199,19 @@ async def main() -> None:
         minute=25,
         args=[bot, settings],
         id="vote_wait_ping",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+
+    from app.services.program_drafts import tick_choice_votes
+
+    scheduler.add_job(
+        tick_choice_votes,
+        "cron",
+        minute=40,
+        args=[bot],
+        id="choice_vote_tick",
         replace_existing=True,
         misfire_grace_time=3600,
         coalesce=True,
@@ -283,6 +305,9 @@ async def main() -> None:
                 await asyncio.sleep(5)
     finally:
         logger.info("Shutting down")
+        from app.services.live_timers import cancel_all
+
+        await cancel_all()
         scheduler.shutdown(wait=False)
         await storage.close()
         await bot.session.close()

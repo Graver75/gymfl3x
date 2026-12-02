@@ -13,13 +13,9 @@ from app.services.athlete_features import build_athlete_snapshot
 
 def _coach_today() -> date:
     """Calendar 'today' in bot timezone (not UTC-naive host date)."""
-    try:
-        from app.config import get_settings
+    from app.services.clock import today_in_bot_tz
 
-        tz_name = (get_settings().timezone or "Europe/Moscow").strip() or "Europe/Moscow"
-        return datetime.now(ZoneInfo(tz_name)).date()
-    except Exception:
-        return date.today()
+    return today_in_bot_tz()
 
 
 WINDOW_DAYS = {
@@ -65,11 +61,16 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
         "ex": row.get("exercise_name"),
         "n": row.get("set_number"),
         "d": row.get("drop_index"),
-        "kg": row.get("weight"),
-        "reps": row.get("reps"),
         "diff": row.get("difficulty"),
         "rpe": row.get("rpe_1_10"),
     }
+    sec = row.get("sec") if row.get("sec") is not None else row.get("duration_sec")
+    if sec:
+        out["sec"] = int(sec)
+        out["timed"] = True
+    else:
+        out["kg"] = row.get("weight")
+        out["reps"] = row.get("reps")
     machine = row.get("machine_name")
     if machine:
         out["m"] = machine
@@ -144,7 +145,10 @@ def _filter_session_to_exercises(
 
 
 def _part_pair(s: dict[str, Any]) -> dict[str, Any]:
-    """One logged fragment as kg/reps pair (always both keys from the same set)."""
+    """One logged fragment as kg/reps, or seconds for a hold."""
+    sec = s.get("sec") if s.get("sec") is not None else s.get("duration_sec")
+    if sec:
+        return {"sec": int(sec)}
     return {"kg": s.get("weight"), "reps": s.get("reps")}
 
 
@@ -236,6 +240,7 @@ def _compact_session(
                 "m": s.get("machine_name"),
                 "ss": s.get("superset_pair_key"),
                 "bodyweight": bool(s.get("bodyweight")),
+                "timed": bool(s.get("timed") or s.get("sec") or s.get("duration_sec")),
                 "set_keys": set(),
             },
         )
@@ -250,6 +255,8 @@ def _compact_session(
             slot["ss"] = s["superset_pair_key"]
         if s.get("bodyweight"):
             slot["bodyweight"] = True
+        if s.get("sec") or s.get("duration_sec") or s.get("timed"):
+            slot["timed"] = True
         slot["set_keys"].add(s.get("set_number"))
     out["by_ex"] = []
     for name, vals in by_ex.items():
@@ -268,6 +275,8 @@ def _compact_session(
             row["ss"] = vals["ss"]
         if vals.get("bodyweight"):
             row["bodyweight"] = True
+        if vals.get("timed"):
+            row["timed"] = True
         out["by_ex"].append(row)
     return out
 
@@ -339,6 +348,14 @@ async def build_coach_context(
     focus_exercise_name: str | None = None,
     live: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from app.db.models import User
+    from app.services.crew import fix_active_crew
+
+    user = await session.get(User, user_id)
+    if user is not None:
+        await fix_active_crew(session, user)
+        await session.flush()
+
     days = WINDOW_DAYS.get(kind, 21)
     snap = await build_athlete_snapshot(session, user_id, days=days)
     if snap.get("error"):

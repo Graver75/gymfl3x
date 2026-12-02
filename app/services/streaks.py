@@ -6,12 +6,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
+from app.services.clock import today_in_bot_tz
 from app.db.models import ScheduleDay, SessionSet, SessionStatus, WorkoutSession
 
 
@@ -38,14 +37,16 @@ def iter_schedule_dates(
     return out
 
 
-def cover_schedule_days(
+def cover_schedule_map(
     scheduled: Iterable[date],
     session_dates: Iterable[date],
-) -> set[date]:
-    """Which schedule days count as attended (same-week reschedule allowed).
+) -> tuple[set[date], dict[date, date], dict[date, date]]:
+    """Coverage plus visit pairing.
 
+    Returns (covered slots, exact {slot: visit}, makeup {slot: visit}).
     Exact day matches first; leftover visits in the ISO week cover remaining
-    slots latest-first (Sat→Sun makeup covers Saturday).
+    slots latest-first (Sat→Sun makeup covers Saturday). Leftover visits are
+    also taken latest-first so the pairing is deterministic.
     """
     by_week_slots: dict[tuple[int, int], list[date]] = defaultdict(list)
     by_week_visits: dict[tuple[int, int], set[date]] = defaultdict(set)
@@ -55,34 +56,101 @@ def cover_schedule_days(
         by_week_visits[_iso_week(d)].add(d)
 
     covered: set[date] = set()
+    exact: dict[date, date] = {}
+    makeup: dict[date, date] = {}
     for wk, slots in by_week_slots.items():
         visits = set(by_week_visits.get(wk, set()))
         remaining: list[date] = []
         for d in sorted(slots):
             if d in visits:
                 covered.add(d)
+                exact[d] = d
                 visits.discard(d)
             else:
                 remaining.append(d)
-        # Latest open slots get makeup visits first
+        leftover = sorted(visits, reverse=True)
         for d in sorted(remaining, reverse=True):
-            if not visits:
+            if not leftover:
                 break
-            visits.pop()
+            visit = leftover.pop(0)
+            makeup[d] = visit
             covered.add(d)
+    return covered, exact, makeup
+
+
+def cover_schedule_days(
+    scheduled: Iterable[date],
+    session_dates: Iterable[date],
+) -> set[date]:
+    """Which schedule days count as attended (same-week reschedule allowed)."""
+    covered, _, _ = cover_schedule_map(scheduled, session_dates)
     return covered
 
 
 def week_flex_counts(
     scheduled: Iterable[date],
     session_dates: Iterable[date],
+    *,
+    today: date | None = None,
+    skip_open_today: bool = False,
 ) -> tuple[int, int]:
-    """(logged, scheduled) with same-week makeup."""
+    """(logged, scheduled) with same-week makeup.
+
+    If skip_open_today and today is a still-uncovered schedule slot, that
+    slot is omitted from the expected count (not treated as a miss).
+    """
     sched_list = list(scheduled)
     if not sched_list:
         return 0, 0
     covered = cover_schedule_days(sched_list, session_dates)
-    return len(covered), len(sched_list)
+    expected = list(sched_list)
+    if (
+        skip_open_today
+        and today is not None
+        and today in expected
+        and today not in covered
+    ):
+        expected = [d for d in expected if d != today]
+    return len(covered), len(expected)
+
+
+def describe_schedule_coverage(
+    scheduled: Iterable[date],
+    session_dates: Iterable[date],
+    *,
+    today: date | None = None,
+) -> dict[str, object]:
+    """Slot/visit/makeup dates for the coach snapshot.
+
+    Today's uncovered schedule slot is status 'not_logged_yet', not 'missed'.
+    """
+    sched_list = list(scheduled)
+    visits = sorted(set(session_dates))
+    covered, exact, makeup = cover_schedule_map(sched_list, visits)
+    slots: list[dict[str, str]] = []
+    missed: list[str] = []
+    today_open: str | None = None
+    for d in sched_list:
+        item: dict[str, str] = {"date": d.isoformat()}
+        if today is not None and d == today and d not in covered:
+            item["status"] = "not_logged_yet"
+            today_open = d.isoformat()
+        elif d in exact:
+            item["status"] = "logged"
+            item["visit"] = exact[d].isoformat()
+        elif d in makeup:
+            item["status"] = "makeup"
+            item["visit"] = makeup[d].isoformat()
+        else:
+            item["status"] = "missed"
+            missed.append(d.isoformat())
+        slots.append(item)
+    return {
+        "slots": slots,
+        "visits": [d.isoformat() for d in visits],
+        "missed": missed,
+        "today_open": today_open,
+    }
 
 
 def _session_has_sets():
@@ -141,8 +209,7 @@ async def attendance_streak(
     """
     from app.services.bot_epoch import clamp_since, get_bot_epoch_date
 
-    settings = get_settings()
-    today = today or datetime.now(ZoneInfo(settings.timezone)).date()
+    today = today or today_in_bot_tz()
     epoch = await get_bot_epoch_date(session)
     weekdays = await _schedule_weekdays(session, crew_id)
     if not weekdays:
@@ -176,8 +243,7 @@ async def week_attendance_count(
     """
     from app.services.bot_epoch import clamp_since, get_bot_epoch_date
 
-    settings = get_settings()
-    today = today or datetime.now(ZoneInfo(settings.timezone)).date()
+    today = today or today_in_bot_tz()
     epoch = await get_bot_epoch_date(session)
     week_start = clamp_since(today - timedelta(days=today.weekday()), epoch)
     weekdays = await _schedule_weekdays(session, crew_id)
@@ -193,7 +259,9 @@ async def week_attendance_count(
     scheduled = iter_schedule_dates(
         weekdays=weekdays, start=week_start, end=today
     )
-    logged, expected = week_flex_counts(scheduled, finished)
+    logged, expected = week_flex_counts(
+        scheduled, finished, today=today, skip_open_today=True
+    )
     return logged, expected
 
 
@@ -248,8 +316,7 @@ async def collect_attendance_ranks(
     )
     from app.services.crew import crew_member_user_ids
 
-    settings = get_settings()
-    today = today or datetime.now(ZoneInfo(settings.timezone)).date()
+    today = today or today_in_bot_tz()
     epoch = await get_bot_epoch_date(session)
     since = clamp_since(today - timedelta(days=window_days - 1), epoch)
 
@@ -295,7 +362,9 @@ async def collect_attendance_ranks(
             scheduled_dates = iter_schedule_dates(
                 weekdays=weekdays, start=user_from, end=today
             )
-            logged, scheduled = week_flex_counts(scheduled_dates, dates)
+            logged, scheduled = week_flex_counts(
+                scheduled_dates, dates, today=today, skip_open_today=True
+            )
             streak_sched = iter_schedule_dates(
                 weekdays=weekdays, start=streak_since, end=today
             )

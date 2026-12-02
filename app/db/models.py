@@ -111,6 +111,19 @@ class User(Base):
     active_crew: Mapped["Crew | None"] = relationship(foreign_keys=[active_crew_id])
 
 
+class PdConsent(Base):
+    """Согласие на обработку ПДн (152-ФЗ). По telegram_id — пишется до создания users."""
+
+    __tablename__ = "pd_consents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    version: Mapped[str] = mapped_column(String(16))
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), default="bot")
+
+
 class Crew(Base):
     """One crew per GroupChat (kind=group) or one per solo athlete."""
 
@@ -229,6 +242,8 @@ class TemplateExercise(Base):
     superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # True = no external load; log reps only with weight=0
     bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
+    # True = hold for time; log duration_sec, no weight and no reps
+    timed: Mapped[bool] = mapped_column(Boolean, default=False)
     position: Mapped[int] = mapped_column(Integer, default=0)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
@@ -355,6 +370,8 @@ class SessionSet(Base):
     set_number: Mapped[int] = mapped_column(Integer, default=0)
     drop_index: Mapped[int] = mapped_column(Integer, default=0)
     rpe_1_10: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Set is a hold: seconds. reps/weight stay 0. NULL = ordinary weight×reps set.
+    duration_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # AI proposal stamped at log time (week_plan slot or live_set GF_NEXT)
     planned_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
     planned_reps: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -420,6 +437,8 @@ class ExerciseArchive(Base):
     superset_pair_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Prototype for TemplateExercise.bodyweight when copying from archive
     bodyweight: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Prototype for TemplateExercise.timed (hold measured in seconds)
+    timed: Mapped[bool] = mapped_column(Boolean, default=False)
     target_sets: Mapped[int] = mapped_column(Integer, default=3)
     target_reps_min: Mapped[int] = mapped_column(Integer, default=8)
     target_reps_max: Mapped[int] = mapped_column(Integer, default=12)
@@ -1043,11 +1062,38 @@ class AgentRun(Base):
     final_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     ctx_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
     elapsed_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    finish_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     user: Mapped[User | None] = relationship()
+
+
+class AgentRunFeedback(Base):
+    """Developer-only note left by the coach about one agent run."""
+
+    __tablename__ = "agent_run_feedback"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    agent_run_id: Mapped[int] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(24), index=True)
+    severity: Mapped[str] = mapped_column(String(8), default="low", index=True)
+    tool_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(64), index=True)
+    source: Mapped[str] = mapped_column(String(24), default="friction")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    run: Mapped[AgentRun] = relationship()
 
 
 class UserBugReport(Base):
@@ -1152,3 +1198,96 @@ class AdminOutboundMessage(Base):
     admin: Mapped[User] = relationship(foreign_keys=[admin_user_id])
     user: Mapped[User | None] = relationship(foreign_keys=[user_id])
     group_chat: Mapped[GroupChat | None] = relationship()
+
+
+class ProgramDraft(Base):
+    """Named full-program variant. Does not change the live program until applied.
+
+    status: open | applied | archived | deleted
+    source: manual | coach | history
+    """
+
+    __tablename__ = "program_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    author_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), default="")
+    source: Mapped[str] = mapped_column(String(16), default="manual", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    crew: Mapped[Crew | None] = relationship()
+    author: Mapped[User | None] = relationship()
+
+
+class ProgramChoiceVote(Base):
+    """One-of-many vote: crew picks a program draft (or keeps the live program)."""
+
+    __tablename__ = "program_choice_votes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), index=True
+    )
+    author_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    # [{key, draft_id, label, draft_json}] — json is the snapshot at launch
+    options_json: Mapped[str] = mapped_column(Text, default="[]")
+    voter_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Telegram chat id (same meaning as ProgramProposal.group_chat_id)
+    group_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    group_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    winner_key: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    crew: Mapped[Crew | None] = relationship()
+    author: Mapped[User | None] = relationship()
+    ballots: Mapped[list["ProgramChoiceBallot"]] = relationship(
+        back_populates="vote", cascade="all, delete-orphan"
+    )
+
+
+class ProgramChoiceBallot(Base):
+    __tablename__ = "program_choice_ballots"
+    __table_args__ = (
+        UniqueConstraint("vote_id", "user_id", name="uq_program_choice_ballot"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vote_id: Mapped[int] = mapped_column(
+        ForeignKey("program_choice_votes.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    option_key: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    vote: Mapped[ProgramChoiceVote] = relationship(back_populates="ballots")
+    user: Mapped[User] = relationship()

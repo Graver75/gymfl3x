@@ -23,6 +23,7 @@ from app.services.bot_epoch import (
     get_bot_epoch_date,
     user_join_date,
 )
+from app.services.clock import today_in_bot_tz
 from app.services.reminders import get_template_for_weekday
 from app.services.users import effective_experience_months
 
@@ -273,7 +274,7 @@ async def build_athlete_snapshot(
     if not user:
         return {"error": "user_not_found", "user_id": user_id}
 
-    since = date.today() - timedelta(days=days - 1)
+    since = today_in_bot_tz() - timedelta(days=days - 1)
     epoch = await get_bot_epoch_date(session)
     join = user_join_date(user)
     since = clamp_since(since, epoch, join)
@@ -360,7 +361,10 @@ async def build_athlete_snapshot(
         a.name_key: a.superset_pair_key for a in archives if a.superset_pair_key
     }
     arch_bw: dict[str, bool] = {
-        a.name_key: True for a in archives if a.bodyweight
+        a.name_key: True for a in archives if a.bodyweight and not getattr(a, "timed", False)
+    }
+    arch_timed: dict[str, bool] = {
+        a.name_key: True for a in archives if getattr(a, "timed", False)
     }
     arch_muscles: dict[str, str] = {
         a.name_key: a.muscle_groups for a in archives if a.muscle_groups
@@ -382,8 +386,12 @@ async def build_athlete_snapshot(
             if not pair_key and s.exercise_name:
                 pair_key = arch_pairs.get(name_key(s.exercise_name))
             is_bw = bool(s.exercise.bodyweight) if s.exercise else False
+            is_timed_ex = bool(getattr(s.exercise, "timed", False)) if s.exercise else False
             if s.exercise is None and s.exercise_name:
                 is_bw = bool(arch_bw.get(name_key(s.exercise_name)))
+                is_timed_ex = bool(arch_timed.get(name_key(s.exercise_name)))
+            if is_timed_ex:
+                is_bw = False
             planned_kg = getattr(s, "planned_kg", None)
             planned_reps = getattr(s, "planned_reps", None)
             planned_rpe = getattr(s, "planned_rpe", None)
@@ -394,10 +402,12 @@ async def build_athlete_snapshot(
                 "machine_name": machine,
                 "superset_pair_key": pair_key,
                 "bodyweight": is_bw,
+                "timed": is_timed_ex or bool(getattr(s, "duration_sec", None)),
                 "set_number": s.set_number,
                 "drop_index": s.drop_index,
                 "reps": s.reps,
                 "weight": s.weight,
+                "sec": getattr(s, "duration_sec", None),
                 "volume": s.volume,
                 "difficulty": s.difficulty.value if s.difficulty else None,
                 "rpe_1_10": s.rpe_1_10,
@@ -435,13 +445,17 @@ async def build_athlete_snapshot(
 
     # Adherence vs schedule for the window (this user's crew only).
     # Same-week makeup allowed; empty finished sessions (no sets) ignored.
-    from app.services.streaks import iter_schedule_dates, week_flex_counts
+    from app.services.streaks import (
+        describe_schedule_coverage,
+        iter_schedule_dates,
+        week_flex_counts,
+    )
 
     crew_id = user.active_crew_id
     # Sessions with at least one closed exercise (logged set)
     real_sessions = [ws for ws in sessions if ws.sets]
     finished_dates = {ws.session_date for ws in real_sessions}
-    today = date.today()
+    today = today_in_bot_tz()
     count_from = clamp_since(since, epoch, join)
 
     weekdays: set[int] = set()
@@ -456,7 +470,10 @@ async def build_athlete_snapshot(
         weekdays=weekdays, start=count_from, end=today
     )
     logged_on_schedule, scheduled_days = week_flex_counts(
-        scheduled_list, finished_dates
+        scheduled_list, finished_dates, today=today, skip_open_today=True
+    )
+    coverage = describe_schedule_coverage(
+        scheduled_list, finished_dates, today=today
     )
 
     # Last 7 calendar days — real attendance for scolding "this week"
@@ -464,7 +481,12 @@ async def build_athlete_snapshot(
     scheduled_7_list = iter_schedule_dates(
         weekdays=weekdays, start=last_7_since, end=today
     )
-    logged_7, scheduled_7 = week_flex_counts(scheduled_7_list, finished_dates)
+    logged_7, scheduled_7 = week_flex_counts(
+        scheduled_7_list, finished_dates, today=today, skip_open_today=True
+    )
+    coverage_7 = describe_schedule_coverage(
+        scheduled_7_list, finished_dates, today=today
+    )
     finished_7 = sum(1 for d in finished_dates if last_7_since <= d <= today)
 
     first_session_date = min(finished_dates) if finished_dates else None
@@ -478,13 +500,17 @@ async def build_athlete_snapshot(
     # Attendance since first logged session (fair scolding window), still ≥ epoch
     since_log_sched = 0
     since_log_logged = 0
+    coverage_since: dict = {"slots": [], "visits": [], "missed": [], "today_open": None}
     if first_session_date is not None:
         log_from = clamp_since(first_session_date, epoch, join)
         since_list = iter_schedule_dates(
             weekdays=weekdays, start=log_from, end=today
         )
         since_log_logged, since_log_sched = week_flex_counts(
-            since_list, finished_dates
+            since_list, finished_dates, today=today, skip_open_today=True
+        )
+        coverage_since = describe_schedule_coverage(
+            since_list, finished_dates, today=today
         )
    
     from app.services.plan_calibration import get_calibration_sessions
@@ -585,7 +611,8 @@ async def build_athlete_snapshot(
                         else None
                     )
                 ),
-                "bodyweight": bool(st.exercise.bodyweight) if st.exercise else False,
+                "bodyweight": bool(st.exercise.bodyweight) if st.exercise and not getattr(st.exercise, "timed", False) else False,
+                "timed": bool(getattr(st.exercise, "timed", False)) if st.exercise else False,
                 "working_weight": st.working_weight,
                 "suggested_weight": st.suggested_weight,
                 "pinned_weight": st.pinned_weight,
@@ -603,6 +630,7 @@ async def build_athlete_snapshot(
             # scheduled_days in window = gym template weekdays from count_from
             # (NOT "how many times athlete was supposed to train over a year")
             # count_from ≥ bot_epoch and ≥ user join — no invented pre-bot misses
+            # today's still-open slot is not a miss (today_open / status not_logged_yet)
             "bot_epoch": _iso(epoch),
             "count_from": _iso(count_from),
             "scheduled_days": scheduled_days,
@@ -611,18 +639,30 @@ async def build_athlete_snapshot(
             "first_session": _iso(first_session_date) if first_session_date else None,
             "logging_span_days": logging_span_days,
             "sparse": sparse,
+            "slots": coverage["slots"],
+            "visits": coverage["visits"],
+            "missed": coverage["missed"],
+            "today_open": coverage["today_open"],
             # Fair scolding: since first logged workout only
             "since_logging": {
                 "scheduled_days": since_log_sched,
                 "logged_on_schedule": since_log_logged,
                 "missed_on_schedule": max(0, since_log_sched - since_log_logged),
                 "finished_sessions": finished_n,
+                "slots": coverage_since["slots"],
+                "visits": coverage_since["visits"],
+                "missed": coverage_since["missed"],
+                "today_open": coverage_since["today_open"],
             },
             "last_7d": {
                 "scheduled_days": scheduled_7,
                 "logged_on_schedule": logged_7,
                 "missed_on_schedule": max(0, scheduled_7 - logged_7),
                 "finished_sessions": finished_7,
+                "slots": coverage_7["slots"],
+                "visits": coverage_7["visits"],
+                "missed": coverage_7["missed"],
+                "today_open": coverage_7["today_open"],
             },
         },
         "plan_calibration": plan_calibration,

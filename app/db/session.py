@@ -48,6 +48,8 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN set_number INTEGER DEFAULT 0"))
     if "drop_index" not in cols:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN drop_index INTEGER DEFAULT 0"))
+    if "duration_sec" not in cols:
+        await conn.execute(text("ALTER TABLE session_sets ADD COLUMN duration_sec INTEGER"))
 
     result = await conn.execute(text("PRAGMA table_info(template_exercises)"))
     te_cols = {row[1] for row in result}
@@ -62,6 +64,10 @@ async def _add_missing_columns(conn) -> None:
     if te_cols and "bodyweight" not in te_cols:
         await conn.execute(
             text("ALTER TABLE template_exercises ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if te_cols and "timed" not in te_cols:
+        await conn.execute(
+            text("ALTER TABLE template_exercises ADD COLUMN timed BOOLEAN DEFAULT 0")
         )
     if te_cols and "muscle_groups" not in te_cols:
         await conn.execute(
@@ -81,6 +87,10 @@ async def _add_missing_columns(conn) -> None:
     if arch_cols and "bodyweight" not in arch_cols:
         await conn.execute(
             text("ALTER TABLE exercise_archive ADD COLUMN bodyweight BOOLEAN DEFAULT 0")
+        )
+    if arch_cols and "timed" not in arch_cols:
+        await conn.execute(
+            text("ALTER TABLE exercise_archive ADD COLUMN timed BOOLEAN DEFAULT 0")
         )
     if arch_cols and "muscle_groups" not in arch_cols:
         await conn.execute(
@@ -343,6 +353,7 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN ctx_chars INTEGER"))
     if ar_cols and "elapsed_ms" not in ar_cols:
         await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN elapsed_ms INTEGER"))
+    await ensure_agent_feedback_schema(conn)
 
     result = await conn.execute(text("PRAGMA table_info(program_proposal_votes)"))
     pv_cols = {row[1] for row in result}
@@ -355,6 +366,63 @@ async def _add_missing_columns(conn) -> None:
         )
 
     await _migrate_crews(conn)
+    await migrate_program_draft_tables(conn)
+
+
+async def ensure_agent_feedback_schema(conn) -> None:
+    """Idempotent: token columns on agent_runs + agent_run_feedback table.
+
+    ``create_all`` builds the table on a fresh DB. This covers databases that
+    already had ``agent_runs`` before the feedback columns existed.
+    """
+    result = await conn.execute(text("PRAGMA table_info(agent_runs)"))
+    ar_cols = {row[1] for row in result}
+    if ar_cols and "prompt_tokens" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN prompt_tokens INTEGER DEFAULT 0")
+        )
+    if ar_cols and "output_tokens" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN output_tokens INTEGER DEFAULT 0")
+        )
+    if ar_cols and "finish_reason" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN finish_reason VARCHAR(32)")
+        )
+
+    await conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS agent_run_feedback (
+                id INTEGER PRIMARY KEY,
+                agent_run_id INTEGER NOT NULL
+                    REFERENCES agent_runs(id) ON DELETE CASCADE,
+                kind VARCHAR(24) NOT NULL,
+                severity VARCHAR(8) NOT NULL DEFAULT 'low',
+                tool_name VARCHAR(64),
+                title VARCHAR(200) NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                detail_json TEXT,
+                dedupe_key VARCHAR(64) NOT NULL,
+                source VARCHAR(24) NOT NULL DEFAULT 'friction',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+    )
+    for index_sql in (
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_agent_run_id "
+        "ON agent_run_feedback (agent_run_id)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_kind "
+        "ON agent_run_feedback (kind)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_severity "
+        "ON agent_run_feedback (severity)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_dedupe_key "
+        "ON agent_run_feedback (dedupe_key)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_created_at "
+        "ON agent_run_feedback (created_at)",
+    ):
+        await conn.execute(text(index_sql))
 
 
 async def _migrate_crews(conn) -> None:
@@ -548,6 +616,140 @@ async def _migrate_crews(conn) -> None:
             "VALUES ('crew_default_v1', '1')"
         )
     )
+
+
+async def _table_columns(conn, table: str) -> set[str] | None:
+    """Column names, or None when the table does not exist."""
+    found = (
+        await conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:name"),
+            {"name": table},
+        )
+    ).first()
+    if not found:
+        return None
+    rows = (await conn.execute(text(f"PRAGMA table_info({table})"))).fetchall()
+    return {row[1] for row in rows}
+
+
+async def _ensure_columns(conn, table: str, columns: list[tuple[str, str]]) -> None:
+    current = await _table_columns(conn, table)
+    if current is None:
+        return
+    for name, ddl in columns:
+        if name not in current:
+            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+
+async def migrate_program_draft_tables(conn) -> None:
+    """Idempotent startup migration for named program drafts and choice votes.
+
+    create_all already builds these tables on a fresh database. This path also
+    creates them if an older file skipped them, and adds any column that a
+    later revision expects. Safe to run on every boot.
+    """
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS program_drafts ("
+            "id INTEGER PRIMARY KEY, "
+            "crew_id INTEGER REFERENCES crews(id) ON DELETE CASCADE, "
+            "author_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+            "name VARCHAR(128) DEFAULT '', "
+            "source VARCHAR(16) DEFAULT 'manual', "
+            "status VARCHAR(16) DEFAULT 'open', "
+            "draft_json TEXT DEFAULT '{}', "
+            "created_at DATETIME, "
+            "updated_at DATETIME"
+            ")"
+        )
+    )
+    await _ensure_columns(
+        conn,
+        "program_drafts",
+        [
+            ("crew_id", "INTEGER"),
+            ("author_user_id", "INTEGER"),
+            ("name", "VARCHAR(128) DEFAULT ''"),
+            ("source", "VARCHAR(16) DEFAULT 'manual'"),
+            ("status", "VARCHAR(16) DEFAULT 'open'"),
+            ("draft_json", "TEXT DEFAULT '{}'"),
+            ("created_at", "DATETIME"),
+            ("updated_at", "DATETIME"),
+        ],
+    )
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS program_choice_votes ("
+            "id INTEGER PRIMARY KEY, "
+            "crew_id INTEGER REFERENCES crews(id) ON DELETE CASCADE, "
+            "author_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+            "status VARCHAR(16) DEFAULT 'open', "
+            "options_json TEXT DEFAULT '[]', "
+            "voter_ids_json TEXT, "
+            "group_chat_id BIGINT, "
+            "group_message_id INTEGER, "
+            "deadline_at DATETIME, "
+            "winner_key VARCHAR(32), "
+            "created_at DATETIME, "
+            "updated_at DATETIME, "
+            "closed_at DATETIME"
+            ")"
+        )
+    )
+    await _ensure_columns(
+        conn,
+        "program_choice_votes",
+        [
+            ("crew_id", "INTEGER"),
+            ("author_user_id", "INTEGER"),
+            ("status", "VARCHAR(16) DEFAULT 'open'"),
+            ("options_json", "TEXT DEFAULT '[]'"),
+            ("voter_ids_json", "TEXT"),
+            ("group_chat_id", "BIGINT"),
+            ("group_message_id", "INTEGER"),
+            ("deadline_at", "DATETIME"),
+            ("winner_key", "VARCHAR(32)"),
+            ("created_at", "DATETIME"),
+            ("updated_at", "DATETIME"),
+            ("closed_at", "DATETIME"),
+        ],
+    )
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS program_choice_ballots ("
+            "id INTEGER PRIMARY KEY, "
+            "vote_id INTEGER REFERENCES program_choice_votes(id) ON DELETE CASCADE, "
+            "user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, "
+            "option_key VARCHAR(32), "
+            "created_at DATETIME"
+            ")"
+        )
+    )
+    await _ensure_columns(
+        conn,
+        "program_choice_ballots",
+        [
+            ("vote_id", "INTEGER"),
+            ("user_id", "INTEGER"),
+            ("option_key", "VARCHAR(32)"),
+            ("created_at", "DATETIME"),
+        ],
+    )
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_crew_id ON program_drafts(crew_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_author_user_id ON program_drafts(author_user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_source ON program_drafts(source)",
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_status ON program_drafts(status)",
+        "CREATE INDEX IF NOT EXISTS ix_program_drafts_created_at ON program_drafts(created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_votes_crew_id ON program_choice_votes(crew_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_votes_author_user_id ON program_choice_votes(author_user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_votes_status ON program_choice_votes(status)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_votes_created_at ON program_choice_votes(created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_ballots_vote_id ON program_choice_ballots(vote_id)",
+        "CREATE INDEX IF NOT EXISTS ix_program_choice_ballots_user_id ON program_choice_ballots(user_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_program_choice_ballot ON program_choice_ballots(vote_id, user_id)",
+    ):
+        await conn.execute(text(ddl))
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

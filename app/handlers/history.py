@@ -559,9 +559,13 @@ async def hist_edit_set_menu(callback: CallbackQuery, state: FSMContext) -> None
         await callback.answer("Открой правку снова", show_alert=True)
         return
     await state.update_data(edit_set_id=set_id)
+    timed = False
+    async with SessionLocal() as session:
+        row = await session.get(SessionSet, set_id)
+        timed = bool(row and (row.duration_sec or 0) > 0)
     await callback.message.edit_text(
         "Что изменить?",
-        reply_markup=history_edit_set_kb(set_id, int(session_id)),
+        reply_markup=history_edit_set_kb(set_id, int(session_id), timed=timed),
     )
     await callback.answer()
 
@@ -621,7 +625,13 @@ async def hist_edit_reps_start(callback: CallbackQuery, state: FSMContext) -> No
     set_id = int(callback.data.split(":")[-1])
     await state.set_state(EditSessionSG.edit_reps)
     await state.update_data(edit_set_id=set_id)
-    await callback.message.answer("Новые повторения целым числом")
+    timed = False
+    async with SessionLocal() as session:
+        row = await session.get(SessionSet, set_id)
+        timed = bool(row and (row.duration_sec or 0) > 0)
+    await state.update_data(edit_timed=timed)
+    prompt = "Новая длительность в секундах" if timed else "Новые повторения целым числом"
+    await callback.message.answer(prompt)
     await callback.answer()
 
 
@@ -676,10 +686,12 @@ async def hist_edit_weight_save(message: Message, state: FSMContext) -> None:
 async def hist_edit_reps_save(message: Message, state: FSMContext) -> None:
     try:
         reps = int((message.text or "").strip())
-        if reps < 0 or reps > 200:
+        editing_time = bool((await state.get_data()).get("edit_timed"))
+        limit = 3600 if editing_time else 200
+        if reps < 0 or reps > limit:
             raise ValueError
     except ValueError:
-        await message.answer("Целое число повторений.")
+        await message.answer("Целое число.")
         return
     data = await state.get_data()
     set_id = data.get("edit_set_id")
@@ -694,8 +706,14 @@ async def hist_edit_reps_save(message: Message, state: FSMContext) -> None:
         from app.services.exercise_state import rebuild_user_exercise_states
 
         ex_id = row.exercise_id
-        row.reps = reps
-        row.volume = max(reps, 1) * float(row.weight) * max(int(row.sets_count), 1)
+        if data.get("edit_timed") or (row.duration_sec or 0) > 0:
+            row.duration_sec = int(reps)
+            row.reps = 0
+            row.weight = 0.0
+            row.volume = 0.0
+        else:
+            row.reps = reps
+            row.volume = max(reps, 1) * float(row.weight) * max(int(row.sets_count), 1)
         await session.flush()
         if ex_id is not None:
             await rebuild_user_exercise_states(session, target_id, [ex_id])

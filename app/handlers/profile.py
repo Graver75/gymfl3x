@@ -995,6 +995,69 @@ async def profile_save_age(message: Message, state: FSMContext) -> None:
     )
 
 
+@router.callback_query(F.data == "profile:edit:weight")
+async def profile_edit_weight_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _require_user_cb(callback)
+    if not user:
+        return
+    cur = f"{user.body_weight:g} кг" if user.body_weight else "—"
+    await state.set_state(ProfileSG.edit_weight)
+    await callback.message.answer(
+        f"Сейчас вес: {cur}\nПришли новый вес тела в кг (например 82.5):"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "profile:edit:height")
+async def profile_edit_height_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    user = await _require_user_cb(callback)
+    if not user:
+        return
+    cur = f"{user.height_cm:g} см" if user.height_cm else "—"
+    await state.set_state(ProfileSG.edit_height)
+    await callback.message.answer(
+        f"Сейчас рост: {cur}\nПришли рост в см (например 178):"
+    )
+    await callback.answer()
+
+
+@router.message(ProfileSG.edit_height)
+async def profile_save_height(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    try:
+        height = float((message.text or "").strip().replace(",", "."))
+        if not (120 < height < 250):
+            raise ValueError
+    except ValueError:
+        await message.answer("Рост в см числом, например 178.")
+        return
+    async with SessionLocal() as session:
+        user = await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.full_name or "Athlete",
+        )
+        user.height_cm = height
+        await session.commit()
+        uid = user.id
+        text = _profile_text(user, nn_line=await _nn_line())
+    await log_action(uid, "profile.height", detail=f"{height:g} см")
+    await state.clear()
+    await message.answer(
+        f"Рост обновлён: {height:g} см\n\n{text}",
+        reply_markup=main_menu(user=user),
+    )
+    await message.answer(
+        "Настройки профиля:",
+        reply_markup=await _profile_settings_kb(user),
+    )
+
+
 @router.message(Command("weight"))
 async def cmd_weight(message: Message, state: FSMContext) -> None:
     user = await _require_user(message)
@@ -1025,12 +1088,17 @@ async def save_weight(message: Message, state: FSMContext) -> None:
         await log_body_weight(session, user.id, weight)
         await session.commit()
         uid = user.id
+        text = _profile_text(user, nn_line=await _nn_line())
         show_admin = can_open_admin(user)
     await log_action(uid, "profile.weight", detail=f"{weight:g} кг")
     await state.clear()
     await message.answer(
-        f"Вес обновлён: {weight:g} кг",
+        f"Вес обновлён: {weight:g} кг\n\n{text}",
         reply_markup=main_menu(user=user),
+    )
+    await message.answer(
+        "Настройки профиля:",
+        reply_markup=await _profile_settings_kb(user),
     )
 
 

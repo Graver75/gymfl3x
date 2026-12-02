@@ -385,9 +385,13 @@ async def admin_get_session(ctx: AgentContext, args: dict[str, Any]) -> dict[str
     by_ex: dict[str, list[str]] = {}
     for s in ws.sets or []:
         name = (s.exercise_name or "?").strip() or "?"
-        kg = float(s.weight or 0)
-        reps = int(s.reps or 0)
-        bit = f"{kg:g}×{reps}"
+        from app.services.progression import duration_of, format_segment
+
+        bit = format_segment(
+            int(s.reps or 0),
+            float(s.weight or 0),
+            duration_sec=duration_of(s),
+        )
         if s.rpe_1_10 is not None:
             bit += f"@{int(s.rpe_1_10)}"
         by_ex.setdefault(name, []).append(bit)
@@ -1095,7 +1099,14 @@ async def admin_set_program_access(ctx: AgentContext, args: dict[str, Any]) -> d
     if "enabled" not in args:
         return _err("Нужен enabled=true|false.")
     enabled = bool(args.get("enabled"))
-    make_active = bool(args.get("make_active")) if enabled else False
+    # Granting access switches the program on unless the admin explicitly
+    # passes make_active=false.
+    if not enabled:
+        make_active = False
+    elif "make_active" not in args:
+        make_active = True
+    else:
+        make_active = bool(args.get("make_active"))
     crew = await get_crew(ctx.session, crew_id)
     if crew is None:
         return _err("Программа не найдена.")

@@ -173,6 +173,13 @@ async def chat_completions(
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             out_tok = int(usage.get("completion_tokens") or 0)
             if not text:
+                logger.warning(
+                    "OpenAI LLM empty choices: finish_reason=%s "
+                    "prompt_tokens=%s output_tokens=%s",
+                    finish_reason,
+                    prompt_tok,
+                    out_tok,
+                )
                 return GeminiResult(
                     status="error",
                     error="empty choices",
@@ -306,6 +313,13 @@ async def chat_completions_tools(
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             out_tok = int(usage.get("completion_tokens") or 0)
             if not text and not tool_calls:
+                logger.warning(
+                    "OpenAI tools empty choices: finish_reason=%s "
+                    "prompt_tokens=%s output_tokens=%s",
+                    finish_reason,
+                    prompt_tok,
+                    out_tok,
+                )
                 return GeminiResult(
                     status="error",
                     error="empty choices",

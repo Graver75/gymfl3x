@@ -6,6 +6,7 @@ import json
 from collections import defaultdict
 from collections.abc import Iterable
 from datetime import date, timedelta
+from app.services.clock import today_in_bot_tz
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -43,7 +44,7 @@ def _work_set(sets: list[SessionSet]) -> SessionSet:
 
 
 def _target_week_start(today: date | None = None) -> date:
-    today = today or date.today()
+    today = today or today_in_bot_tz()
     this_monday = today - timedelta(days=today.weekday())
     if today.weekday() >= 5:
         return this_monday + timedelta(days=7)

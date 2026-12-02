@@ -9,8 +9,10 @@ from app.handlers import (
     fallback,
     group,
     history,
+    privacy,
     profile,
     program,
+    program_drafts,
     proposal,
     start,
     tennis,
@@ -21,11 +23,13 @@ from app.handlers import (
 def setup_routers() -> Router:
     root = Router()
     root.include_router(errors.router)
+    root.include_router(privacy.router)
     root.include_router(start.router)
     root.include_router(profile.router)
     root.include_router(coach.router)
     root.include_router(agent.router)
     root.include_router(program.router)
+    root.include_router(program_drafts.router)
     root.include_router(proposal.router)
     root.include_router(history.router)
     root.include_router(workout.router)

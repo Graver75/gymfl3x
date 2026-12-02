@@ -408,6 +408,8 @@ BTN_ENTER_WEIGHT = "⌨️ Ввести вес"
 BTN_ENTER_REPS = "⌨️ Ввести число"
 BTN_FINISH_WORKOUT = "🏁 Закончить тренировку"
 BTN_MORE_SET = "➕ Ещё подход"
+BTN_SS_SAME = "➕ Ещё подход этого"
+BTN_SS_LEAVE = "↩️ Выйти из суперсета"
 BTN_AS_LAST = "📌 Как в прошлый раз"
 ICO_PIN = "🎯"
 BTN_PIN_SET = "🎯 Установить рабочий вес"
@@ -447,6 +449,20 @@ BTN_EX_SEARCH_EMPTY_MINE = "В «Мои» пока пусто — найди ч�
 BTN_EX_SEARCH_EMPTY_ARCH = "Архив пуст"
 
 
+def superset_after_set_hint() -> str:
+    return (
+        "\nСуперсет: к партнёру, ещё подход этого "
+        "или выйти и дальше без суперсета."
+    )
+
+
+def same_exercise_set_label(target_sets: int, done_sets: int) -> str:
+    """Another set of the exercise on screen, not the superset partner."""
+    if target_sets and done_sets < target_sets:
+        return f"{BTN_SS_SAME} ({done_sets}/{target_sets})"
+    return BTN_SS_SAME
+
+
 def grip_switch_label(partner_name: str, *, next_round: bool = False) -> str:
     short = partner_name.strip()
     # Reserve space for « · круг» suffix on the return-to-A button
@@ -471,6 +487,8 @@ BTN_PROFILE_RESET_OK = "🗑️ Да, обнулить всё"
 BTN_PROFILE_EDIT_NAME = "✏️ Имя"
 BTN_PROFILE_EDIT_CODE = "🏷 Код"
 BTN_PROFILE_EDIT_AGE = "🎂 Возраст"
+BTN_PROFILE_EDIT_WEIGHT = "⚖️ Вес"
+BTN_PROFILE_EDIT_HEIGHT = "📏 Рост"
 
 BTN_OPEN_BOT = "🚀 Открыть бота"
 BTN_CHECKIN_SKIP = "⏭️ Пропустить чекин"
@@ -538,10 +556,12 @@ BTN_ADM_LEVELS = "🏅 Уровни силы"
 BTN_ADM_SNAPSHOT = "🧠 Выгрузка для NN"
 BTN_ADM_SNAPSHOT_DL = "📎 Скачать JSON"
 BTN_ADM_BACKUPS = "💾 Бэкапы"
+BTN_ADM_BACKUP_DOWNLOAD = "⬇️ Скачать"
 BTN_ADM_NN_LOAD = "📊 Нагрузка NN"
 BTN_ADM_NN_DYN = "📈 Динамика"
 BTN_ADM_NN_LOGS = "📋 Запросы ИИ"
 BTN_ADM_AGENT_RUNS = "🛠 Ходы агента"
+BTN_ADM_AGENT_FEEDBACK = "📝 Заметки агента"
 BTN_ADM_NN_PROMPTS = "📜 Промпты ИИ"
 BTN_ADM_NN_PROMPT_DATA = "📦 Полные данные"
 BTN_ADM_NN_DIALOG_HIST = "🗣 История диалога"
@@ -564,6 +584,7 @@ BTN_PROGRAM_AI = "Совет ИИ"
 BTN_PROGRAM_CHANGES = "Изменения"
 BTN_PROGRAM_EDIT = "✏️ Изменить"
 BTN_PROGRAM_PICK = "🔄 Сменить программу"
+BTN_PROGRAM_DRAFTS = "🗂 Черновики"
 BTN_ADM_PROG_ACCESS = "📋 Доступ к программам"
 ICO_GROUP_PROGRAM = "👥"
 ICO_SOLO_PROGRAM = "👤"
