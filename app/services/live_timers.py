@@ -44,6 +44,24 @@ def remaining_seconds(started_at: float, total: int, now: float | None = None) -
     return max(0, int(total) - elapsed_seconds(started_at, now))
 
 
+def rest_clock_anchor(box: dict | None, now: float | None = None) -> tuple[float, int] | None:
+    """Started timestamp and total of a running rest ticker.
+
+    Rebuilding the after-set screen (leaving a superset, for example)
+    reuses this anchor so the countdown does not jump back to full.
+    """
+    if not box or box.get("kind") != "rest":
+        return None
+    try:
+        started = float(box["started"])
+        total = int(box["total"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if total <= 0 or remaining_seconds(started, total, now) <= 0:
+        return None
+    return started, total
+
+
 @dataclass
 class _Live:
     task: asyncio.Task

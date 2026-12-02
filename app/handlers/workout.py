@@ -128,7 +128,11 @@ class _CancelLiveTimerMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         raw = getattr(event, "data", None) or ""
-        if raw.startswith("wo:rest:") and raw.rsplit(":", 1)[-1] in {"+", "-", "noop"}:
+        # ± keeps the rest clock. Leaving a superset also keeps it and
+        # restarts the ticker from the same anchor inside the handler.
+        if raw == "wo:ss:off" or (
+            raw.startswith("wo:rest:") and raw.rsplit(":", 1)[-1] in {"+", "-", "noop"}
+        ):
             return await handler(event, data)
         chat = getattr(event, "chat", None)
         if chat is None:
@@ -1388,6 +1392,12 @@ async def _after_set_kb(
     )
 
 
+def _pair_hint(grip_label: str | None, grip_cb: str | None) -> str:
+    if grip_label and grip_cb:
+        return ui.superset_after_set_hint()
+    return ""
+
+
 async def _resolve_grip_switch(
     session, data: dict
 ) -> tuple[str | None, str | None]:
@@ -1395,11 +1405,17 @@ async def _resolve_grip_switch(
 
     A→B (partner later in template): plain «→ партнёр».
     B→A (partner earlier): «→ партнёр · круг» — rest happens after the pair.
+
+    ``superset_off`` in FSM hides the partner for the rest of this workout
+    without clearing the program pair or the sets already logged.
     """
     from app.services.forearm_superset_migrate import find_superset_partner
+    from app.services.workout_ui import superset_is_off
 
     exercise = await resolve_exercise(session, data)
     if not isinstance(exercise, TemplateExercise) or not exercise.id:
+        return None, None
+    if superset_is_off(data, getattr(exercise, "superset_pair_key", None)):
         return None, None
     partner = await find_superset_partner(session, exercise)
     if not partner:
@@ -4248,6 +4264,8 @@ async def _show_after_set(
     edit: bool = False,
     with_rest: bool = False,
     tg_user_id: int | None = None,
+    rest_started_at: float | None = None,
+    rest_total_override: int | None = None,
 ) -> None:
     data = await state.get_data()
     logged = data.get("logged") or []
@@ -4264,23 +4282,29 @@ async def _show_after_set(
         grip_label, grip_cb = await _resolve_grip_switch(session, data)
         timed = is_timed(exercise)
 
-    pair_hint = ""
-    if grip_label and grip_cb:
-        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+    pair_hint = _pair_hint(grip_label, grip_cb)
     base = (
         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
         f"{pair_hint}"
     )
-    rest_total = int(data.get("rest_seconds") or 0)
-    from app.services.live_timers import DEFAULT_REST_SEC
+    from app.services.live_timers import DEFAULT_REST_SEC, remaining_seconds
 
-    if with_rest and tg_user_id and rest_total <= 0 and data.get("rest_seconds") is None:
-        rest_total = DEFAULT_REST_SEC
+    if rest_total_override is not None:
+        rest_total = int(rest_total_override)
+    else:
+        rest_total = int(data.get("rest_seconds") or 0)
+        if with_rest and tg_user_id and rest_total <= 0 and data.get("rest_seconds") is None:
+            rest_total = DEFAULT_REST_SEC
     show_rest = bool(with_rest and tg_user_id and rest_total > 0)
+    shown = rest_total
+    if show_rest and rest_started_at is not None:
+        shown = remaining_seconds(rest_started_at, rest_total)
+        if shown <= 0:
+            show_rest = False
     if show_rest:
         text = (
             f"{base}\n\n"
-            f"{ui.ICO_REST} Отдых {format_clock(rest_total)} из {format_duration(rest_total)}\n"
+            f"{ui.ICO_REST} Отдых {format_clock(shown)} из {format_duration(rest_total)}\n"
             "Можно пропустить или сразу идти дальше."
         )
     else:
@@ -4290,7 +4314,7 @@ async def _show_after_set(
         _unique_set_count(logged),
         grip_switch_label=grip_label,
         grip_switch_cb=grip_cb,
-        rest_label=format_clock(rest_total) if show_rest else None,
+        rest_label=format_clock(shown) if show_rest else None,
         show_time_fix=timed,
     )
     if edit:
@@ -4311,6 +4335,7 @@ async def _show_after_set(
             grip_label=grip_label,
             grip_cb=grip_cb,
             show_time_fix=timed,
+            started_at=rest_started_at,
         )
 
 
@@ -4326,12 +4351,13 @@ async def _start_rest_ticker(
     grip_label: str | None,
     grip_cb: str | None,
     show_time_fix: bool,
+    started_at: float | None = None,
 ) -> None:
     import time
 
     from app.services.live_timers import remaining_seconds, start_ticker
 
-    started = time.time()
+    started = time.time() if started_at is None else float(started_at)
     box = {"kind": "rest", "started": started, "total": int(rest_total)}
 
     async def _markup(remain: int):
@@ -4575,6 +4601,15 @@ async def rest_controls(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("Отдых пропущен")
         return
     if action == "ready":
+        # Inside a superset the rest timer's «готов» still moves to the partner.
+        # Another set of this exercise is wo:more; leaving the pair clears that.
+        data = await state.get_data()
+        async with SessionLocal() as session:
+            _label, grip_cb = await _resolve_grip_switch(session, data)
+        if grip_cb:
+            partner_id = int(grip_cb.rsplit(":", 1)[-1])
+            await _flush_logged_and_open_partner(callback, state, partner_id)
+            return
         await next_set(callback, state)
         return
     if action not in {"+", "-"}:
@@ -4628,9 +4663,7 @@ async def rest_controls(callback: CallbackQuery, state: FSMContext) -> None:
         target_sets = exercise.target_sets if exercise else 3
         name = exercise.name if exercise else "Упражнение"
     logged = data.get("logged") or []
-    pair_hint = ""
-    if grip_label and grip_cb:
-        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+    pair_hint = _pair_hint(grip_label, grip_cb)
     base = f"{_ex_title(name, data)}\n{format_logged_parts(logged)}{pair_hint}"
     text = (
         f"{base}\n\n"
@@ -4661,19 +4694,56 @@ async def switch_superset_grip(callback: CallbackQuery, state: FSMContext) -> No
     await _flush_logged_and_open_partner(callback, state, partner_id)
 
 
+@router.callback_query(WorkoutSG.after_set, F.data == "wo:ss:off")
+async def leave_superset(callback: CallbackQuery, state: FSMContext) -> None:
+    """Drop the pair for this workout. Sets, summary rows and the rest clock stay."""
+    if callback.message is None or callback.from_user is None:
+        return
+    data = await state.get_data()
+    async with SessionLocal() as session:
+        exercise = await resolve_exercise(session, data)
+    from app.services.forearm_superset_migrate import norm_pair_key
+    from app.services.workout_ui import remember_superset_exit
+
+    pair_key = getattr(exercise, "superset_pair_key", None) if exercise else None
+    if not norm_pair_key(pair_key):
+        await callback.answer("Это упражнение не в суперсете", show_alert=True)
+        return
+    logged = list(data.get("logged") or [])
+    off = remember_superset_exit(data.get("superset_off"), pair_key)
+    await state.update_data(superset_off=off, logged=logged)
+
+    from app.services.live_timers import cancel as cancel_live
+    from app.services.live_timers import live_box, rest_clock_anchor
+
+    anchor = rest_clock_anchor(
+        live_box(callback.message.chat.id, callback.from_user.id)
+    )
+    # Stop the old ticker before redrawing. Its closure still has the partner
+    # button and would paint it back over the normal keyboard.
+    await cancel_live(callback.message.chat.id, callback.from_user.id)
+    if anchor:
+        started, total = anchor
+        await _show_after_set(
+            callback.message,
+            state,
+            edit=True,
+            with_rest=True,
+            tg_user_id=callback.from_user.id,
+            rest_started_at=started,
+            rest_total_override=total,
+        )
+    else:
+        await _show_after_set(callback.message, state, edit=True, with_rest=False)
+    await callback.answer("Дальше обычный режим. Записанные подходы на месте.")
+
+
 @router.callback_query(WorkoutSG.after_set, F.data == "wo:more")
 async def next_set(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message is None or callback.from_user is None:
         return
     data = await state.get_data()
-    # Old keyboards may still show «Ещё подход» on a pair — redirect to partner
-    async with SessionLocal() as session:
-        _label, grip_cb = await _resolve_grip_switch(session, data)
-    if grip_cb:
-        partner_id = int(grip_cb.rsplit(":", 1)[-1])
-        await _flush_logged_and_open_partner(callback, state, partner_id)
-        return
-
+    # Same exercise, including inside a superset. The partner is wo:grip only.
     logged = data.get("logged") or []
     max_logged = max((int(p["set_number"]) for p in logged), default=0)
     cur = int(data.get("current_set") or 0)
@@ -5218,9 +5288,7 @@ async def undo_segment(callback: CallbackQuery, state: FSMContext) -> None:
         name = exercise.name if exercise else "Упражнение"
         grip_label, grip_cb = await _resolve_grip_switch(session, data)
     data = await state.get_data()
-    pair_hint = ""
-    if grip_label and grip_cb:
-        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+    pair_hint = _pair_hint(grip_label, grip_cb)
     await callback.message.edit_text(
         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
         f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
@@ -5534,9 +5602,7 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                     target_sets = exercise.target_sets if exercise else 3
                     name = exercise.name if exercise else "Упражнение"
                     grip_label, grip_cb = await _resolve_grip_switch(session, data)
-                    pair_hint = ""
-                    if grip_label and grip_cb:
-                        pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+                    pair_hint = _pair_hint(grip_label, grip_cb)
                     await callback.message.edit_text(
                         f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
                         f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",
@@ -5576,9 +5642,7 @@ async def workout_back(callback: CallbackQuery, state: FSMContext) -> None:
                 target_sets = exercise.target_sets if exercise else 3
                 name = exercise.name if exercise else "Упражнение"
                 grip_label, grip_cb = await _resolve_grip_switch(session, data)
-            pair_hint = ""
-            if grip_label and grip_cb:
-                pair_hint = "\nСуперсет: подход → партнёр → отдых → круг."
+            pair_hint = _pair_hint(grip_label, grip_cb)
             await callback.message.edit_text(
                 f"{_ex_title(name, data)}\n{format_logged_parts(logged)}"
                 f"{rest_line(data)}{pair_hint}\n\nЧто дальше?",

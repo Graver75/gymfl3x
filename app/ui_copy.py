@@ -387,6 +387,8 @@ BTN_ENTER_WEIGHT = "⌨️ Ввести вес"
 BTN_ENTER_REPS = "⌨️ Ввести число"
 BTN_FINISH_WORKOUT = "🏁 Закончить тренировку"
 BTN_MORE_SET = "➕ Ещё подход"
+BTN_SS_SAME = "➕ Ещё подход этого"
+BTN_SS_LEAVE = "↩️ Выйти из суперсета"
 BTN_AS_LAST = "📌 Как в прошлый раз"
 ICO_PIN = "🎯"
 BTN_PIN_SET = "🎯 Установить рабочий вес"
@@ -424,6 +426,20 @@ BTN_EX_SEARCH_AGAIN = "🔎 Другой запрос"
 BTN_EX_SEARCH_TAKE = "✅ Взять"
 BTN_EX_SEARCH_EMPTY_MINE = "В «Мои» пока пусто — найди через Поиск или сфоткай тренажёр"
 BTN_EX_SEARCH_EMPTY_ARCH = "Архив пуст"
+
+
+def superset_after_set_hint() -> str:
+    return (
+        "\nСуперсет: к партнёру, ещё подход этого "
+        "или выйти и дальше без суперсета."
+    )
+
+
+def same_exercise_set_label(target_sets: int, done_sets: int) -> str:
+    """Another set of the exercise on screen, not the superset partner."""
+    if target_sets and done_sets < target_sets:
+        return f"{BTN_SS_SAME} ({done_sets}/{target_sets})"
+    return BTN_SS_SAME
 
 
 def grip_switch_label(partner_name: str, *, next_round: bool = False) -> str:
