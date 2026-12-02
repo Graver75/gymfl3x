@@ -41,18 +41,13 @@ def _mention_token_in_text(text: str, username: str) -> bool:
     return pattern.search(text) is not None
 
 
-def message_addresses_bot(
+def message_mentions_bot(
     message: Message,
     *,
     bot_id: int,
     bot_username: str | None,
 ) -> bool:
-    """True if the message is a reply to the bot or @mentions the bot."""
-    reply = message.reply_to_message
-    if reply is not None and reply.from_user is not None:
-        if int(reply.from_user.id) == int(bot_id):
-            return True
-
+    """True if the text @-mentions the bot. A reply alone does not count."""
     text = message.text or message.caption or ""
     entities = list(message.entities or ()) + list(message.caption_entities or ())
     uname = (bot_username or "").lstrip("@").lower()
@@ -80,6 +75,20 @@ def message_addresses_bot(
     if uname and _mention_token_in_text(text, uname):
         return True
     return False
+
+
+def message_addresses_bot(
+    message: Message,
+    *,
+    bot_id: int,
+    bot_username: str | None,
+) -> bool:
+    """True if the message is a reply to the bot or @mentions the bot."""
+    reply = message.reply_to_message
+    if reply is not None and reply.from_user is not None:
+        if int(reply.from_user.id) == int(bot_id):
+            return True
+    return message_mentions_bot(message, bot_id=bot_id, bot_username=bot_username)
 
 
 def strip_bot_mention(text: str, bot_username: str | None) -> str:

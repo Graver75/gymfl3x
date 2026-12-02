@@ -312,6 +312,8 @@ async def run_coach_and_reply(
     question: str | None = None,
     recent_screen: list[dict[str, Any]] | None = None,
     group_chat_db_id: int | None = None,
+    program_draft_id: int | None = None,
+    user_message_id: int | None = None,
 ) -> None:
     """Fetch coach text and send/edit a Telegram message. Never raises."""
     try:
@@ -467,6 +469,7 @@ async def run_coach_and_reply(
         from app.services.telegram_safe import typing_indicator
 
         submitted_draft_id: int | None = None
+        named_result = None
         agent_actions: list[str] = []
         agent_tool_trace: list[dict[str, Any]] = []
         agent_followups: list[dict[str, str]] = []
@@ -511,8 +514,19 @@ async def run_coach_and_reply(
                     group_chat_db_id=group_chat_db_id,
                     reply_to_message_id=reply_to_message_id,
                     message_thread_id=message_thread_id,
+                    program_draft_id=program_draft_id,
                 )
                 if getattr(agent, "status", None) == "waiting_user":
+                    await _settle_named_draft(
+                        bot,
+                        result=agent,
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        question=question,
+                        bot_message_id=getattr(waiting_message, "message_id", None),
+                        user_message_id=user_message_id,
+                        is_private=kind == "chat",
+                    )
                     await _remember_ask_turn(
                         kind=kind,
                         user_id=user_id,
@@ -523,6 +537,7 @@ async def run_coach_and_reply(
                     await _dismiss_waiting(waiting_message)
                     return
                 raw = agent.text
+                named_result = agent
                 submitted_draft_id = agent.submitted_draft_id
                 agent_actions = list(agent.actions or [])
                 agent_tool_trace = list(agent.tool_trace or [])
@@ -557,6 +572,7 @@ async def run_coach_and_reply(
                         question=retry_q,
                         history=[],
                         recent_screen=None,
+                        program_draft_id=program_draft_id,
                         user_label=user_label,
                         kind=kind,
                         on_progress=on_progress,
@@ -571,6 +587,7 @@ async def run_coach_and_reply(
                         or len(raw2.strip()) > len((raw or "").strip())
                     ):
                         raw = raw2
+                        named_result = agent2
                         submitted_draft_id = (
                             agent2.submitted_draft_id or submitted_draft_id
                         )
@@ -800,6 +817,22 @@ async def run_coach_and_reply(
                 render_coach_message,
             )
 
+            if named_result is not None and kind in _AGENT_KINDS:
+                try:
+                    from app.services.program_draft_edit import augment_draft_reply
+
+                    async with SessionLocal() as session:
+                        raw = await augment_draft_reply(
+                            session,
+                            raw=raw or "",
+                            result=named_result,
+                            question=question,
+                            user_id=user_id,
+                            bot=bot,
+                        )
+                except Exception:
+                    logger.exception("draft reply note failed")
+
             pretty = kind in {
                 "chat",
                 "chat_group",
@@ -950,6 +983,17 @@ async def run_coach_and_reply(
                     message_thread_id=message_thread_id,
                 ),
             )
+            if named_result is not None and kind in _AGENT_KINDS:
+                await _settle_named_draft(
+                    bot,
+                    result=named_result,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    question=question,
+                    bot_message_id=getattr(waiting_message, "message_id", None),
+                    user_message_id=user_message_id,
+                    is_private=kind == "chat",
+                )
 
         if kind in _AGENT_KINDS and kind != "chat_admin" and submitted_draft_id:
             try:
@@ -1007,3 +1051,31 @@ from app.services.coach_ask import (  # noqa: E402
     dismiss_waiting as _dismiss_waiting,
     remember_ask_turn as _remember_ask_turn,
 )
+
+
+async def _settle_named_draft(
+    bot: Bot,
+    *,
+    result: Any,
+    chat_id: int,
+    user_id: int,
+    question: str | None,
+    bot_message_id: int | None,
+    user_message_id: int | None,
+    is_private: bool,
+) -> None:
+    """Refresh the posted draft card and keep the edit thread alive."""
+    del question  # approval is recorded in augment_draft_reply before send
+    if getattr(result, "program_draft_id", None) is None:
+        return
+    from app.services.program_draft_edit import finish_draft_turn
+
+    await finish_draft_turn(
+        bot,
+        result=result,
+        chat_id=chat_id,
+        user_id=user_id,
+        bot_message_id=bot_message_id,
+        user_message_id=user_message_id,
+        is_private=is_private,
+    )

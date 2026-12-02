@@ -1229,3 +1229,146 @@ async def cb_ballot(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Выбор закрыт")
     else:
         await callback.answer("Голос учтён")
+
+
+@router.callback_query(F.data.regexp(r"^pde:ok:\d+$"))
+async def cb_posted_accept(callback: CallbackQuery) -> None:
+    """«Принять» on a posted draft card — apply, including schedule_mode."""
+    if not await _guard_user(callback) or callback.data is None or callback.from_user is None:
+        return
+    if callback.message is None:
+        return
+    draft_id = int(callback.data.rsplit(":", 1)[-1])
+    async with SessionLocal() as session:
+        user = await _db_user(session, callback.from_user)
+        draft = await get_program_draft(session, draft_id)
+        if draft is None or draft.crew_id is None:
+            await callback.answer("Черновик не найден.", show_alert=True)
+            return
+        if not await _can_touch_posted(session, user, draft, callback.message.chat.type):
+            await callback.answer("Нет доступа.", show_alert=True)
+            return
+        if draft.status != "open":
+            await callback.answer("Черновик уже закрыт.", show_alert=True)
+            return
+        result = await apply_program_draft_to_crew(
+            session,
+            draft,
+            int(draft.crew_id),
+            int(user.id),
+            user=user,
+            allow_group=True,
+        )
+        if not result.get("ok"):
+            await callback.answer(str(result.get("error") or "Не вышло."), show_alert=True)
+            return
+        await session.commit()
+        text = ui.esc(str(result.get("message") or "Программа обновлена."))
+    try:
+        await callback.message.edit_text(f"{ui.ICO_DONE} {text}", parse_mode="HTML")
+    except Exception:
+        logger.debug("accept card edit failed", exc_info=True)
+    await callback.answer("Принято")
+
+
+@router.callback_query(F.data.regexp(r"^pde:ed:\d+$"))
+async def cb_posted_edit(callback: CallbackQuery) -> None:
+    """«Править» starts a short edit thread on this draft."""
+    if not await _guard_user(callback) or callback.data is None or callback.from_user is None:
+        return
+    if callback.message is None:
+        return
+    draft_id = int(callback.data.rsplit(":", 1)[-1])
+    async with SessionLocal() as session:
+        user = await _db_user(session, callback.from_user)
+        draft = await get_program_draft(session, draft_id)
+        if draft is None:
+            await callback.answer("Черновик не найден.", show_alert=True)
+            return
+        if not await _can_touch_posted(session, user, draft, callback.message.chat.type):
+            await callback.answer("Нет доступа.", show_alert=True)
+            return
+        if draft.status != "open":
+            await callback.answer("Черновик уже закрыт.", show_alert=True)
+            return
+        version = int(draft.version or 1)
+        name = draft.name or "вариант"
+        private = callback.message.chat.type not in _GROUP
+        prompt = (
+            f"Что поменять в «{ui.esc(name)}» (версия {version})?\n"
+            "Напиши правку ответом на это сообщение."
+        )
+        try:
+            sent = await callback.message.reply(prompt, parse_mode="HTML")
+        except Exception:
+            logger.debug("edit prompt failed", exc_info=True)
+            await callback.answer("Не смог спросить в чате.", show_alert=True)
+            return
+        from app.services.program_draft_edit import open_edit_session
+
+        root = int(draft.message_id or callback.message.message_id)
+        await open_edit_session(
+            session,
+            draft_id=int(draft.id),
+            chat_id=int(callback.message.chat.id),
+            user_id=int(user.id),
+            message_ids=[root, int(callback.message.message_id), int(sent.message_id)],
+            awaiting=private,
+            root_message_id=root,
+        )
+        await session.commit()
+    await callback.answer("Напиши, что поменять")
+
+
+@router.callback_query(F.data.regexp(r"^pde:un:\d+$"))
+async def cb_posted_undo(callback: CallbackQuery) -> None:
+    if not await _guard_user(callback) or callback.data is None or callback.from_user is None:
+        return
+    if callback.message is None:
+        return
+    draft_id = int(callback.data.rsplit(":", 1)[-1])
+    async with SessionLocal() as session:
+        user = await _db_user(session, callback.from_user)
+        draft = await get_program_draft(session, draft_id)
+        if draft is None:
+            await callback.answer("Черновик не найден.", show_alert=True)
+            return
+        if not await _can_touch_posted(session, user, draft, callback.message.chat.type):
+            await callback.answer("Нет доступа.", show_alert=True)
+            return
+        from app.services.program_draft_edit import (
+            render_posted_draft_html,
+            undo_named_draft,
+        )
+        from app.keyboards.drafts import posted_draft_kb
+
+        result = await undo_named_draft(session, draft, int(user.id))
+        if not result.get("ok"):
+            await callback.answer(str(result.get("error") or "Нечего возвращать."), show_alert=True)
+            return
+        fresh = await get_program_draft(session, int(draft.id))
+        html = render_posted_draft_html(
+            fresh or draft,
+            change=str(result.get("summary") or ""),
+            conflict=None,
+        )
+        markup = posted_draft_kb(
+            int(draft.id),
+            can_undo=int((fresh or draft).version or 1) > 1,
+        )
+    try:
+        await callback.message.edit_text(html, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        logger.debug("undo card edit failed", exc_info=True)
+    await callback.answer("Вернул прошлую версию")
+
+
+async def _can_touch_posted(session, user: User, draft: ProgramDraft, chat_type: ChatType) -> bool:
+    from app.services.program_draft_edit import can_edit_named_draft
+
+    return await can_edit_named_draft(
+        session,
+        draft,
+        user,
+        in_group=chat_type in _GROUP,
+    )

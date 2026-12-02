@@ -191,6 +191,22 @@ async def deliver_finished_agent(
         if not vote_on:
             quick_btn_specs = drop_vote_buttons(quick_btn_specs)
 
+    if getattr(result, "program_draft_id", None):
+        try:
+            from app.services.program_draft_edit import augment_draft_reply
+
+            async with SessionLocal() as session:
+                raw = await augment_draft_reply(
+                    session,
+                    raw=raw or "",
+                    result=result,
+                    question=question,
+                    user_id=user_id,
+                    bot=bot,
+                )
+        except Exception:
+            logger.exception("draft reply note failed")
+
     history_assistant = raw or ""
     if agent_actions:
         action_note = "; ".join(agent_actions[:8])
@@ -310,6 +326,19 @@ async def deliver_finished_agent(
             message_thread_id=message_thread_id,
         ),
     )
+
+    if getattr(result, "program_draft_id", None):
+        from app.services.program_draft_edit import finish_draft_turn
+
+        await finish_draft_turn(
+            bot,
+            result=result,
+            chat_id=chat_id,
+            user_id=user_id,
+            bot_message_id=getattr(waiting_message, "message_id", None),
+            user_message_id=reply_to_message_id,
+            is_private=kind == "chat",
+        )
 
     if kind != "chat_admin" and submitted_draft_id:
         try:

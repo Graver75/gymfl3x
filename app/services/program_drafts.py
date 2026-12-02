@@ -350,6 +350,7 @@ async def create_program_draft(
         source=source,
         status=status,
         draft_json=dump_draft(parse_draft(dump_draft(data))),
+        version=1,
         updated_at=_now(),
     )
     session.add(row)
@@ -519,8 +520,13 @@ async def apply_program_draft_to_crew(
     actor_user_id: int | None,
     *,
     user: User | None = None,
+    allow_group: bool = False,
 ) -> dict[str, Any]:
-    """Apply a variant onto a solo crew. Group programs go through a choice vote."""
+    """Apply a variant onto a crew. Group apply is the posted-card «Принять» button.
+
+    schedule_mode travels with the draft through apply_draft_dict.
+    Without allow_group, a group crew still goes through a choice vote.
+    """
     if draft.status == "deleted":
         return {"ok": False, "error": "Черновик удалён."}
     data = parse_draft(draft.draft_json)
@@ -529,7 +535,7 @@ async def apply_program_draft_to_crew(
     target = await session.get(Crew, int(target_crew_id))
     if target is None:
         return {"ok": False, "error": "Программа не найдена."}
-    if _kind_value(target.kind) != CrewKind.solo.value:
+    if _kind_value(target.kind) != CrewKind.solo.value and not allow_group:
         return {
             "ok": False,
             "error": "В тусовке вариант выбирают голосованием, не кнопкой «применить».",
@@ -561,7 +567,7 @@ async def apply_program_draft_to_crew(
         crew_id=int(target_crew_id),
         detail=f"вариант #{draft.id} «{draft.name}»; архив #{archive.id}"[:2000],
     )
-    if user is not None:
+    if user is not None and _kind_value(target.kind) == CrewKind.solo.value:
         from app.services.crew import set_active_program
 
         await set_active_program(session, user, int(target_crew_id))
