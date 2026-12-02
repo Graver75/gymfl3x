@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from aiogram import Bot
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, Message
 
 from app import ui_copy as ui
 from app.db.session import SessionLocal
@@ -154,6 +154,147 @@ def _chat_reply_looks_cut(text: str) -> bool:
     if t.rstrip().endswith("—") or t.rstrip().endswith("–"):
         return True
     return False
+
+
+async def _deliver_coach_parts(
+    *,
+    bot: Bot,
+    chat_id: int,
+    waiting_message: Message | None,
+    parts: list,
+    reply_markup,
+    send_kwargs: dict | None = None,
+) -> Message | None:
+    """Edit the placeholder with the first text part, then send the rest.
+
+    A wide table is a photo. If Telegram rejects the HTML, that piece is
+    retried as plain text so one bad tag does not drop the reply.
+    """
+    from app.services.coach_markdown import PhotoSegment, TextSegment, html_to_plain
+    from app.services.telegram_safe import TELEGRAM_MESSAGE_LIMIT, chunk_telegram_text
+
+    if not parts:
+        if waiting_message is not None:
+            try:
+                await waiting_message.edit_text(f"{ui.ICO_NN} Пустой ответ.")
+            except Exception:
+                pass
+        return
+
+    # edit_text cannot turn the placeholder into a photo. Remove it when the
+    # reply starts with a table image so the picture stays first.
+    if isinstance(parts[0], PhotoSegment) and waiting_message is not None:
+        try:
+            await waiting_message.delete()
+        except Exception:
+            logger.debug("waiting message delete failed", exc_info=True)
+            try:
+                await waiting_message.edit_text(f"{ui.ICO_NN} Таблица")
+            except Exception:
+                pass
+        waiting_message = None
+
+    markup_left = reply_markup
+    used_edit = False
+    anchor: Message | None = None
+    extra = dict(send_kwargs or {})
+
+    async def _send_new(html: str | None, plain: str, *, kw: dict) -> Message | None:
+        """HTML first, then plain text. Drop reply threading if Telegram rejects it."""
+        plain_text = (plain or html_to_plain(html or "") or html or "")[
+            :TELEGRAM_MESSAGE_LIMIT
+        ]
+
+        async def _once(*, use_html: bool, threaded: bool) -> Message:
+            sk = extra if threaded else {}
+            if use_html:
+                return await bot.send_message(chat_id, html or "", **kw, **sk)
+            return await bot.send_message(
+                chat_id, plain_text, parse_mode=None, **kw, **sk
+            )
+
+        try:
+            return await _once(use_html=True, threaded=True)
+        except Exception as exc:
+            logger.warning("Coach HTML send failed, plain fallback: %s", exc)
+            try:
+                return await _once(use_html=False, threaded=True)
+            except Exception:
+                if not extra:
+                    logger.exception("Coach chunk send failed")
+                    return None
+                try:
+                    return await _once(use_html=False, threaded=False)
+                except Exception:
+                    logger.exception("Coach chunk send failed")
+                    return None
+
+    async def _send_text(html: str, plain: str) -> bool:
+        nonlocal markup_left, used_edit, waiting_message, anchor
+        kw: dict = {}
+        if markup_left is not None:
+            kw["reply_markup"] = markup_left
+        plain_text = (plain or html_to_plain(html) or html)[:TELEGRAM_MESSAGE_LIMIT]
+        if waiting_message is not None and not used_edit:
+            try:
+                await waiting_message.edit_text(html, **kw)
+                if markup_left is not None or anchor is None:
+                    anchor = waiting_message
+                markup_left = None
+                used_edit = True
+                return True
+            except Exception as exc:
+                logger.warning("Coach HTML send failed, plain fallback: %s", exc)
+                try:
+                    await waiting_message.edit_text(
+                        plain_text, parse_mode=None, **kw
+                    )
+                    if markup_left is not None or anchor is None:
+                        anchor = waiting_message
+                    markup_left = None
+                    used_edit = True
+                    return True
+                except Exception:
+                    logger.exception("Coach plain edit failed")
+                    waiting_message = None
+        sent = await _send_new(html, plain_text, kw=kw)
+        if sent is None:
+            return False
+        if kw.get("reply_markup") is not None or anchor is None:
+            anchor = sent
+        markup_left = None
+        return True
+
+    for part in parts:
+        if isinstance(part, PhotoSegment):
+            kw = {}
+            if markup_left is not None:
+                kw["reply_markup"] = markup_left
+            try:
+                sent_photo = await bot.send_photo(
+                    chat_id,
+                    BufferedInputFile(part.png, filename="table.png"),
+                    **kw,
+                    **extra,
+                )
+                if markup_left is not None or anchor is None:
+                    anchor = sent_photo
+                markup_left = None
+                continue
+            except Exception:
+                logger.exception("Coach table photo failed, sending text fallback")
+                alt_chunks = chunk_telegram_text(
+                    part.alt_html, limit=TELEGRAM_MESSAGE_LIMIT
+                ) or [part.alt_html[:TELEGRAM_MESSAGE_LIMIT]]
+                for chunk in alt_chunks:
+                    if not await _send_text(chunk, html_to_plain(chunk)):
+                        return anchor
+            continue
+        if not isinstance(part, TextSegment) or not part.html.strip():
+            continue
+        if not await _send_text(part.html, part.plain):
+            return anchor
+    return anchor
 
 
 async def run_coach_and_reply(
@@ -323,9 +464,8 @@ async def run_coach_and_reply(
             }
             # Do not merge live into focus — avoids duplicate payload in prompt/JSON
 
-        from app.services.telegram_safe import chunk_telegram_text, typing_indicator
+        from app.services.telegram_safe import typing_indicator
 
-        chunks: list[str] = []
         submitted_draft_id: int | None = None
         agent_actions: list[str] = []
         agent_tool_trace: list[dict[str, Any]] = []
@@ -653,24 +793,26 @@ async def run_coach_and_reply(
             except Exception:
                 logger.exception("Dialog history save failed (reply still sent)")
 
-            safe = (
-                ui.coach_pretty_html(raw)
-                if kind
-                in {
-                    "chat",
-                    "chat_group",
-                    "session",
-                    "week",
-                    "month",
-                    "exercise",
-                    "session_group",
-                    "week_group",
-                }
-                else ui.coach_html(raw)
+            from app.services.coach_markdown import (
+                append_text,
+                expand_outbound,
+                prepend_text,
+                render_coach_message,
             )
+
+            pretty = kind in {
+                "chat",
+                "chat_group",
+                "session",
+                "week",
+                "month",
+                "exercise",
+                "session_group",
+                "week_group",
+            }
+            segments = render_coach_message(raw, pretty=pretty, images=True)
             if kind in _AGENT_KINDS:
                 # Chat replies look like a person talking — no “Ответ тренера” header.
-                body = safe
                 title = None
             elif kind == "live_set":
                 title = "Совет по подходу"
@@ -681,7 +823,11 @@ async def run_coach_and_reply(
             else:
                 title = "ИИ-разбор"
             if title is not None:
-                body = f"{ui.ICO_NN} <b>{title}</b>\n\n{safe}"
+                prepend_text(
+                    segments,
+                    f"{ui.ICO_NN} <b>{title}</b>",
+                    f"{ui.ICO_NN} {title}",
+                )
             # Temporary debug: show which tools fired (not saved to dialog history).
             tools_footer = ""
             tools_footer_plain = ""
@@ -694,8 +840,7 @@ async def run_coach_and_reply(
                 tools_footer = format_agent_tools_footer(agent_tool_trace)
                 tools_footer_plain = format_agent_tools_footer_plain(agent_tool_trace)
                 if tools_footer:
-                    body = f"{body}\n\n{tools_footer}"
-            chunks = chunk_telegram_text(body, limit=3500) or [body]
+                    append_text(segments, tools_footer, tools_footer_plain)
 
             reply_markup = None
             if kind == "chat_admin":
@@ -751,8 +896,11 @@ async def run_coach_and_reply(
                             f"{ui.esc(op_summary or '—')}\n"
                             f"<i>Применить или отклонить кнопками ниже.</i>"
                         )
-                        body = f"{body}\n\n<blockquote>{card}</blockquote>"
-                        chunks = chunk_telegram_text(body, limit=3500) or [body]
+                        append_text(
+                            segments,
+                            f"<blockquote>{card}</blockquote>",
+                            ui.coach_plain(card),
+                        )
                     reply_markup = admin_chat_reply_kb(
                         quick_rows,
                         panel=agent_panel,
@@ -787,51 +935,21 @@ async def run_coach_and_reply(
                     logger.exception("Quick reply buttons store failed")
                     reply_markup = None
 
-            try:
-                await waiting_message.edit_text(
-                    chunks[0], reply_markup=reply_markup
-                )
-            except Exception as send_exc:
-                # Broken HTML — real plain text, no parse_mode (coach_html can
-                # still produce crossed <i>/<b> from messy Markdown).
-                logger.warning("Coach HTML send failed, plain fallback: %s", send_exc)
-                plain = ui.coach_plain(raw)
-                fallback = (
-                    plain
-                    if title is None
-                    else f"{ui.ICO_NN} {title}\n\n{plain}"
-                )
-                if tools_footer_plain:
-                    fallback = f"{fallback}\n\n{tools_footer_plain}"
-                if len(fallback) > 3900:
-                    fallback = fallback[:3890] + "…"
-                await waiting_message.edit_text(
-                    fallback,
-                    reply_markup=reply_markup,
-                    parse_mode=None,
-                )
-                chunks = []
-
-        extra_kw: dict[str, Any] = {}
-        if kind == "chat_group":
+            outbound = expand_outbound(segments)
             from app.services.agent.live import thread_kwargs
 
-            extra_kw = thread_kwargs(
-                kind=kind,
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
+            await _deliver_coach_parts(
+                bot=bot,
+                chat_id=chat_id,
+                waiting_message=waiting_message,
+                parts=outbound,
+                reply_markup=reply_markup,
+                send_kwargs=thread_kwargs(
+                    kind=kind,
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                ),
             )
-        for extra in chunks[1:] if chunks else []:
-            try:
-                await bot.send_message(chat_id, extra, **extra_kw)
-            except Exception:
-                try:
-                    await bot.send_message(
-                        chat_id, ui.coach_plain(extra), parse_mode=None, **extra_kw
-                    )
-                except Exception:
-                    logger.exception("Coach extra chunk send failed")
-                    break
 
         if kind in _AGENT_KINDS and kind != "chat_admin" and submitted_draft_id:
             try:

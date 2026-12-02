@@ -7659,7 +7659,7 @@ async def adm_agent_feedback(callback: CallbackQuery) -> None:
 
     page, kind_code, sev_code = _agfb_codes(callback.data)
     kind_code, sev_code, kind, severity = resolve_filter(kind_code, sev_code)
-    page_size = 8
+    page_size = 6
     async with SessionLocal() as session:
         items, total = await list_feedback_runs(
             session,
@@ -7671,7 +7671,15 @@ async def adm_agent_feedback(callback: CallbackQuery) -> None:
         grouped = await feedback_for_runs(session, [int(row.id) for row in items])
     await safe_edit_text(
         callback.message,
-        format_feedback_list(total=total, kind_code=kind_code, sev_code=sev_code),
+        format_feedback_list(
+            items,
+            grouped,
+            total=total,
+            page=page,
+            page_size=page_size,
+            kind_code=kind_code,
+            sev_code=sev_code,
+        ),
         reply_markup=admin_agent_feedback_kb(
             items,
             page=page,
@@ -7696,29 +7704,45 @@ async def adm_agent_feedback_detail(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
     try:
         run_id = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        chunk = int(parts[6]) if len(parts) > 6 else 0
     except (ValueError, IndexError):
         await callback.answer("Битый id", show_alert=True)
         return
-    page, kind_code, sev_code = _agfb_codes(callback.data, detail=True)
+    kind_code = parts[4] if len(parts) > 4 else "all"
+    sev_code = parts[5] if len(parts) > 5 else "all"
     from app.services.agent.self_feedback import resolve_filter
 
     kind_code, sev_code, _kind, _sev = resolve_filter(kind_code, sev_code)
     from app.db.session import SessionLocal
     from app.keyboards import admin_agent_feedback_detail_kb
-    from app.services.agent.self_feedback import feedback_for_run, format_feedback_detail
+    from app.services.agent.self_feedback import (
+        feedback_for_run,
+        format_feedback_detail_pages,
+    )
     from app.services.agent_runs import get_agent_run
 
     async with SessionLocal() as session:
         row = await get_agent_run(session, run_id)
         notes = await feedback_for_run(session, run_id) if row else []
-        text = format_feedback_detail(row, notes) if row else ""
+        pages = format_feedback_detail_pages(row, notes) if row else []
     if not row:
         await callback.answer("Не найдено", show_alert=True)
         return
+    if not pages:
+        pages = ["<i>Пусто.</i>"]
+    chunk = max(0, min(chunk, len(pages) - 1))
     await safe_edit_text(
         callback.message,
-        text,
-        reply_markup=admin_agent_feedback_detail_kb(run_id, page, kind_code, sev_code),
+        pages[chunk],
+        reply_markup=admin_agent_feedback_detail_kb(
+            run_id,
+            page,
+            kind_code,
+            sev_code,
+            chunk=chunk,
+            chunks=len(pages),
+        ),
     )
     await callback.answer()
 
@@ -7745,6 +7769,34 @@ async def adm_agent_feedback_aggregate(callback: CallbackQuery) -> None:
         callback.message,
         format_feedback_aggregate(groups, scanned=scanned, kind_code=kind_code),
         reply_markup=admin_agent_feedback_agg_kb(kind_code),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:agfbd:"))
+async def adm_agent_feedback_digest(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None or callback.data is None:
+        return
+    user = await _full_admin(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not user:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    window = "week" if callback.data.endswith(":week") else "day"
+    hours = 24 * 7 if window == "week" else 24
+    label = "7 дней" if window == "week" else "сутки"
+    from app.db.session import SessionLocal
+    from app.keyboards import admin_agent_feedback_digest_kb
+    from app.services.agent.self_feedback import format_feedback_digest, recent_feedback
+
+    async with SessionLocal() as session:
+        items = await recent_feedback(session, hours=hours)
+    text = format_feedback_digest(items, period_label=label)
+    if not text:
+        text = f"<b>Заметки · {label}</b>\n<i>Новых нет.</i>"
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=admin_agent_feedback_digest_kb(),
     )
     await callback.answer()
 

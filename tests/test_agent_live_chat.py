@@ -20,6 +20,7 @@ from app.services.agent.live import (
     decide_text_for_pending,
     ensure_agent_paused_runs,
     inject_answer,
+    live_message_parts,
     same_thread,
 )
 from app.services.agent.tools import ALWAYS_ON_TOOLS, openai_tools_schema
@@ -35,6 +36,62 @@ def test_live_tools_always_on_and_in_schema():
     assert "ask_user" in names
     ask = next(t for t in openai_tools_schema() if t["function"]["name"] == "ask_user")
     assert "question" in ask["function"]["parameters"]["required"]
+
+
+def test_live_messages_use_markdown_html():
+    from app.services.coach_markdown import PhotoSegment, TextSegment
+
+    parts = live_message_parts("Сейчас гляну **жим** и историю.", kind="chat")
+    assert parts and isinstance(parts[0], TextSegment)
+    assert "<b>жим</b>" in parts[0].html
+    assert "**" not in parts[0].html
+    assert "жим" in parts[0].plain
+    assert "<b>" not in parts[0].plain
+
+    table = (
+        "| Упр | кг |\n"
+        "|---|---:|\n"
+        "| Жим лёжа | 100 |\n"
+        "| Тяга | 60 |\n"
+    )
+    rendered = live_message_parts(table, kind="chat")
+    blob = " ".join(
+        p.html if isinstance(p, TextSegment) else p.alt_html for p in rendered
+    )
+    assert "<pre>" in blob or any(isinstance(p, PhotoSegment) for p in rendered)
+    assert "|---|" not in blob
+
+
+@pytest.mark.asyncio
+async def test_live_send_falls_back_to_plain():
+    from app.services.coach_delivery import _deliver_coach_parts
+    from app.services.agent.live import live_message_parts
+
+    class Bot:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, dict]] = []
+
+        async def send_message(self, chat_id, text, **kw):
+            if kw.get("parse_mode", "HTML") != None and "<b>" in text:
+                raise RuntimeError("bad html")
+            self.sent.append((text, kw))
+            return type("M", (), {"message_id": len(self.sent)})()
+
+    bot = Bot()
+    parts = live_message_parts("Сейчас гляну **жим**.", kind="chat_group")
+    msg = await _deliver_coach_parts(
+        bot=bot,
+        chat_id=7,
+        waiting_message=None,
+        parts=parts,
+        reply_markup=None,
+        send_kwargs={"reply_to_message_id": 3},
+    )
+    assert msg is not None and msg.message_id == 1
+    assert bot.sent[0][1].get("parse_mode") is None
+    assert "<b>" not in bot.sent[0][0]
+    assert "жим" in bot.sent[0][0]
+    assert bot.sent[0][1]["reply_to_message_id"] == 3
 
 
 def test_ack_from_first_step_text_only():

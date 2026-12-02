@@ -205,18 +205,7 @@ async def deliver_finished_agent(
         assistant_text=history_assistant,
     )
 
-    pretty_kinds = {
-        "chat",
-        "chat_group",
-        "session",
-        "week",
-        "month",
-        "exercise",
-        "session_group",
-        "week_group",
-    }
-    safe = ui.coach_pretty_html(raw) if kind in pretty_kinds else ui.coach_html(raw)
-    body = safe
+    tools_footer = ""
     tools_footer_plain = ""
     if agent_tool_trace:
         from app.services.agent.tools_footer import (
@@ -226,8 +215,6 @@ async def deliver_finished_agent(
 
         tools_footer = format_agent_tools_footer(agent_tool_trace)
         tools_footer_plain = format_agent_tools_footer_plain(agent_tool_trace)
-        if tools_footer:
-            body = f"{body}\n\n{tools_footer}"
 
     reply_markup = None
     if kind == "chat_admin":
@@ -279,6 +266,23 @@ async def deliver_finished_agent(
             logger.exception("Quick reply buttons store failed")
             reply_markup = None
 
+    from app.services.agent.live import thread_kwargs
+    from app.services.coach_delivery import _deliver_coach_parts
+    from app.services.coach_markdown import append_text, expand_outbound, render_coach_message
+
+    pretty = kind in {
+        "chat",
+        "chat_group",
+        "session",
+        "week",
+        "month",
+        "exercise",
+        "session_group",
+        "week_group",
+    }
+    segments = render_coach_message(raw or "", pretty=pretty, images=True)
+    if tools_footer:
+        append_text(segments, tools_footer, tools_footer_plain)
     if kind == "chat_admin" and agent_op_draft_id is not None:
         try:
             from app.services.agent.admin_ops import format_op_draft_html, get_draft
@@ -287,65 +291,25 @@ async def deliver_finished_agent(
                 drow = await get_draft(session, int(agent_op_draft_id))
                 if drow is not None and drow.status == "open":
                     card = await format_op_draft_html(session, drow)
-                    body = f"{body}\n\n<blockquote>{card}</blockquote>"
+                    append_text(
+                        segments,
+                        f"<blockquote>{card}</blockquote>",
+                        card,
+                    )
         except Exception:
             logger.debug("op draft preview failed", exc_info=True)
-
-    from app.services.telegram_safe import chunk_telegram_text
-
-    chunks = chunk_telegram_text(body, limit=3500) or [body or "…"]
-    sent_plain = False
-    if waiting_message is not None:
-        try:
-            await waiting_message.edit_text(chunks[0], reply_markup=reply_markup)
-        except Exception as send_exc:
-            logger.warning("Coach HTML send failed, plain fallback: %s", send_exc)
-            plain = ui.coach_plain(raw)
-            if tools_footer_plain:
-                plain = f"{plain}\n\n{tools_footer_plain}"
-            if len(plain) > 3900:
-                plain = plain[:3890] + "…"
-            await waiting_message.edit_text(
-                plain, reply_markup=reply_markup, parse_mode=None
-            )
-            sent_plain = True
-            chunks = []
-    else:
-        from app.services.agent.live import send_threaded
-
-        try:
-            await send_threaded(
-                bot,
-                chat_id,
-                chunks[0],
-                kind=kind,
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
-            )
-        except Exception:
-            await bot.send_message(chat_id, ui.coach_plain(raw)[:3900], parse_mode=None)
-            chunks = []
-
-    if not sent_plain:
-        from app.services.agent.live import thread_kwargs
-
-        extra_kw: dict[str, Any] = {}
-        if kind == "chat_group":
-            extra_kw = thread_kwargs(
-                kind=kind,
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
-            )
-        for extra in chunks[1:]:
-            try:
-                await bot.send_message(chat_id, extra, **extra_kw)
-            except Exception:
-                try:
-                    await bot.send_message(
-                        chat_id, ui.coach_plain(extra), parse_mode=None
-                    )
-                except Exception:
-                    break
+    await _deliver_coach_parts(
+        bot=bot,
+        chat_id=chat_id,
+        waiting_message=waiting_message,
+        parts=expand_outbound(segments),
+        reply_markup=reply_markup,
+        send_kwargs=thread_kwargs(
+            kind=kind,
+            reply_to_message_id=reply_to_message_id,
+            message_thread_id=message_thread_id,
+        ),
+    )
 
     if kind != "chat_admin" and submitted_draft_id:
         try:

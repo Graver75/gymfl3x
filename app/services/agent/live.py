@@ -436,6 +436,22 @@ def ask_keyboard(run_id: int, options: list[str]):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def live_message_parts(text: str, *, kind: str | None):
+    """Markdown for a progress note or a question, same renderer as the final reply."""
+    from app.services.coach_markdown import (
+        TextSegment,
+        expand_outbound,
+        render_coach_message,
+    )
+
+    pretty = (kind or "chat") != "chat_admin"
+    segments = render_coach_message(text or "", pretty=pretty, images=True)
+    if not segments and (text or "").strip():
+        raw = (text or "").strip()
+        segments = [TextSegment(raw, raw)]
+    return expand_outbound(segments)
+
+
 async def send_threaded(
     bot,
     chat_id: int,
@@ -446,29 +462,22 @@ async def send_threaded(
     message_thread_id: int | None,
     reply_markup=None,
 ) -> Any:
-    kw = thread_kwargs(
-        kind=kind,
-        reply_to_message_id=reply_to_message_id,
-        message_thread_id=message_thread_id,
+    """Post send_update / ask_user as HTML, then plain text if Telegram rejects it."""
+    from app.services.coach_delivery import _deliver_coach_parts
+
+    parts = live_message_parts(text, kind=kind)
+    return await _deliver_coach_parts(
+        bot=bot,
+        chat_id=int(chat_id),
+        waiting_message=None,
+        parts=parts,
+        reply_markup=reply_markup,
+        send_kwargs=thread_kwargs(
+            kind=kind,
+            reply_to_message_id=reply_to_message_id,
+            message_thread_id=message_thread_id,
+        ),
     )
-    try:
-        return await bot.send_message(
-            chat_id,
-            text,
-            reply_markup=reply_markup,
-            parse_mode=None,
-            **kw,
-        )
-    except Exception:
-        if not kw:
-            raise
-        logger.debug("threaded send failed, retry plain", exc_info=True)
-        return await bot.send_message(
-            chat_id,
-            text,
-            reply_markup=reply_markup,
-            parse_mode=None,
-        )
 
 
 def make_live_poster(
