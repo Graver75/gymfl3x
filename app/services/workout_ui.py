@@ -20,6 +20,7 @@ class FreeExercise:
     weight_step: float = 2.5
     machine_name: str | None = None
     bodyweight: bool = False
+    timed: bool = False
 
 
 def touch_action_iso() -> str:
@@ -112,6 +113,7 @@ def free_from_archive(item) -> FreeExercise:
         weight_step=item.weight_step or 2.5,
         machine_name=getattr(item, "machine_name", None),
         bodyweight=bool(getattr(item, "bodyweight", False)),
+        timed=bool(getattr(item, "timed", False)),
     )
 
 
@@ -137,6 +139,7 @@ async def resolve_exercise(session, data: dict):
             weight_step=float(free.get("weight_step") or 2.5),
             machine_name=free.get("machine_name"),
             bodyweight=bool(free.get("bodyweight")),
+            timed=bool(free.get("timed")),
         )
     # Last resort: name still in FSM from template card
     name = (data.get("exercise_name") or "").strip()
@@ -150,5 +153,6 @@ async def resolve_exercise(session, data: dict):
             weight_step=float(data.get("weight_step") or 2.5),
             machine_name=data.get("machine_name"),
             bodyweight=bool(data.get("bodyweight")),
+            timed=bool(data.get("timed")),
         )
     return None

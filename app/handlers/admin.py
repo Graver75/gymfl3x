@@ -279,13 +279,22 @@ def _deny_archive_touch(actor: User, item: ExerciseArchive) -> str | None:
     return "Нельзя менять чужое / общий без суперадмина"
 
 
+def _load_kind(obj) -> str:
+    if getattr(obj, "timed", False):
+        return "на время"
+    if getattr(obj, "bodyweight", False):
+        return "свой вес"
+    return "внешний вес"
+
+
 def _exercise_text(ex: TemplateExercise, template_name: str) -> str:
     from app.data.muscle_groups import format_muscles_ru, parse_muscle_groups
 
     machine = getattr(ex, "machine_name", None) or "—"
     pair = getattr(ex, "superset_pair_key", None) or "—"
-    load = "свой вес" if getattr(ex, "bodyweight", False) else "внешний вес"
+    load = _load_kind(ex)
     muscles = format_muscles_ru(parse_muscle_groups(getattr(ex, "muscle_groups", None)))
+    unit = " с" if getattr(ex, "timed", False) else ""
     return (
         f"{ex.name}\n"
         f"Шаблон: {template_name}\n"
@@ -294,7 +303,7 @@ def _exercise_text(ex: TemplateExercise, template_name: str) -> str:
         f"Суперсет-пара: {pair}\n"
         f"Нагрузка: {load}\n"
         f"Позиция: {ex.position + 1}\n"
-        f"Цель: {ex.target_sets}×{ex.target_reps_min}-{ex.target_reps_max}\n"
+        f"Цель: {ex.target_sets}×{ex.target_reps_min}-{ex.target_reps_max}{unit}\n"
         f"Шаг веса: {ex.weight_step:g} кг"
     )
 
@@ -2103,6 +2112,9 @@ async def adm_ex_bw_toggle(callback: CallbackQuery, state: FSMContext) -> None:
         if not ex:
             await callback.answer("Упражнение удалено", show_alert=True)
             return
+        if getattr(ex, "timed", False):
+            await callback.answer("Это упражнение на время — подход в секундах", show_alert=True)
+            return
         new_bw = not bool(ex.bodyweight)
         n = await set_bodyweight_for_exercise_name(session, ex.name, new_bw)
         await session.refresh(ex)
@@ -3018,7 +3030,7 @@ async def adm_archive_view(callback: CallbackQuery) -> None:
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Мышцы: {format_muscles_ru(parse_muscle_groups(item.muscle_groups))}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Цель: {item.target_sets}×{item.target_reps_min}-{item.target_reps_max}, "
             f"шаг {item.weight_step:g} кг\n"
             f"Сейчас в шаблонах: {', '.join(names) if names else 'нигде (только архив)'}"
@@ -3198,7 +3210,7 @@ async def adm_arch_muscles_done(callback: CallbackQuery) -> None:
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Мышцы: {format_muscles_ru(keys)}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Цель: {item.target_sets}×{item.target_reps_min}-{item.target_reps_max}, "
             f"шаг {item.weight_step:g} кг\n"
             f"Сейчас в шаблонах: {', '.join(names) if names else 'нигде (только архив)'}"
@@ -3281,7 +3293,7 @@ async def adm_archive_pair_save(message: Message, state: FSMContext) -> None:
             f"{item.name}\n"
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Обновлено копий в шаблонах: {n}"
         )
         item_pk = item.id
@@ -3307,6 +3319,9 @@ async def adm_archive_bw_toggle(callback: CallbackQuery) -> None:
         if deny:
             await callback.answer(deny, show_alert=True)
             return
+        if getattr(item, "timed", False):
+            await callback.answer("Это упражнение на время — подход в секундах", show_alert=True)
+            return
         new_bw = not bool(item.bodyweight)
         n = await set_bodyweight_for_exercise_name(
             session, item.name, new_bw, owner_user_id=item.owner_user_id
@@ -3328,7 +3343,7 @@ async def adm_archive_bw_toggle(callback: CallbackQuery) -> None:
             f"{item.name}\n"
             f"Тренажёр: {item.machine_name or '—'}\n"
             f"Суперсет-пара: {item.superset_pair_key or '—'}\n"
-            f"Нагрузка: {'свой вес' if item.bodyweight else 'внешний вес'}\n"
+            f"Нагрузка: {_load_kind(item)}\n"
             f"Обновлено копий в шаблонах: {n}"
         )
         item_pk = item.id

@@ -50,4 +50,8 @@ class ClearStateOnMenuMiddleware(BaseMiddleware):
                 if cur and str(cur).startswith("OnboardingSG:"):
                     return await handler(event, data)
                 await state.clear()
+                if event.chat is not None and event.from_user is not None:
+                    from app.services.live_timers import cancel as cancel_live
+
+                    await cancel_live(event.chat.id, event.from_user.id)
         return await handler(event, data)

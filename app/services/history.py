@@ -9,7 +9,13 @@ from sqlalchemy.orm import selectinload
 
 from app.db.models import ExerciseNoteLog, SessionSet, SessionStatus, WorkoutSession
 from app.services.archive import name_key
-from app.services.progression import DIFFICULTY_LABELS, format_segment, format_session_exercise
+from app.services.progression import (
+    DIFFICULTY_LABELS,
+    duration_of,
+    format_duration,
+    format_segment,
+    format_session_exercise,
+)
 from app import ui_copy as ui
 
 
@@ -346,7 +352,9 @@ def _unique_ints(values: list[int | None]) -> list[int]:
 
 
 def _format_set_line(s: SessionSet) -> str:
-    seg = format_segment(int(s.reps or 0), float(s.weight or 0))
+    seg = format_segment(
+        int(s.reps or 0), float(s.weight or 0), duration_sec=duration_of(s)
+    )
     if (s.set_number or 0) > 0:
         label = f"#{s.set_number}"
         if s.drop_index:
@@ -499,6 +507,8 @@ async def format_exercise_history(
         lines.append(
             f"{ui.ICO_PR} PR: {pr['best_weight']:g} кг · лучший сет {pr['best_set_weight']:g}×{pr['best_reps']}"
         )
+    elif pr.get("best_duration") is not None:
+        lines.append(f"{ui.ICO_PR} PR: {format_duration(int(pr['best_duration']))}")
     elif pr.get("best_reps") is not None:
         lines.append(f"{ui.ICO_PR} PR: {pr['best_reps']} повт")
     lines.append("")
@@ -508,7 +518,9 @@ async def format_exercise_history(
         diff = DIFFICULTY_LABELS.get(rows[-1].difficulty, "") if rows else ""
         set_bits = []
         for s in rows:
-            bit = format_segment(int(s.reps), float(s.weight))
+            bit = format_segment(
+                int(s.reps), float(s.weight), duration_sec=duration_of(s)
+            )
             if s.rpe_1_10 is not None:
                 bit += f"@{s.rpe_1_10}"
             set_bits.append(bit)
@@ -546,6 +558,7 @@ async def exercise_personal_records(
     best_weight = None
     best_reps = None
     best_set_weight = None
+    best_duration = None
     best_score = -1.0
     for ws in history:
         for s in ws.sets:
@@ -553,6 +566,11 @@ async def exercise_personal_records(
                 if not (exercise_name and name_key(s.exercise_name) == name_key(exercise_name)):
                     continue
             elif exercise_name and name_key(s.exercise_name) != name_key(exercise_name):
+                continue
+            dur = duration_of(s)
+            if dur:
+                if best_duration is None or dur > best_duration:
+                    best_duration = dur
                 continue
             w = float(s.weight)
             r = int(s.reps)
@@ -567,10 +585,13 @@ async def exercise_personal_records(
         "best_weight": best_weight,
         "best_reps": best_reps,
         "best_set_weight": best_set_weight,
+        "best_duration": best_duration,
     }
 
 
 def format_pr_line(pr: dict) -> str:
+    if pr.get("best_duration"):
+        return f"PR: {format_duration(int(pr['best_duration']))}"
     if pr.get("best_weight") is None and pr.get("best_reps") is None:
         return ""
     bw = pr.get("best_weight")
@@ -678,7 +699,11 @@ async def format_athlete_week(session: AsyncSession, user_id: int, *, days: int 
         for name, rows in grouped.items():
             mains = [r for r in rows if (r.drop_index or 0) == 0] or rows
             top = max(mains, key=lambda r: float(r.weight))
-            lines.append(f"  {name}: {format_session_exercise(rows)} (раб. {top.weight:g})")
+            summary = format_session_exercise(rows)
+            if any(duration_of(r) for r in rows):
+                lines.append(f"  {name}: {summary}")
+            else:
+                lines.append(f"  {name}: {summary} (раб. {top.weight:g})")
             if rows[-1].difficulty.value in ("hard", "failure"):
                 stuck.append(f"• {name} ({ui.format_user_date(ws.session_date)})")
     if stuck:
