@@ -320,3 +320,76 @@ async def agent_quick_reply(callback: CallbackQuery, state: FSMContext) -> None:
             group_chat_db_id=group_chat_db_id,
         )
     )
+
+
+@router.callback_query(F.data.regexp(r"^agu:\d+:\d+$"))
+async def agent_ask_choice(callback: CallbackQuery) -> None:
+    """Button answer for a paused ask_user. Only the asking user can resume it."""
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    try:
+        _, run_s, idx_s = callback.data.split(":")
+        paused_id = int(run_s)
+        option_index = int(idx_s)
+    except ValueError:
+        await callback.answer("Кнопка устарела", show_alert=True)
+        return
+
+    from sqlalchemy import select
+
+    from app.db.models import AgentPausedRun, User
+    from app.services.agent.live import actor_may_answer
+    from app.services.coach_ask import resume_ask_and_reply
+
+    async with SessionLocal() as session:
+        row = await session.get(AgentPausedRun, paused_id)
+        if row is None or row.status != "waiting":
+            await callback.answer("Вопрос уже закрыт", show_alert=True)
+            return
+        if int(row.chat_id) != int(callback.message.chat.id):
+            await callback.answer("Кнопка не из этого чата", show_alert=True)
+            return
+        actor = (
+            await session.execute(
+                select(User).where(User.telegram_id == callback.from_user.id)
+            )
+        ).scalar_one_or_none()
+        if actor is None or not actor_may_answer(
+            asker_user_id=int(row.user_id), actor_user_id=int(actor.id)
+        ):
+            await callback.answer("Это вопрос не тебе", show_alert=False)
+            return
+        import json
+
+        try:
+            options = json.loads(row.options_json or "[]")
+        except Exception:
+            options = []
+        if not isinstance(options, list) or option_index < 0 or option_index >= len(options):
+            await callback.answer("Нет такого варианта", show_alert=True)
+            return
+        answer = str(options[option_index])
+
+    try:
+        await callback.answer(answer[:40])
+    except Exception:
+        pass
+    waiting = None
+    try:
+        line = f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · продолжаю…"
+        if callback.message.chat.type in {"group", "supergroup"}:
+            waiting = await callback.message.reply(line)
+        else:
+            waiting = await callback.message.answer(line)
+    except Exception:
+        logger.debug("ask button waiting message failed", exc_info=True)
+    asyncio.create_task(
+        resume_ask_and_reply(
+            bot=callback.bot,
+            paused_id=paused_id,
+            source="button",
+            answer_text=answer,
+            option_index=option_index,
+            waiting_message=waiting,
+        )
+    )

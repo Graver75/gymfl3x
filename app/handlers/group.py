@@ -117,9 +117,19 @@ async def group_addressed_to_bot(message: Message, bot: Bot) -> None:
 
     me = await bot.get_me()
     bot_username = getattr(me, "username", None)
-    if not message_addresses_bot(
+    addressed = message_addresses_bot(
         message, bot_id=me.id, bot_username=bot_username
-    ):
+    )
+    from app.services.coach_ask import maybe_resume_ask_from_message
+
+    # The asking user can answer without a new @mention. Someone else is ignored.
+    # A new question that does not address the bot leaves the question open.
+    ask_mode = await maybe_resume_ask_from_message(
+        message, accept_new_question=addressed
+    )
+    if ask_mode == "stop":
+        return
+    if ask_mode != "force_new" and not addressed:
         return
 
     text = strip_bot_mention(message.text or "", bot_username)

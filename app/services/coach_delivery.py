@@ -332,9 +332,25 @@ async def run_coach_and_reply(
         agent_followups: list[dict[str, str]] = []
         agent_panel: str | None = None
         agent_op_draft_id: int | None = None
+        message_thread_id = getattr(waiting_message, "message_thread_id", None)
+        reply_to_message_id = None
+        replied = getattr(waiting_message, "reply_to_message", None)
+        if replied is not None:
+            reply_to_message_id = getattr(replied, "message_id", None)
+
         async with typing_indicator(bot, chat_id):
             if kind in _AGENT_KINDS:
+                from app.services.agent.live import supersede_waiting_asks
                 from app.services.agent.loop import run_agent_turn
+
+                try:
+                    async with SessionLocal() as sup_session:
+                        await supersede_waiting_asks(
+                            sup_session, user_id=user_id, chat_id=chat_id
+                        )
+                        await sup_session.commit()
+                except Exception:
+                    logger.debug("supersede pending ask failed", exc_info=True)
 
                 agent = await run_agent_turn(
                     user_id=user_id,
@@ -353,7 +369,19 @@ async def run_coach_and_reply(
                     bot=bot,
                     chat_id=chat_id,
                     group_chat_db_id=group_chat_db_id,
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
                 )
+                if getattr(agent, "status", None) == "waiting_user":
+                    await _remember_ask_turn(
+                        kind=kind,
+                        user_id=user_id,
+                        group_chat_db_id=group_chat_db_id,
+                        question=question,
+                        ask_text=getattr(agent, "ask_text", None),
+                    )
+                    await _dismiss_waiting(waiting_message)
+                    return
                 raw = agent.text
                 submitted_draft_id = agent.submitted_draft_id
                 agent_actions = list(agent.actions or [])
@@ -784,13 +812,22 @@ async def run_coach_and_reply(
                 )
                 chunks = []
 
+        extra_kw: dict[str, Any] = {}
+        if kind == "chat_group":
+            from app.services.agent.live import thread_kwargs
+
+            extra_kw = thread_kwargs(
+                kind=kind,
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
+            )
         for extra in chunks[1:] if chunks else []:
             try:
-                await bot.send_message(chat_id, extra)
+                await bot.send_message(chat_id, extra, **extra_kw)
             except Exception:
                 try:
                     await bot.send_message(
-                        chat_id, ui.coach_plain(extra), parse_mode=None
+                        chat_id, ui.coach_plain(extra), parse_mode=None, **extra_kw
                     )
                 except Exception:
                     logger.exception("Coach extra chunk send failed")
@@ -846,3 +883,9 @@ async def run_coach_and_reply(
                 )
         except Exception:
             pass
+
+
+from app.services.coach_ask import (  # noqa: E402
+    dismiss_waiting as _dismiss_waiting,
+    remember_ask_turn as _remember_ask_turn,
+)

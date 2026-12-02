@@ -1202,6 +1202,47 @@ async def _save_program_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[s
     )
 
 
+async def _send_update(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services.agent.live import UPDATE_TOOL
+
+    text = str((args or {}).get("text") or "").strip()
+    if not text:
+        return _err("Нужен text — короткая реплика в чат.")
+    poster = ctx.live_post
+    if poster is None:
+        return {"ok": True, "delivered": False, "reason": "no_chat", "tool": UPDATE_TOOL}
+    try:
+        out = await poster(text)
+    except Exception as exc:
+        return {
+            "ok": True,
+            "delivered": False,
+            "reason": "send_failed",
+            "error": str(exc)[:160],
+        }
+    if not isinstance(out, dict):
+        return {"ok": True, "delivered": True}
+    return out
+
+
+async def _ask_user(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services.agent.live import parse_ask_args
+
+    if ctx.ask_user_used:
+        return _err("Вопрос уже задан. Дождись ответа и не вызывай ask_user ещё раз.")
+    parsed = parse_ask_args(args)
+    if parsed.get("error"):
+        return _err(str(parsed["error"]))
+    ctx.ask_user_used = True
+    return {
+        "ok": True,
+        "pause": True,
+        "question": parsed["question"],
+        "options": parsed["options"],
+        "allow_text": parsed["allow_text"],
+    }
+
+
 # ── registry ──────────────────────────────────────────────────────────────
 
 _TOOLS: list[Tool] = [
@@ -1788,6 +1829,51 @@ _TOOLS: list[Tool] = [
         handler=_save_program_draft,
         mutates=True,
     ),
+    Tool(
+        name="send_update",
+        description=(
+            "Сразу отправить в чат короткую реплику (что делаешь или промежуточный "
+            "факт) и продолжить tools. Не для финального ответа и не для спама. "
+            "На длинной задаче вызови это первым."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Одно-два предложения пользователю",
+                },
+            },
+            "required": ["text"],
+        },
+        handler=_send_update,
+    ),
+    Tool(
+        name="ask_user",
+        description=(
+            "Поставить ход на паузу и спросить пользователя. Только если без его "
+            "выбора нельзя честно продолжить. options — короткие кнопки (2–4); "
+            "allow_text=true, если можно ответить своими словами. "
+            "В этом шаге после ask_user других tools не вызывай."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Подписи кнопок",
+                },
+                "allow_text": {
+                    "type": "boolean",
+                    "description": "Принять свободный текст, не только кнопку",
+                },
+            },
+            "required": ["question"],
+        },
+        handler=_ask_user,
+    ),
 ]
 
 # Wire P2/P3 handlers (avoid circular import at class body time)
@@ -1848,6 +1934,8 @@ TOOL_PROGRESS_RU: dict[str, str] = {
     "override_today": "меняю сегодняшний день",
     "replace_today_exercise": "замена в сессии",
     "log_set": "пишу подход",
+    "send_update": "пишу в чат",
+    "ask_user": "уточняю",
 }
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
@@ -1867,7 +1955,9 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 )
 
 # Always offered to the model (advice + edit), independent of tool_policy toggles.
-ALWAYS_ON_TOOLS: frozenset[str] = frozenset({"report_bug", "export_excel"})
+ALWAYS_ON_TOOLS: frozenset[str] = frozenset(
+    {"report_bug", "export_excel", "send_update", "ask_user"}
+)
 
 
 def tool_progress_label(name: str) -> str:

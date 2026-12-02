@@ -1096,6 +1096,54 @@ class AgentRunFeedback(Base):
     run: Mapped[AgentRun] = relationship()
 
 
+class AgentPausedRun(Base):
+    """Agent loop paused on ask_user. Survives a process restart."""
+
+    __tablename__ = "agent_paused_runs"
+    __table_args__ = (
+        Index(
+            "ix_agent_paused_chat_user_status",
+            "chat_id",
+            "user_id",
+            "status",
+        ),
+        Index("ix_agent_paused_expires", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    message_thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reply_to_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ask_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    group_chat_db_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_crew_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="waiting", index=True)
+    question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    options_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    allow_text: Mapped[bool] = mapped_column(Boolean, default=True)
+    source_question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updates_sent: Mapped[int] = mapped_column(Integer, default=0)
+    answer_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answer_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    answered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    user: Mapped[User] = relationship()
+
+
 class UserBugReport(Base):
     """User-submitted bug reports via report_bug agent tool."""
 

@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     agent_feedback: bool = Field(default=True, alias="AGENT_FEEDBACK")
     agent_feedback_notify: bool = Field(default=True, alias="AGENT_FEEDBACK_NOTIFY")
     agent_feedback_reflect: str = Field(default="off", alias="AGENT_FEEDBACK_REFLECT")
+    # How long ask_user waits for a button or a text reply before resuming.
+    agent_ask_timeout_sec: int = Field(default=600, alias="AGENT_ASK_TIMEOUT_SEC")
+    # send_update / first-step ack: max messages per run, then a pause between them.
+    agent_live_update_cap: int = Field(default=4, alias="AGENT_LIVE_UPDATE_CAP")
+    agent_live_update_interval_sec: float = Field(
+        default=2.5, alias="AGENT_LIVE_UPDATE_INTERVAL_SEC"
+    )
 
     @field_validator("admin_telegram_ids", mode="before")
     @classmethod

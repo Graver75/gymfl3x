@@ -242,6 +242,30 @@ AGENT_DATA_POLICY = """
   (иначе context window).
 """.strip()
 
+LIVE_DIALOG_BLOCK = """
+## Живой диалог (send_update / ask_user)
+Пока ты молчишь, пользователь видит только «печатает…». Не делай отдельный ход
+ради приветствия — это лишний вызов модели.
+
+1) Длинная задача (несколько tools, программа, история, сравнение):
+   ПЕРВЫМ вызовом send_update — одна короткая фраза, что сделаешь.
+   Пример: «Сейчас гляну твою программу и историю, потом предложу варианты».
+   Если в том же шаге уже написал такую фразу текстом — второй раз не шли.
+2) send_update(text) — прогресс или промежуточная находка, потом продолжай tools.
+   Не спамь: один ack и ещё пара сообщений. Финальный ответ — обычным текстом,
+   не через send_update. Если delivered=false (лимит) — больше не вызывай его.
+3) ask_user(question, options, allow_text) — только когда без ответа человека
+   нельзя честно выбрать: два равноценных плана, неясная цель, противоречие.
+   Не спрашивай очевидное, то что уже есть в профиле или JSON, «продолжить?»,
+   подтверждение правки (для этого кнопка «Применить») и мелочи, где можно
+   самому взять разумный вариант и оговорить его.
+   Один вопрос за раз. options — 2–4 короткие подписи кнопок.
+   allow_text=true, если уместен свой ответ словами; false — только кнопки.
+   В том же шаге после ask_user других tools не вызывай: ход встанет на паузу,
+   ответ придёт в result этого tool.
+4) Короткий ответ без tools — сразу текст, без send_update и без вопроса.
+""".strip()
+
 _JSON_ONLY_FOOTER = (
     "НАПОМИНАНИЕ: каждая цифра и каждый факт в ответе — только из JSON выше. "
     "Ничего не выдумывай."
@@ -274,6 +298,10 @@ class AgentTurnResult:
     status: str = "ok"
     error: str | None = None
     onboarding_just_finished: bool = False
+    # ask_user: checkpoint (messages + pending tool call) until the user answers.
+    pause_state: dict[str, Any] | None = None
+    ask_text: str | None = None
+    paused_run_id: int | None = None
 
 
 def _history_to_openai(history: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -312,7 +340,7 @@ async def _build_system(
     base = await resolve_system_prompt_for(
         kind, user_id=user_id, group_chat_id=group_chat_id
     )
-    parts = [base, "", AGENT_DATA_POLICY]
+    parts = [base, "", AGENT_DATA_POLICY, "", LIVE_DIALOG_BLOCK]
     if allow_mutate:
         parts.extend(["", AGENT_PROMPT_BLOCK])
         if not onboarding_done:
@@ -443,6 +471,8 @@ async def run_agent_turn(
     bot: Any | None = None,
     chat_id: int | None = None,
     group_chat_db_id: int | None = None,
+    reply_to_message_id: int | None = None,
+    message_thread_id: int | None = None,
 ) -> AgentTurnResult:
     """One user message → possibly multi-step tool loop → final text."""
     import time
@@ -557,6 +587,8 @@ async def run_agent_turn(
                 base,
                 "",
                 ADMIN_PROMPT_BLOCK,
+                "",
+                LIVE_DIALOG_BLOCK,
                 "",
                 ADMIN_GF_BTNS_PROMPT,
             ]
@@ -720,6 +752,15 @@ async def run_agent_turn(
                 on_progress, f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · онбординг…"
             )
 
+        _attach_live_chat(
+            ctx,
+            bot=bot,
+            chat_id=chat_id,
+            kind=prompt_kind,
+            reply_to_message_id=reply_to_message_id,
+            message_thread_id=message_thread_id,
+        )
+
         result = await _run_loop(
             ctx=ctx,
             provider_id=pid,
@@ -735,6 +776,25 @@ async def run_agent_turn(
             allowed_tools=allowed_tools,
             allow_mutate=allow_mutate,
         )
+        if result.status == "waiting_user" and result.pause_state:
+            saved = await _persist_paused_turn(
+                session,
+                ctx=ctx,
+                result=result,
+                user_id=user_id,
+                user_label=label,
+                question=question,
+                kind=prompt_kind,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id,
+                group_chat_db_id=group_chat_db_id,
+                default_crew_id=default_crew_id,
+                bot=bot,
+                ctx_chars=ctx_chars,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+            return saved
         # Model skipped DB tools on a progress/history question — one retry
         if (
             wants_data
@@ -822,6 +882,8 @@ async def run_agent_turn(
                 user_id=user_id,
                 user_label=label,
                 on_progress=on_progress,
+                allowed_tools=allowed_tools,
+                allow_mutate=True,
             )
             if result2.actions or result2.submitted_draft_id:
                 result = result2
@@ -966,6 +1028,308 @@ async def _persist_agent_run(
         logger.debug("agent_run persist failed", exc_info=True)
 
 
+async def _persist_paused_turn(
+    session,
+    *,
+    ctx: AgentContext,
+    result: AgentTurnResult,
+    user_id: int,
+    user_label: str,
+    question: str | None,
+    kind: str,
+    chat_id: int | None,
+    message_thread_id: int | None,
+    reply_to_message_id: int | None,
+    group_chat_db_id: int | None,
+    default_crew_id: int | None,
+    bot: Any | None,
+    ctx_chars: int | None,
+    elapsed_ms: int | None,
+) -> AgentTurnResult:
+    """Save the paused transcript and post the question. Never raises."""
+    from app.services.agent.live import format_ask_text, insert_paused_run, post_ask_message
+
+    state = dict(result.pause_state or {})
+    ask = state.get("ask") or {}
+    options = [str(x) for x in (ask.get("options") or [])]
+    allow_text = bool(ask.get("allow_text", True))
+    ask_text = format_ask_text(
+        str(ask.get("question") or ""),
+        options=options,
+        allow_text=allow_text,
+    )
+    result.ask_text = ask_text
+    try:
+        row = await insert_paused_run(
+            session,
+            user_id=user_id,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
+            kind=kind,
+            group_chat_db_id=group_chat_db_id,
+            default_crew_id=default_crew_id,
+            question=str(ask.get("question") or ""),
+            options=options,
+            allow_text=allow_text,
+            source_question=question,
+            state=state,
+        )
+        logged = AgentTurnResult(
+            text=ask_text,
+            status="waiting_user",
+            actions=list(result.actions),
+            tool_trace=list(result.tool_trace),
+            followups=list(result.followups),
+            panel=result.panel,
+            op_draft_id=result.op_draft_id,
+            submitted_draft_id=result.submitted_draft_id,
+        )
+        await _persist_agent_run(
+            session,
+            user_id=user_id,
+            user_label=user_label,
+            kind=kind,
+            question=question,
+            result=logged,
+            tool_trace=list(ctx.tool_trace),
+            ctx_chars=ctx_chars,
+            elapsed_ms=elapsed_ms,
+            ctx=ctx,
+            bot=bot,
+        )
+        await session.commit()
+        msg_id = await post_ask_message(bot, row)
+        if msg_id:
+            row.ask_message_id = int(msg_id)
+            await session.commit()
+        elif not allow_text:
+            row.allow_text = True
+            await session.commit()
+        result.paused_run_id = int(row.id)
+        result.status = "waiting_user"
+        return result
+    except Exception:
+        logger.exception("paused agent run persist failed")
+        result.status = "ok"
+        result.text = ask_text or "Уточни, пожалуйста, запрос одним сообщением."
+        result.pause_state = None
+        return result
+
+
+async def continue_paused_agent(
+    *,
+    paused_id: int,
+    answer_payload: dict[str, Any],
+    bot: Any | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> AgentTurnResult:
+    """Claim a waiting ask_user run and finish the loop with the tool result."""
+    import time
+
+    from app.services.agent.drafts import get_open_draft
+    from app.services.agent.live import claim_waiting, inject_answer
+
+    started = time.monotonic()
+    async with SessionLocal() as session:
+        row = await claim_waiting(
+            session,
+            int(paused_id),
+            source=str(answer_payload.get("source") or "text"),
+            answer_text=None
+            if answer_payload.get("timed_out")
+            else (
+                None
+                if answer_payload.get("answer") is None
+                else str(answer_payload.get("answer"))
+            ),
+        )
+        if row is None:
+            return AgentTurnResult(status="error", error="ask_closed")
+        if answer_payload.get("timed_out"):
+            row.answer_source = "timeout"
+            row.status = "timed_out"
+
+        try:
+            state = json.loads(row.state_json or "{}")
+        except Exception:
+            state = {}
+        if not isinstance(state, dict) or not state.get("wire"):
+            row.status = "error"
+            row.error = "bad_state"
+            await session.commit()
+            return AgentTurnResult(status="error", error="bad_state")
+
+        from app.db.models import User
+
+        try:
+            from app.services.coach_usage import is_quota_exhausted
+
+            exhausted, reason = await is_quota_exhausted(session)
+            if exhausted:
+                row.status = "error"
+                row.error = f"soft_block:{reason}"
+                await session.commit()
+                return AgentTurnResult(status="error", error=f"soft_block:{reason}")
+        except Exception:
+            logger.debug("resume quota check failed", exc_info=True)
+
+        user = await session.get(User, int(row.user_id))
+        if user is None:
+            row.status = "error"
+            row.error = "user_not_found"
+            await session.commit()
+            return AgentTurnResult(status="error", error="user_not_found")
+
+        state = inject_answer(state, answer_payload)
+        allowed_raw = state.get("allowed_tools")
+        allowed = set(allowed_raw) if isinstance(allowed_raw, list) else None
+        allow_mutate = bool(state.get("allow_mutate", True))
+        draft = await get_open_draft(session, user.id) if allow_mutate else None
+        kind = (row.kind or state.get("prompt_kind") or "chat")
+        ctx = AgentContext(
+            session=session,
+            user=user,
+            draft=draft,
+            default_crew_id=row.default_crew_id,
+            forbid_new_program=kind == "chat_group" and row.default_crew_id is not None,
+            allowed_tools=allowed,
+            bot=bot,
+            kind=kind,
+            chat_id=int(row.chat_id) if row.chat_id is not None else None,
+            question=row.source_question,
+            group_chat_db_id=row.group_chat_db_id,
+        )
+        _attach_live_chat(
+            ctx,
+            bot=bot,
+            chat_id=int(row.chat_id) if row.chat_id is not None else None,
+            kind=kind,
+            reply_to_message_id=row.reply_to_message_id,
+            message_thread_id=row.message_thread_id,
+            updates_sent=int(state.get("updates_sent") or 0),
+        )
+        provider_id = str(state.get("provider_id") or "")
+        spec = get_provider_spec(provider_id) if provider_id else None
+        if spec is None or not provider_configured(spec):
+            row.status = "error"
+            row.error = "provider_not_configured"
+            await session.commit()
+            return AgentTurnResult(status="error", error="provider_not_configured")
+        wire = str(state.get("wire") or "")
+        if wire == "gemini" and spec.kind != "gemini":
+            row.status = "error"
+            row.error = "provider_changed"
+            await session.commit()
+            return AgentTurnResult(status="error", error="provider_changed")
+        if wire == "openai" and spec.kind == "gemini":
+            row.status = "error"
+            row.error = "provider_changed"
+            await session.commit()
+            return AgentTurnResult(status="error", error="provider_changed")
+
+        start_step = int(state.get("start_step") or 0)
+        max_steps = int(state.get("max_steps") or 6)
+        if start_step >= max_steps:
+            max_steps = start_step + 2
+        system = str(state.get("system") or "")
+        user_label = str(state.get("user_label") or "")
+        try:
+            if wire == "text":
+                result = await _text_loop(
+                    ctx=ctx,
+                    provider_id=provider_id,
+                    system=system,
+                    user_text=str(state.get("current_user") or ""),
+                    history=list(state.get("hist") or []),
+                    max_steps=max_steps,
+                    user_id=int(user.id),
+                    user_label=user_label,
+                    on_progress=on_progress,
+                    allowed_tools=allowed,
+                    allow_mutate=allow_mutate,
+                    start_step=start_step,
+                )
+            else:
+                result = await _native_loop(
+                    ctx=ctx,
+                    provider_id=provider_id,
+                    system=system,
+                    user_text="",
+                    history=[],
+                    max_steps=max_steps,
+                    user_id=int(user.id),
+                    user_label=user_label,
+                    on_progress=on_progress,
+                    allowed_tools=allowed,
+                    allow_mutate=allow_mutate,
+                    initial_openai=list(state.get("messages") or [])
+                    if wire == "openai"
+                    else None,
+                    initial_gemini=list(state.get("contents") or [])
+                    if wire == "gemini"
+                    else None,
+                    start_step=start_step,
+                )
+        except Exception:
+            logger.exception("resume agent loop failed run=%s", paused_id)
+            row.status = "error"
+            row.error = "resume_failed"
+            await session.commit()
+            return AgentTurnResult(status="error", error="resume_failed")
+
+        if result.status == "waiting_user" and result.pause_state:
+            return await _persist_paused_turn(
+                session,
+                ctx=ctx,
+                result=result,
+                user_id=int(user.id),
+                user_label=user_label,
+                question=row.source_question,
+                kind=kind,
+                chat_id=int(row.chat_id) if row.chat_id is not None else None,
+                message_thread_id=row.message_thread_id,
+                reply_to_message_id=row.reply_to_message_id,
+                group_chat_db_id=row.group_chat_db_id,
+                default_crew_id=row.default_crew_id,
+                bot=bot,
+                ctx_chars=None,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+
+        from app.services.agent.self_feedback import (
+            collect_run_feedback,
+            maybe_reflect,
+            scrub_user_reply,
+        )
+
+        if result.text:
+            cleaned = scrub_user_reply(result.text)
+            if cleaned != result.text:
+                result.text = cleaned or None
+        reflected: list[dict[str, Any]] = []
+        if result.status == "ok":
+            reflected = await maybe_reflect(ctx, provider_id=provider_id)
+        await _persist_agent_run(
+            session,
+            user_id=int(user.id),
+            user_label=user_label,
+            kind=kind,
+            question=row.source_question,
+            result=result,
+            tool_trace=list(ctx.tool_trace),
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            ctx=ctx,
+            feedback_items=collect_run_feedback(ctx, extra=reflected),
+            bot=bot,
+        )
+        if result.status != "ok":
+            row.status = "error"
+            row.error = (result.error or "resume_failed")[:500]
+        await session.commit()
+        return result
+
+
 async def _run_loop(
     *,
     ctx: AgentContext,
@@ -995,6 +1359,7 @@ async def _run_loop(
                 user_label=user_label,
                 on_progress=on_progress,
                 allowed_tools=allowed_tools,
+                allow_mutate=allow_mutate,
             )
             if out.status == "ok" or out.error != "tools_fallback":
                 return out
@@ -1021,6 +1386,8 @@ async def _run_loop(
         user_id=user_id,
         user_label=user_label,
         on_progress=on_progress,
+        allowed_tools=allowed_tools,
+        allow_mutate=allow_mutate,
     )
 
 
@@ -1088,6 +1455,111 @@ async def _log_usage(
         logger.debug("agent usage log failed", exc_info=True)
 
 
+def _attach_live_chat(
+    ctx: AgentContext,
+    *,
+    bot: Any | None,
+    chat_id: int | None,
+    kind: str,
+    reply_to_message_id: int | None,
+    message_thread_id: int | None,
+    updates_sent: int = 0,
+) -> None:
+    from app.services.agent.live import LiveUpdateGate, make_live_poster
+
+    gate = LiveUpdateGate.from_settings(sent=updates_sent)
+    ctx.live_gate = gate
+    ctx.live_post = make_live_poster(
+        bot,
+        gate,
+        chat_id=chat_id,
+        kind=kind,
+        reply_to_message_id=reply_to_message_id,
+        message_thread_id=message_thread_id,
+    )
+
+
+async def _surface_step_ack(ctx: AgentContext, text: str | None, names: list[str]) -> None:
+    from app.services.agent.live import ack_text_from_step
+
+    ack = ack_text_from_step(text, names)
+    poster = ctx.live_post
+    if not ack or poster is None:
+        return
+    try:
+        await poster(ack)
+    except Exception:
+        logger.debug("step ack failed", exc_info=True)
+
+
+def _pause_base(
+    ctx: AgentContext,
+    *,
+    wire: str,
+    step: int,
+    system: str,
+    provider_id: str,
+    max_steps: int,
+    user_label: str,
+    allowed_tools: set[str] | frozenset[str] | None,
+    allow_mutate: bool,
+    ask_out: dict[str, Any],
+    pending_id: str,
+) -> dict[str, Any]:
+    gate = getattr(ctx, "live_gate", None)
+    sent = int(getattr(gate, "sent", 0) or 0)
+    allowed = sorted(allowed_tools) if allowed_tools is not None else None
+    return {
+        "wire": wire,
+        "system": system,
+        "provider_id": provider_id,
+        "max_steps": max_steps,
+        "start_step": step + 1,
+        "user_label": user_label,
+        "prompt_kind": getattr(ctx, "kind", None) or "chat",
+        "allow_mutate": bool(allow_mutate),
+        "allowed_tools": allowed,
+        "updates_sent": sent,
+        "pending_tool_call_id": pending_id,
+        "pending_tool_name": "ask_user",
+        "ask": {
+            "question": ask_out.get("question") or "",
+            "options": list(ask_out.get("options") or []),
+            "allow_text": bool(ask_out.get("allow_text", True)),
+        },
+    }
+
+
+def _waiting_result(ctx: AgentContext, state: dict[str, Any]) -> AgentTurnResult:
+    ask = state.get("ask") or {}
+    from app.services.agent.live import format_ask_text
+
+    return AgentTurnResult(
+        text=None,
+        submitted_draft_id=ctx.submitted_draft_id,
+        actions=list(ctx.actions_log),
+        tool_trace=list(ctx.tool_trace),
+        followups=list(ctx.followups),
+        panel=ctx.panel,
+        op_draft_id=ctx.op_draft_id,
+        status="waiting_user",
+        pause_state=state,
+        ask_text=format_ask_text(
+            str(ask.get("question") or ""),
+            options=list(ask.get("options") or []),
+            allow_text=bool(ask.get("allow_text", True)),
+        ),
+        onboarding_just_finished=bool(ctx.user.onboarding_done)
+        and "onboarding_done" in " ".join(ctx.actions_log),
+    )
+
+
+_SKIPPED_AFTER_ASK = {
+    "ok": False,
+    "error": "Пропущено: жду ответ на ask_user, другие tools в этом шаге не выполняю.",
+}
+
+
 async def _native_loop(
     *,
     ctx: AgentContext,
@@ -1100,6 +1572,10 @@ async def _native_loop(
     user_label: str,
     on_progress: ProgressCallback | None = None,
     allowed_tools: set[str] | frozenset[str] | None = None,
+    allow_mutate: bool = True,
+    initial_openai: list[dict[str, Any]] | None = None,
+    initial_gemini: list[dict[str, Any]] | None = None,
+    start_step: int = 0,
 ) -> AgentTurnResult:
     spec = get_provider_spec(provider_id)
     if spec is None:
@@ -1108,12 +1584,21 @@ async def _native_loop(
     tokens = agent_max_tokens(getattr(ctx, "kind", None))
     from app import ui_copy as ui
 
-    if spec.kind == "gemini":
+    if initial_openai is not None or initial_gemini is not None:
+        openai_msgs = list(initial_openai or [])
+        contents = list(initial_gemini or [])
+        if spec.kind == "gemini":
+            decls = gemini_function_declarations(allowed_tools)
+            tools_schema = []
+        else:
+            tools_schema = openai_tools_schema(allowed_tools)
+            decls = []
+    elif spec.kind == "gemini":
         contents = _history_to_gemini(history)
         contents.append({"role": "user", "parts": [{"text": user_text}]})
         decls = gemini_function_declarations(allowed_tools)
-        openai_msgs: list[dict[str, Any]] = []
-        tools_schema: list[dict[str, Any]] = []
+        openai_msgs = []
+        tools_schema = []
     else:
         openai_msgs = [{"role": "system", "content": system}]
         openai_msgs.extend(_history_to_openai(history))
@@ -1123,7 +1608,7 @@ async def _native_loop(
         decls = []
 
     final_text: str | None = None
-    for step in range(max_steps):
+    for step in range(max(0, start_step), max_steps):
         await _emit_progress(
             on_progress,
             f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· думаю…",
@@ -1198,9 +1683,24 @@ async def _native_loop(
                 f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
             )
 
-        # Execute tools and append results
+        if step == 0:
+            await _surface_step_ack(ctx, result.text, [tc.name for tc in calls])
+
+        # Execute tools. ask_user pauses before its result is appended.
+        outs: list[dict[str, Any]] = []
+        paused_idx: int | None = None
+        for i, tc in enumerate(calls):
+            if paused_idx is not None:
+                outs.append(dict(_SKIPPED_AFTER_ASK))
+                continue
+            out = await execute_tool(ctx, tc.name, tc.args)
+            if isinstance(out, dict) and out.get("pause") and paused_idx is None:
+                paused_idx = i
+                outs.append(out)
+                continue
+            outs.append(out if isinstance(out, dict) else {"ok": False, "error": "bad tool result"})
+
         if spec.kind == "gemini":
-            # model turn with functionCall parts
             model_parts: list[dict[str, Any]] = []
             if result.text:
                 model_parts.append({"text": result.text})
@@ -1210,19 +1710,39 @@ async def _native_loop(
                 )
             contents.append({"role": "model", "parts": model_parts})
             resp_parts: list[dict[str, Any]] = []
-            for tc in calls:
-                out = await execute_tool(ctx, tc.name, tc.args)
+            for i, tc in enumerate(calls):
+                if i == paused_idx:
+                    continue
                 resp_parts.append(
                     {
                         "functionResponse": {
                             "name": tc.name,
-                            "response": out,
+                            "response": outs[i],
                         }
                     }
                 )
-            contents.append({"role": "user", "parts": resp_parts})
+            if paused_idx is None:
+                contents.append({"role": "user", "parts": resp_parts})
+            else:
+                ask_out = outs[paused_idx]
+                state = _pause_base(
+                    ctx,
+                    wire="gemini",
+                    step=step,
+                    system=system,
+                    provider_id=provider_id,
+                    max_steps=max_steps,
+                    user_label=user_label,
+                    allowed_tools=allowed_tools,
+                    allow_mutate=allow_mutate,
+                    ask_out=ask_out,
+                    pending_id=calls[paused_idx].id or "ask_user",
+                )
+                state["contents"] = contents
+                state["pending_responses"] = resp_parts
+                state["messages"] = []
+                return _waiting_result(ctx, state)
         else:
-            # OpenAI: assistant message with tool_calls + tool role messages
             openai_msgs.append(
                 {
                     "role": "assistant",
@@ -1240,15 +1760,35 @@ async def _native_loop(
                     ],
                 }
             )
-            for tc in calls:
-                out = await execute_tool(ctx, tc.name, tc.args)
+            for i, tc in enumerate(calls):
+                if i == paused_idx:
+                    continue
                 openai_msgs.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(out, ensure_ascii=False, default=str),
+                        "content": json.dumps(outs[i], ensure_ascii=False, default=str),
                     }
                 )
+            if paused_idx is not None:
+                ask_out = outs[paused_idx]
+                state = _pause_base(
+                    ctx,
+                    wire="openai",
+                    step=step,
+                    system=system,
+                    provider_id=provider_id,
+                    max_steps=max_steps,
+                    user_label=user_label,
+                    allowed_tools=allowed_tools,
+                    allow_mutate=allow_mutate,
+                    ask_out=ask_out,
+                    pending_id=calls[paused_idx].id or "ask_user",
+                )
+                state["messages"] = openai_msgs
+                state["contents"] = []
+                state["pending_responses"] = []
+                return _waiting_result(ctx, state)
     else:
         if await _autosubmit_open_draft(ctx):
             final_text = (
@@ -1319,13 +1859,16 @@ async def _text_loop(
     user_id: int,
     user_label: str,
     on_progress: ProgressCallback | None = None,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+    allow_mutate: bool = True,
+    start_step: int = 0,
 ) -> AgentTurnResult:
     hist = list(history or [])
     current_user = user_text
     final_text: str | None = None
     from app import ui_copy as ui
 
-    for step in range(max_steps):
+    for step in range(max(0, start_step), max_steps):
         await _emit_progress(
             on_progress,
             f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· думаю…",
@@ -1396,10 +1939,23 @@ async def _text_loop(
                 f"{ui.ICO_NN} {ui.LABEL_NN_COACH} · шаг {step + 1}\n· {label_line}",
             )
 
+        if step == 0:
+            await _surface_step_ack(
+                ctx, clean, [str(a.get("name") or "") for a in actions]
+            )
+
         results: list[dict[str, Any]] = []
+        paused_ask: dict[str, Any] | None = None
         for act in actions:
-            out = await execute_tool(ctx, act["name"], act.get("args") or {})
-            results.append({"name": act["name"], "result": out})
+            name = str(act.get("name") or "")
+            if paused_ask is not None:
+                results.append({"name": name, "result": dict(_SKIPPED_AFTER_ASK)})
+                continue
+            out = await execute_tool(ctx, name, act.get("args") or {})
+            if isinstance(out, dict) and out.get("pause"):
+                paused_ask = out
+                continue
+            results.append({"name": name, "result": out})
 
         # Feed results back; keep prior clean text as assistant if any
         if clean:
@@ -1416,6 +1972,26 @@ async def _text_loop(
         else:
             if step == 0:
                 hist = list(history or []) + [{"role": "user", "content": user_text}]
+
+        if paused_ask is not None:
+            state = _pause_base(
+                ctx,
+                wire="text",
+                step=step,
+                system=system,
+                provider_id=provider_id,
+                max_steps=max_steps,
+                user_label=user_label,
+                allowed_tools=allowed_tools,
+                allow_mutate=allow_mutate,
+                ask_out=paused_ask,
+                pending_id="gf_ask",
+            )
+            state["hist"] = hist
+            state["pending_results"] = results
+            state["messages"] = []
+            state["contents"] = []
+            return _waiting_result(ctx, state)
 
         current_user = (
             "[tool_result]\n"

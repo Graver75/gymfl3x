@@ -722,6 +722,11 @@ async def adm_ai_chat_message(message: Message, state: FSMContext) -> None:
         await message.answer("Нет доступа.")
         return
 
+    from app.services.coach_ask import maybe_resume_ask_from_message
+
+    if await maybe_resume_ask_from_message(message, accept_new_question=True) == "stop":
+        return
+
     data = await state.get_data()
     last_ts = float(data.get("admin_chat_last_ts") or 0)
     now = time.monotonic()

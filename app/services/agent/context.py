@@ -48,6 +48,11 @@ class AgentContext:
     question: str | None = None
     history: list[dict[str, str]] | None = None
     group_chat_db_id: int | None = None
+    # async (text) -> {ok, delivered, reason?}; None outside a Telegram turn.
+    live_post: Any | None = None
+    live_gate: Any | None = None
+    # ask_user may pause the run only once per step.
+    ask_user_used: bool = False
 
     def log(self, summary: str) -> None:
         text = (summary or "").strip()

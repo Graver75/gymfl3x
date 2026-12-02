@@ -365,6 +365,9 @@ async def _add_missing_columns(conn) -> None:
             )
         )
 
+    from app.services.agent.live import ensure_agent_paused_runs
+
+    await ensure_agent_paused_runs(conn)
     await _migrate_crews(conn)
     await migrate_program_draft_tables(conn)
 
