@@ -50,6 +50,18 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN drop_index INTEGER DEFAULT 0"))
     if "duration_sec" not in cols:
         await conn.execute(text("ALTER TABLE session_sets ADD COLUMN duration_sec INTEGER"))
+    # Rest boundaries. Old rows stay NULL: created_at is the post-RPE insert,
+    # not the end of the set, so historical rest cannot be recomputed.
+    if "set_finished_at" not in cols:
+        await conn.execute(
+            text("ALTER TABLE session_sets ADD COLUMN set_finished_at DATETIME")
+        )
+    if "next_set_started_at" not in cols:
+        await conn.execute(
+            text("ALTER TABLE session_sets ADD COLUMN next_set_started_at DATETIME")
+        )
+    if "rest_sec" not in cols:
+        await conn.execute(text("ALTER TABLE session_sets ADD COLUMN rest_sec INTEGER"))
 
     result = await conn.execute(text("PRAGMA table_info(template_exercises)"))
     te_cols = {row[1] for row in result}

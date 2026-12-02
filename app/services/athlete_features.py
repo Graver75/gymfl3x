@@ -412,6 +412,8 @@ async def build_athlete_snapshot(
                 "difficulty": s.difficulty.value if s.difficulty else None,
                 "rpe_1_10": s.rpe_1_10,
                 "created_at": _iso(s.created_at),
+                "rest_sec": getattr(s, "rest_sec", None),
+                "set_finished_at": _iso(getattr(s, "set_finished_at", None)),
             }
             if planned_kg is not None or planned_reps is not None:
                 row["planned_kg"] = planned_kg

@@ -125,7 +125,8 @@ def _ex_from_row(ex: TemplateExercise) -> dict[str, Any]:
         "machine_name": ex.machine_name,
         "muscle_groups": ex.muscle_groups,
         "superset_pair_key": ex.superset_pair_key,
-        "bodyweight": bool(ex.bodyweight),
+        "bodyweight": bool(ex.bodyweight) and not bool(getattr(ex, "timed", False)),
+        "timed": bool(getattr(ex, "timed", False)),
         "position": int(ex.position or 0),
         "target_sets": int(ex.target_sets or 3),
         "target_reps_min": int(ex.target_reps_min or 8),
@@ -698,6 +699,7 @@ def add_exercise(
     muscle_groups: str | None = None,
     superset_pair_key: str | None = None,
     bodyweight: bool = False,
+    timed: bool = False,
 ) -> str | None:
     err = _bounds(draft, ti)
     if err:
@@ -714,7 +716,8 @@ def add_exercise(
             "machine_name": (machine_name or None),
             "muscle_groups": muscle_groups,
             "superset_pair_key": superset_pair_key,
-            "bodyweight": bool(bodyweight),
+            "bodyweight": bool(bodyweight) and not bool(timed),
+            "timed": bool(timed),
             "position": len(exercises),
             "target_sets": int(sets),
             "target_reps_min": int(rmin),
@@ -828,12 +831,13 @@ async def _purge_exercise_children(
     await session.flush()
 
 
-_EX_META_FIELDS = ("machine_name", "muscle_groups", "superset_pair_key", "bodyweight")
+_EX_META_FIELDS = ("machine_name", "muscle_groups", "superset_pair_key", "bodyweight", "timed")
+_EX_BOOL_FIELDS = frozenset({"bodyweight", "timed"})
 _EX_TARGET_FIELDS = ("target_sets", "target_reps_min", "target_reps_max", "weight_step")
 
 
 def _norm_field(field: str, value: Any) -> Any:
-    if field == "bodyweight":
+    if field in _EX_BOOL_FIELDS:
         return bool(value)
     if field in _EX_TARGET_FIELDS:
         try:
@@ -894,7 +898,8 @@ async def _sync_exercises(
                 machine_name=spec.get("machine_name"),
                 muscle_groups=spec.get("muscle_groups"),
                 superset_pair_key=spec.get("superset_pair_key"),
-                bodyweight=bool(spec.get("bodyweight")),
+                bodyweight=bool(spec.get("bodyweight")) and not bool(spec.get("timed")),
+                timed=bool(spec.get("timed")),
                 position=i,
                 target_sets=int(spec.get("target_sets") or 3),
                 target_reps_min=int(spec.get("target_reps_min") or 8),
@@ -976,10 +981,19 @@ async def _sync_exercises(
         else:
             ex.position = i
         for field in _EX_META_FIELDS:
+            # Drafts opened before the timed flag omit the key. Leaving it
+            # out must not turn a hold back into reps.
+            if field == "timed" and "timed" not in spec:
+                continue
             if not _draft_changed(spec, base_ex, (field,)):
                 continue
             value = spec.get(field)
-            setattr(ex, field, bool(value) if field == "bodyweight" else value)
+            if field in _EX_BOOL_FIELDS:
+                setattr(ex, field, bool(value))
+            else:
+                setattr(ex, field, value)
+        if bool(getattr(ex, "timed", False)):
+            ex.bodyweight = False
     removed = [ex for lid, ex in live.items() if lid not in seen]
     if removed:
         await _purge_exercise_children(session, [ex.id for ex in removed])
@@ -1045,7 +1059,9 @@ async def apply_draft_dict(
                         is_superadmin=False,
                         machine_name=ex.get("machine_name"),
                         muscle_groups=ex.get("muscle_groups"),
-                        bodyweight=bool(ex.get("bodyweight")),
+                        bodyweight=bool(ex.get("bodyweight")) and not bool(ex.get("timed")),
+                        timed=bool(ex.get("timed")),
+                        overwrite_timed="timed" in ex,
                         target_sets=int(ex.get("target_sets") or 3),
                         target_reps_min=int(ex.get("target_reps_min") or 8),
                         target_reps_max=int(ex.get("target_reps_max") or 12),

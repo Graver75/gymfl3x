@@ -842,6 +842,7 @@ async def apply_archive_to_proposal(
             muscle_groups=getattr(item, "muscle_groups", None),
             superset_pair_key=getattr(item, "superset_pair_key", None),
             bodyweight=bool(getattr(item, "bodyweight", False)),
+            timed=bool(getattr(item, "timed", False)),
         )
         if msg:
             await callback.answer(msg, show_alert=True)
@@ -1044,7 +1045,12 @@ def _photo_card(data: dict):
 def _photo_card_text(card, *, foot: str) -> str:
     from app.data.muscle_groups import format_muscles_ru
 
-    load = "свой вес" if card.bodyweight else "внешний вес"
+    if getattr(card, "timed", False):
+        load = "на время"
+    elif card.bodyweight:
+        load = "свой вес"
+    else:
+        load = "внешний вес"
     muscles = format_muscles_ru(card.muscle_groups) or "—"
     machine = (card.machine_name or "").strip() or "—"
     target = (
@@ -1081,12 +1087,13 @@ def _photo_draft_kb(card, *, pid: int, ti: int) -> InlineKeyboardMarkup:
     from app.ui_buttons import btn, ok
 
     load = "⚖️ → Свой вес" if not card.bodyweight else "⚖️ → Внешний вес"
+    time_label = "⏱ На время: да" if getattr(card, "timed", False) else "⏱ На время: нет"
     back = f"prop:t:{pid}:{ti}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [btn("✏️ Название", "prop:phf:name"), btn("🏋️ Тренажёр", "prop:phf:mach")],
             [btn("💪 Мышцы", "prop:phmus"), btn("🎯 Цель", "prop:phf:tgt")],
-            [btn(load, "prop:phbw")],
+            [btn(load, "prop:phbw"), btn(time_label, "prop:phtime")],
             [ok("✅ В черновик", "prop:phsave")],
             [btn(ui.BTN_BACK, back)],
         ]
@@ -1202,6 +1209,7 @@ async def _save_into_draft(actor, state: FSMContext, *, item_fields: dict) -> st
             muscle_groups=item_fields.get("muscle_groups"),
             superset_pair_key=item_fields.get("superset_pair_key"),
             bodyweight=bool(item_fields.get("bodyweight")),
+            timed=bool(item_fields.get("timed")),
         )
         if msg:
             return msg
@@ -1316,7 +1324,9 @@ async def prop_photo_take(callback: CallbackQuery, state: FSMContext) -> None:
             "machine_name": getattr(item, "machine_name", None),
             "muscle_groups": getattr(item, "muscle_groups", None),
             "superset_pair_key": getattr(item, "superset_pair_key", None),
-            "bodyweight": bool(getattr(item, "bodyweight", False)),
+            "bodyweight": bool(getattr(item, "bodyweight", False))
+            and not bool(getattr(item, "timed", False)),
+            "timed": bool(getattr(item, "timed", False)),
         }
     note = await _save_into_draft(callback, state, item_fields=fields)
     await _paint_photo_template(callback, state, note)
@@ -1339,6 +1349,7 @@ async def prop_photo_save(callback: CallbackQuery, state: FSMContext) -> None:
         "machine_name": card.machine_name,
         "muscle_groups": card.muscle_groups_json(),
         "bodyweight": bool(card.bodyweight),
+        "timed": bool(getattr(card, "timed", False)),
     }
     note = await _save_into_draft(callback, state, item_fields=fields)
     await _paint_photo_template(callback, state, note)
@@ -1354,9 +1365,28 @@ async def prop_photo_bw(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("Карточка потерялась", show_alert=True)
         return
     raw["bodyweight"] = not bool(raw.get("bodyweight"))
+    if raw["bodyweight"]:
+        raw["timed"] = False
     await state.update_data(repl_draft=raw)
     await _show_photo_card(callback.message, state, edit=True)
     await callback.answer("Свой вес" if raw["bodyweight"] else "Внешний вес")
+
+
+@priv.callback_query(F.data == "prop:phtime")
+async def prop_photo_timed(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None:
+        return
+    data = await state.get_data()
+    raw = dict(data.get("repl_draft") or {})
+    if not raw:
+        await callback.answer("Карточка потерялась", show_alert=True)
+        return
+    raw["timed"] = not bool(raw.get("timed"))
+    if raw["timed"]:
+        raw["bodyweight"] = False
+    await state.update_data(repl_draft=raw)
+    await _show_photo_card(callback.message, state, edit=True)
+    await callback.answer("На время" if raw["timed"] else "Повторы")
 
 
 _PHOTO_FIELD_PROMPTS = {
@@ -1408,6 +1438,11 @@ async def prop_photo_field_save(message: Message, state: FSMContext) -> None:
             await message.answer("Название хотя бы из 2 символов.")
             return
         draft["name"] = raw[:128]
+        from app.services.timed_migrate import name_looks_timed
+
+        if name_looks_timed(draft["name"]):
+            draft["timed"] = True
+            draft["bodyweight"] = False
     elif field == "mach":
         draft["machine_name"] = None if raw.lower() in {"-", "—", "нет", ""} else raw[:128]
     else:

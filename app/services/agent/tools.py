@@ -596,9 +596,21 @@ async def _add_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str, An
     muscles = args.get("muscle_groups")
     if muscles is None and archive:
         muscles = archive.muscle_groups
+    from app.services.timed_migrate import name_looks_timed
+
+    if "timed" in args:
+        timed = bool(args.get("timed"))
+    elif archive is not None:
+        timed = bool(getattr(archive, "timed", False))
+    else:
+        timed = name_looks_timed(name)
     bodyweight = bool(args.get("bodyweight")) if "bodyweight" in args else (
         bool(archive.bodyweight) if archive else False
     )
+    if timed:
+        bodyweight = False
+    elif bodyweight:
+        timed = False
     if archive and not args.get("sets"):
         sets = int(archive.target_sets or sets)
         rmin = int(archive.target_reps_min or rmin)
@@ -618,6 +630,7 @@ async def _add_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str, An
             json.dumps(muscles, ensure_ascii=False) if muscles else None
         ),
         bodyweight=bodyweight,
+        timed=timed,
     )
     if msg:
         return _err(msg)
@@ -666,8 +679,16 @@ async def _update_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str,
         data["templates"][ti]["exercises"][ei]["muscle_groups"] = (
             mg if isinstance(mg, str) else (json.dumps(mg, ensure_ascii=False) if mg else None)
         )
+    if "timed" in args:
+        hold = bool(args.get("timed"))
+        data["templates"][ti]["exercises"][ei]["timed"] = hold
+        if hold:
+            data["templates"][ti]["exercises"][ei]["bodyweight"] = False
     if "bodyweight" in args:
-        data["templates"][ti]["exercises"][ei]["bodyweight"] = bool(args.get("bodyweight"))
+        bw = bool(args.get("bodyweight"))
+        data["templates"][ti]["exercises"][ei]["bodyweight"] = bw
+        if bw:
+            data["templates"][ti]["exercises"][ei]["timed"] = False
     save_draft_dict(ctx.draft, data)  # type: ignore[arg-type]
     ctx.log(f"update_exercise({args.get('ex_key')})")
     return _ok(ex_key=args.get("ex_key"), exercise=data["templates"][ti]["exercises"][ei])
@@ -744,11 +765,25 @@ async def _replace_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str
         muscles = archive.muscle_groups
     elif muscles is None:
         muscles = old.get("muscle_groups")
+    from app.services.timed_migrate import name_looks_timed
+
+    if "timed" in args:
+        timed = bool(args.get("timed"))
+    elif archive is not None:
+        timed = bool(getattr(archive, "timed", False))
+    elif same_exercise:
+        timed = bool(old.get("timed"))
+    else:
+        timed = name_looks_timed(new_name)
     bodyweight = (
         bool(args.get("bodyweight"))
         if "bodyweight" in args
         else (bool(archive.bodyweight) if archive else bool(old.get("bodyweight")))
     )
+    if timed:
+        bodyweight = False
+    elif bodyweight:
+        timed = False
     if archive and args.get("sets") is None:
         sets = int(archive.target_sets or sets)
         rmin = int(archive.target_reps_min or rmin)
@@ -769,6 +804,7 @@ async def _replace_exercise(ctx: AgentContext, args: dict[str, Any]) -> dict[str
         ),
         "superset_pair_key": old.get("superset_pair_key"),
         "bodyweight": bool(bodyweight),
+        "timed": bool(timed),
         "position": ei,
         "target_sets": sets,
         "target_reps_min": rmin,
@@ -1420,6 +1456,10 @@ _TOOLS: list[Tool] = [
                 "machine": {"type": "string"},
                 "muscle_groups": {"type": "string"},
                 "bodyweight": {"type": "boolean"},
+                "timed": {
+                    "type": "boolean",
+                    "description": "Удержание на время (планка, вис, статика). Секунды, не повторы. Не ставь на «подъём ног».",
+                },
             },
             "required": ["day_key", "name"],
         },
@@ -1441,6 +1481,10 @@ _TOOLS: list[Tool] = [
                 "machine": {"type": "string"},
                 "muscle_groups": {"type": "string"},
                 "bodyweight": {"type": "boolean"},
+                "timed": {
+                    "type": "boolean",
+                    "description": "Удержание на время. true снимает bodyweight.",
+                },
             },
             "required": ["ex_key"],
         },
@@ -1476,6 +1520,10 @@ _TOOLS: list[Tool] = [
                 "machine": {"type": "string"},
                 "muscle_groups": {"type": "string"},
                 "bodyweight": {"type": "boolean"},
+                "timed": {
+                    "type": "boolean",
+                    "description": "Удержание на время (планка, вис, статика). Не ставь на динамические «в висе».",
+                },
             },
             "required": ["ex_key", "name"],
         },

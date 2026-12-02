@@ -129,6 +129,7 @@ async def create_day_template_from_session(
             muscle_groups=getattr(arch, "muscle_groups", None) if arch else None,
             superset_pair_key=getattr(arch, "superset_pair_key", None) if arch else None,
             bodyweight=bool(getattr(arch, "bodyweight", False)) if arch else None,
+            timed=bool(getattr(arch, "timed", False)) if arch else None,
             archive_owner_id=None,
         )
         if item is not None:

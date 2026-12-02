@@ -79,6 +79,8 @@ def _compact_set(row: dict[str, Any]) -> dict[str, Any]:
         out["ss"] = pair
     if row.get("bodyweight"):
         out["bodyweight"] = True
+    if row.get("rest_sec"):
+        out["rest_sec"] = int(row["rest_sec"])
     if row.get("planned_kg") is not None:
         out["pkg"] = row.get("planned_kg")
     if row.get("planned_reps") is not None:
