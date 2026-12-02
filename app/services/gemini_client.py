@@ -242,8 +242,8 @@ def _ok_from_body(body: dict[str, Any], duration: float) -> GeminiResult:
         or usage.get("candidates_token_count")
         or 0
     )
-    text = text.strip()
-    if not text and not tool_calls:
+    visible = text.strip()
+    if not visible and not tool_calls:
         return GeminiResult(
             status="error",
             error="empty candidates",
@@ -253,7 +253,7 @@ def _ok_from_body(body: dict[str, Any], duration: float) -> GeminiResult:
             duration_sec=duration,
         )
     return GeminiResult(
-        text=text or None,
+        text=text if visible else None,
         status="ok",
         prompt_tokens=prompt_tok,
         output_tokens=out_tok,

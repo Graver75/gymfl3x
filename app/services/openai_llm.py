@@ -165,14 +165,16 @@ async def chat_completions(
             if choices:
                 choice0 = choices[0] or {}
                 msg = choice0.get("message") or {}
-                text = str(msg.get("content") or "").strip()
+                # Keep edge whitespace so a length-cut continuation can join
+                # mid-word (гипер + трофия) instead of always inserting a space.
+                text = str(msg.get("content") or "")
                 fr = choice0.get("finish_reason") or choice0.get("finishReason")
                 if fr:
                     finish_reason = str(fr)
             usage = body.get("usage") or {}
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             out_tok = int(usage.get("completion_tokens") or 0)
-            if not text:
+            if not text.strip():
                 logger.warning(
                     "OpenAI LLM empty choices: finish_reason=%s "
                     "prompt_tokens=%s output_tokens=%s",
@@ -304,7 +306,7 @@ async def chat_completions_tools(
             if choices:
                 choice0 = choices[0] or {}
                 msg = choice0.get("message") or {}
-                text = str(msg.get("content") or "").strip()
+                text = str(msg.get("content") or "")
                 tool_calls = _parse_openai_tool_calls(msg.get("tool_calls"))
                 fr = choice0.get("finish_reason") or choice0.get("finishReason")
                 if fr:
@@ -312,7 +314,7 @@ async def chat_completions_tools(
             usage = body.get("usage") or {}
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             out_tok = int(usage.get("completion_tokens") or 0)
-            if not text and not tool_calls:
+            if not text.strip() and not tool_calls:
                 logger.warning(
                     "OpenAI tools empty choices: finish_reason=%s "
                     "prompt_tokens=%s output_tokens=%s",
@@ -329,7 +331,7 @@ async def chat_completions_tools(
                     duration_sec=time.monotonic() - started,
                 )
             return GeminiResult(
-                text=text or None,
+                text=text if text.strip() else None,
                 status="ok",
                 prompt_tokens=prompt_tok,
                 output_tokens=out_tok,

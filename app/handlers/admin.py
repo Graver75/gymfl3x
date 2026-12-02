@@ -7833,6 +7833,7 @@ def _format_nn_log_card(row: dict) -> str:
                     f"{status_mark} {ui.esc(status)} · {ui.esc(dur)}с · {ui.esc(who)}",
                     f"🎟 API: <code>{pin}</code> in + <code>{pout}</code> out"
                     f" = <code>{toks}</code>",
+                    f"⏹ finish: <code>{ui.esc(str(row.get('finish_reason') or '—'))}</code>",
                     f"📦 Tokenn: <code>{qcost if qcost else '—'}</code>",
                 ]
             )
@@ -8468,7 +8469,9 @@ async def _render_tokenn_opts_menu(
         f"Thinking: <code>{ui.esc(str(opts['thinking']))}</code>",
         "",
         "high → суффикс <code>think_hard</code>, x-high → <code>ultrathink</code>.",
-        "min/low шлюз не поддерживает текстовыми командами.",
+        "low/off шлюз не принимает: нет текстовой команды и нет проверенного поля запроса.",
+        "gemini-3.7-flash не выключает thinking (пол модели — low, пол шлюза — medium).",
+        "Чат-коуч всегда шлёт medium, без суффикса.",
         f"Доступных (probe OK): <b>{len(models)}</b> · 🔄 перепроверяет.",
     ]
     kb = admin_tokenn_opts_kb(
