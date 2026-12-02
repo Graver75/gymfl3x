@@ -84,10 +84,21 @@ def sanitize_coach_user_text(text: str) -> str:
 def coach_html(text: object) -> str:
     """Escape LLM text for Telegram HTML; turn common Markdown into tags.
 
-    Bot default parse_mode is HTML. Models may emit **bold** / lists / #headers;
-    convert those so Telegram renders them instead of showing raw markers.
-    Also strip leaked JSON field names (bodyweight, pkg, …).
+    Bot default parse_mode is HTML. Models may emit **bold** / lists / #headers
+    / `code` / ``` fences; convert those so Telegram renders them. Markdown
+    tables become a monospace block or a list, never a raw ``|---|---|``.
+    Also strip leaked JSON field names (bodyweight, pkg, …). On unbalanced
+    markup the text is escaped and sent as plain characters.
     """
+    raw = str(text or "")
+    if not raw.strip():
+        return _coach_html_body(raw)
+    from app.services.coach_markdown import render_plain_html
+
+    return render_plain_html(raw, pretty=False)
+
+
+def _coach_html_body(text: object) -> str:
     t = sanitize_coach_user_text(str(text or ""))
     t = esc(t)
     # **bold** / __bold__
@@ -207,8 +218,18 @@ def coach_pretty_html(text: object) -> str:
     """Card layout for coach digests: blockquote per topic, code for kg×reps.
 
     Makes chat/week/session replies scannable in Telegram regardless of how
-    dense the model wrote the source Markdown.
+    dense the model wrote the source Markdown. Markdown tables are pulled out
+    first so a card layout does not shred them into pipe characters.
     """
+    raw_in = str(text or "")
+    if not raw_in.strip():
+        return _coach_pretty_body(raw_in)
+    from app.services.coach_markdown import render_plain_html
+
+    return render_plain_html(raw_in, pretty=True)
+
+
+def _coach_pretty_body(text: object) -> str:
     # Model may emit raw blockquotes — strip to avoid nested/broken tags
     cleaned = re.sub(
         r"</?blockquote[^>]*>",
@@ -216,7 +237,7 @@ def coach_pretty_html(text: object) -> str:
         str(text or ""),
         flags=re.IGNORECASE,
     )
-    raw = coach_html(cleaned).replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw = _coach_html_body(cleaned).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not raw:
         return ""
     lines = [ln.strip() for ln in raw.split("\n")]
@@ -312,7 +333,7 @@ def coach_pretty_html(text: object) -> str:
 
 def article_html(text: object) -> str:
     """Like coach_html, but force readable spacing for long chat posts."""
-    t = coach_html(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    t = _coach_html_body(text).replace("\r\n", "\n").replace("\r", "\n").strip()
     lines = [ln.strip() for ln in t.split("\n")]
     out: list[str] = []
 
