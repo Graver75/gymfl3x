@@ -256,6 +256,20 @@ async def main() -> None:
         coalesce=True,
     )
 
+    from app.services.agent.self_feedback import send_admin_feedback_digest
+
+    scheduler.add_job(
+        send_admin_feedback_digest,
+        "cron",
+        hour=9,
+        minute=15,
+        args=[bot, settings],
+        id="agent_feedback_digest",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
+
     from app.services.articles import run_due_articles
 
     scheduler.add_job(
