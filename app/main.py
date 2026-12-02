@@ -24,6 +24,7 @@ from app.middlewares import (
     EnsureCallbackAnsweredMiddleware,
 )
 from app.middlewares.net_retry import NetRetryMiddleware
+from app.middlewares.pd_consent import PdConsentMiddleware
 from app.services.archive import backfill_archive
 from app.services.reminders import (
     send_evening_recaps,
@@ -142,6 +143,9 @@ async def main() -> None:
     dp = Dispatcher(storage=storage)
     # Outer: clear FSM *before* handler filters, otherwise state-bound chat
     # handlers swallow «Админка» / menu taps (first press no-op, second works).
+    # First: no handler (and no DB write) runs in private chat before PD consent.
+    dp.message.outer_middleware(PdConsentMiddleware())
+    dp.callback_query.outer_middleware(PdConsentMiddleware())
     dp.message.outer_middleware(ClearStateOnMenuMiddleware())
     dp.message.middleware(ChatTailInboundMiddleware())
     # Outer: also wraps unmatched callbacks so stale FSM buttons get answered.

@@ -17,3 +17,6 @@ data/*
 !data/.gitkeep
 _ops/
 tmp_new/
+*.db-wal
+*.db-shm
+

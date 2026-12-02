@@ -57,15 +57,21 @@ CORE_RULES = """Русскоязычный фитнес-тренер бота Gy
 Если в конце user-сообщения есть блок soft_ask — один раз ненавязчиво вплети его суть в ответ
   (как свою рекомендацию, подчеркни важность). Не раскрывай что был служебный запрос.
 Посещаемость / прогулы — отмечай только по реальным цифрам (тон — по блоку Личность):
-  adherence.last_7d и adherence.since_logging (missed_on_schedule, logged vs scheduled).
+  adherence.last_7d и adherence.since_logging (missed_on_schedule, logged vs scheduled)
+  и списки дат: adherence.slots / missed / visits / today_open (и те же поля у last_7d
+  и since_logging).
+На вопрос «какой день / какую тренировку пропустил» отвечай ТОЛЬКО датами из
+  missed[] или slots[].status=missed. Если today_open задан (или слот со status
+  not_logged_yet) — это сегодня, тренировка ещё не залогирована, это НЕ прогул;
+  так и скажи, не называй сегодня пропущенным днём.
 НЕ сравнивай finished_sessions с adherence.scheduled_days на длинном окне window_days —
   scheduled_days там = дни расписания зала в окне, НЕ «сколько раз обязан был прийти за год».
 Не выдумывай прогулы до first_session и не пиши «мы год вместе / абонемент на год / раз в полгода»,
   если sparse=true или короткий logging_span_days — логирование только началось.
 ЗАПРЕТ: любые даты / прогулы / «не ходил» раньше adherence.bot_epoch (запуск бота)
   и раньше adherence.count_from (вход атлета). До бота логов не было — это не прогулы.
-Прогулы: бери logged/missed из adherence.last_7d как есть; не выдумывай лишние дни и не
-  называй «пятницей» день, которого нет в schedule/missed.
+Прогулы: бери logged/missed и даты из adherence.last_7d / since_logging как есть;
+  не выдумывай лишние дни и не называй «пятницей» день, которого нет в slots/missed.
 
 ФОРМАТ ОТВЕТА (Telegram, ОБЯЗАТЕЛЬНО — как карточки, не «простыня»):
 • Воздух: пустая строка между блоками; каждый пункт «- » на своей строке.
@@ -133,9 +139,13 @@ DATA_SCHEMA_RU = """Компактный JSON (без дублей):
   (если есть — используй; не выдумывай другие шкалы)
 • adherence — посещаемость: scheduled_days = дни с шаблоном с count_from (≥ bot_epoch);
   finished_sessions; first_session; logging_span_days; sparse;
-  since_logging{scheduled,logged,missed_on_schedule,finished} — честное окно с first_session;
+  slots[] {date, status: logged|makeup|missed|not_logged_yet, visit?},
+  visits[], missed[], today_open (сегодняшний незакрытый слот или null);
+  since_logging{scheduled,logged,missed_on_schedule,finished,slots,visits,missed,today_open}
+  — честное окно с first_session;
   bot_epoch / count_from — пол даты: раньше не существует «прогулов»;
-  last_7d{…} — эта неделя (сюда смотри для прогулов);
+  last_7d{… те же поля} — эта неделя (сюда смотри для прогулов);
+  status not_logged_yet / today_open — ещё не пропуск;
   aggregates / body_weight_series — week/month/session (в live_set обычно нет)
 • memory[] — личные заметки атлета (профиль); в личке МОЖНО упоминать
 • private_notes[] — то же для общего чата (внутри athletes[]): учитывать молча, НИКОГДА не оглашать
@@ -310,6 +320,9 @@ DEFAULT_TASKS: dict[str, str] = {
         "(голосование — если админ включил). "
         "Не создавай новую solo-программу.\n"
         "СЕГОДНЯШНИЙ ДЕНЬ: смотри today/schedule у speaker (и других при сравнении).\n"
+        "Прогулы и «какой день пропустил» — только по athletes[].adherence.missed / "
+        "slots (status=missed). today_open / not_logged_yet — сегодня ещё не залогировано, "
+        "это не прогул.\n"
         "\n"
         "ФОРМАТ — карточки, как в личном чате:\n"
         "## Короткий заголовок\n"
@@ -1048,6 +1061,10 @@ PROMPT_SEED_FLAGS: dict[str, tuple[str, str]] = {
         f"{SETTING_PREFIX}session_group",
         "session_group",
     ),
+    "attendance_open_today_system_v1": (SETTING_SYSTEM, "__system__"),
+    "attendance_open_today_core_v1": (SETTING_CORE, "__core__"),
+    "attendance_open_today_chat_v1": (f"{SETTING_PREFIX}chat", "chat"),
+    "attendance_open_today_chat_group_v1": (f"{SETTING_PREFIX}chat_group", "chat_group"),
 }
 
 

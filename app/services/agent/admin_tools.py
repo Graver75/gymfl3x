@@ -1095,7 +1095,14 @@ async def admin_set_program_access(ctx: AgentContext, args: dict[str, Any]) -> d
     if "enabled" not in args:
         return _err("Нужен enabled=true|false.")
     enabled = bool(args.get("enabled"))
-    make_active = bool(args.get("make_active")) if enabled else False
+    # Granting access switches the program on unless the admin explicitly
+    # passes make_active=false.
+    if not enabled:
+        make_active = False
+    elif "make_active" not in args:
+        make_active = True
+    else:
+        make_active = bool(args.get("make_active"))
     crew = await get_crew(ctx.session, crew_id)
     if crew is None:
         return _err("Программа не найдена.")

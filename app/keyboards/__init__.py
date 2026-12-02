@@ -130,6 +130,16 @@ def profile_kb(
         ]
     )
     rows.append(
+        [
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_WEIGHT, callback_data="profile:edit:weight"
+            ),
+            InlineKeyboardButton(
+                text=ui.BTN_PROFILE_EDIT_HEIGHT, callback_data="profile:edit:height"
+            ),
+        ]
+    )
+    rows.append(
         [InlineKeyboardButton(text=ui.BTN_PROFILE_PROGRESS, callback_data="profile:progress")]
     )
     rows.append(
@@ -1603,6 +1613,7 @@ def admin_backup_history_kb(items: list, *, page: int = 0) -> InlineKeyboardMark
 def admin_backup_detail_kb(stem: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [btn(ui.BTN_ADM_BACKUP_DOWNLOAD, f"adm:bak:dl:{stem}")],
             [btn("🗑️ Удалить", f"adm:bak:del:{stem}")],
             [btn(ui.BTN_BACK, "adm:bak:hist:0")],
         ]

@@ -13,13 +13,9 @@ from app.services.athlete_features import build_athlete_snapshot
 
 def _coach_today() -> date:
     """Calendar 'today' in bot timezone (not UTC-naive host date)."""
-    try:
-        from app.config import get_settings
+    from app.services.clock import today_in_bot_tz
 
-        tz_name = (get_settings().timezone or "Europe/Moscow").strip() or "Europe/Moscow"
-        return datetime.now(ZoneInfo(tz_name)).date()
-    except Exception:
-        return date.today()
+    return today_in_bot_tz()
 
 
 WINDOW_DAYS = {
@@ -339,6 +335,14 @@ async def build_coach_context(
     focus_exercise_name: str | None = None,
     live: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from app.db.models import User
+    from app.services.crew import fix_active_crew
+
+    user = await session.get(User, user_id)
+    if user is not None:
+        await fix_active_crew(session, user)
+        await session.flush()
+
     days = WINDOW_DAYS.get(kind, 21)
     snap = await build_athlete_snapshot(session, user_id, days=days)
     if snap.get("error"):

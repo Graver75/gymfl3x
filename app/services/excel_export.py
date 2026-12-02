@@ -7,6 +7,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from app.services.clock import today_in_bot_tz
 from typing import Any, Iterable
 
 from openpyxl import Workbook
@@ -361,7 +362,7 @@ def muscle_split(
     recent_weeks: int = RECENT_WEEKS,
 ) -> list[dict[str, Any]]:
     """Primary-muscle split: sets/tonnage recent window and all time, sorted by all-time sets."""
-    today = today or date.today()
+    today = today or today_in_bot_tz()
     since = today - timedelta(days=7 * recent_weeks)
     agg: dict[str, dict[str, float]] = {}
     total_sets = 0
@@ -742,7 +743,7 @@ def _render_summary(ws: Worksheet, user: User, data: HistoryData, progress: list
         ("Подходов", data.n_sets, INT_FMT),
         ("Тоннаж всего, кг", round(sum(s.tonnage for s in data.sessions), 1), "#,##0"),
         ("Тренировок в неделю (в среднем)", round(len(data.sessions) / weeks, 2), "0.00"),
-        ("Выгружено", date.today(), DATE_FMT),
+        ("Выгружено", today_in_bot_tz(), DATE_FMT),
     ]
     r = 3
     for label, value, fmt in facts:
@@ -988,6 +989,6 @@ async def export_user_history_xlsx(
     data = await load_history_data(session, int(user.id))
     payload = build_history_workbook(user, data)
     code = re.sub(r"[^\w\-]+", "_", (user.short_code or f"u{user.id}"))[:16]
-    stamp = date.today().strftime("%Y%m%d")
+    stamp = today_in_bot_tz().strftime("%Y%m%d")
     fname = f"gymflex_history_{code}_{stamp}.xlsx"
     return payload, fname, len(data.sessions), data.n_sets
