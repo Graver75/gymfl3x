@@ -41,6 +41,7 @@ class EditSessionSG(StatesGroup):
 
 class AdminSG(StatesGroup):
     new_template_name = State()
+    rotation_day_name = State()
     add_exercise_name = State()
     add_exercise_machine = State()
     add_exercise_targets = State()

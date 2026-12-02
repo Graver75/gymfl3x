@@ -61,7 +61,9 @@ from app.keyboards import (
     exercise_move_kb,
     main_menu,
     muscle_groups_kb,
+    rotation_editor_kb,
     schedule_kb,
+    schedule_mode_kb,
     schedule_pick_template_kb,
     template_detail_kb,
     template_delete_confirm_kb,
@@ -1172,6 +1174,10 @@ async def adm_tpl_name(message: Message, state: FSMContext) -> None:
         )
         session.add(tpl)
         await session.flush()
+        from app.services.rotation import MODE_ROTATION, append_rotation_position, crew_mode
+
+        if await crew_mode(session, actor.active_crew_id) == MODE_ROTATION:
+            await append_rotation_position(session, tpl)
         await log_program_change(
             session,
             action="tpl.create",
@@ -1184,7 +1190,18 @@ async def adm_tpl_name(message: Message, state: FSMContext) -> None:
         await session.commit()
         await session.refresh(tpl)
         tpl_id = tpl.id
+        back_to_rotation = bool((await state.get_data()).get("rotation_return"))
+        if back_to_rotation and actor.active_crew_id is not None:
+            text, kb = await _rotation_screen(session, actor.active_crew_id)
+        else:
+            text, kb = None, None
     await state.clear()
+    if text is not None:
+        await message.answer(
+            f"День «{name}» добавлен в ротацию.\n\n{text}",
+            reply_markup=kb,
+        )
+        return
     await message.answer(
         f"Шаблон «{name}» создан (#{tag}). Добавь упражнения:",
         reply_markup=template_detail_kb(tpl_id),
@@ -3374,6 +3391,66 @@ async def adm_archive_delete(callback: CallbackQuery) -> None:
     await callback.answer("Удалено")
 
 
+async def _schedule_screen(session, crew_id: int | None) -> tuple[str, object]:
+    from app.db.models import Crew
+    from app.services.rotation import MODE_ROTATION, normalize_mode
+
+    crew = await session.get(Crew, crew_id) if crew_id is not None else None
+    mode = normalize_mode(getattr(crew, "schedule_mode", None) if crew else None)
+    days = (
+        await session.execute(
+            select(ScheduleDay)
+            .where(ScheduleDay.crew_id == crew_id)
+            .options(selectinload(ScheduleDay.template))
+        )
+    ).scalars().all()
+    assignments = {d.weekday: d.template.name for d in days if d.template}
+    if mode == MODE_ROTATION:
+        text = (
+            f"{ui.b(ui.BTN_ADM_SCHEDULE)}\n"
+            "Сейчас <b>ротация</b>: тренировка — следующий день круга, "
+            "у каждого свой. Дни недели ниже не выбирают шаблон "
+            "(они сохраняются, если вернуть режим «по дням недели»).\n"
+            "<i>Порядок круга и напоминания — «Ротация дней».</i>"
+        )
+    else:
+        text = (
+            f"{ui.b(ui.BTN_ADM_SCHEDULE)}\n"
+            "<i>Нажми день — назначить шаблон.</i>"
+        )
+    return text, schedule_kb(assignments, mode=mode)
+
+
+async def _rotation_screen(session, crew_id: int) -> tuple[str, object]:
+    from app.db.models import Crew
+    from app.services.reminders import WEEKDAY_NAMES as _NAMES
+    from app.services.rotation import json_from_column, ordered_rotation_templates
+
+    crew = await session.get(Crew, crew_id)
+    days = await ordered_rotation_templates(session, crew_id)
+    reminder = json_from_column(getattr(crew, "reminder_weekdays", None) if crew else None)
+    if reminder is None:
+        rem_label = "каждый день"
+    elif not reminder:
+        rem_label = "выключены"
+    else:
+        rem_label = ", ".join(_NAMES[d] for d in reminder)
+    lines = [
+        ui.b("Ротация"),
+        "Дни идут по кругу, без привязки к дню недели.",
+        "Следующий день у каждого своего: после последней начатой или завершённой тренировки.",
+        "Нажми название, чтобы переименовать. Стрелки меняют порядок.",
+        "",
+        f"Напоминания: {rem_label}.",
+        "Галочки — в какие дни недели слать напоминание. Сама тренировка от них не зависит.",
+    ]
+    if not days:
+        lines.append("")
+        lines.append("Дней пока нет — добавь первый.")
+    active = None if reminder is None else set(reminder)
+    return "\n".join(lines), rotation_editor_kb(days, active)
+
+
 @router.callback_query(F.data == "adm:schedule")
 async def adm_schedule(callback: CallbackQuery) -> None:
     if callback.from_user is None or callback.message is None:
@@ -3387,19 +3464,8 @@ async def adm_schedule(callback: CallbackQuery) -> None:
 
         await fix_active_crew(session, actor)
         crew_id = actor.active_crew_id
-        days = (
-            await session.execute(
-                select(ScheduleDay)
-                .where(ScheduleDay.crew_id == crew_id)
-                .options(selectinload(ScheduleDay.template))
-            )
-        ).scalars().all()
-    assignments = {d.weekday: d.template.name for d in days}
-    await callback.message.edit_text(
-        f"{ui.b(ui.BTN_ADM_SCHEDULE)}\n"
-        "<i>Нажми день — назначить шаблон.</i>",
-        reply_markup=schedule_kb(assignments),
-    )
+        text, kb = await _schedule_screen(session, crew_id)
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
 
 
@@ -3472,18 +3538,8 @@ async def adm_sch_set(callback: CallbackQuery) -> None:
             crew_id=crew_id,
         )
         await session.commit()
-        days = (
-            await session.execute(
-                select(ScheduleDay)
-                .where(ScheduleDay.crew_id == crew_id)
-                .options(selectinload(ScheduleDay.template))
-            )
-        ).scalars().all()
-    assignments = {d.weekday: d.template.name for d in days}
-    await callback.message.edit_text(
-        "График обновлён:",
-        reply_markup=schedule_kb(assignments),
-    )
+        text, kb = await _schedule_screen(session, crew_id)
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer("Ок")
 
 
@@ -3524,19 +3580,197 @@ async def adm_sch_clear(callback: CallbackQuery) -> None:
             )
             await session.delete(existing)
             await session.commit()
-        days = (
-            await session.execute(
-                select(ScheduleDay)
-                .where(ScheduleDay.crew_id == crew_id)
-                .options(selectinload(ScheduleDay.template))
-            )
-        ).scalars().all()
-    assignments = {d.weekday: d.template.name for d in days}
+        text, kb = await _schedule_screen(session, crew_id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:schmode")
+async def adm_schedule_mode_menu(callback: CallbackQuery) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        from app.db.models import Crew
+        from app.services.rotation import MODE_LABELS, normalize_mode
+
+        crew_id = await _actor_crew_id(session, actor)
+        crew = await session.get(Crew, crew_id) if crew_id else None
+        mode = normalize_mode(getattr(crew, "schedule_mode", None) if crew else None)
     await callback.message.edit_text(
-        "День очищен:",
-        reply_markup=schedule_kb(assignments),
+        f"{ui.b('Режим расписания')}\n"
+        f"Сейчас: <b>{MODE_LABELS[mode]}</b>.\n\n"
+        "По дням недели — шаблон зависит от пн–вс, как раньше.\n"
+        "Ротация — дни по кругу (A/B или A/B/C). Следующий день у каждого "
+        "свой, после его последней начатой или завершённой тренировки. "
+        "Дни недели можно оставить только для напоминаний.",
+        reply_markup=schedule_mode_kb(mode),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:schmode:"))
+async def adm_schedule_mode_set(callback: CallbackQuery) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    mode = callback.data.rsplit(":", 1)[-1]
+    async with SessionLocal() as session:
+        from app.db.models import Crew
+        from app.services.rotation import MODE_ROTATION, set_schedule_mode
+
+        crew_id = await _actor_crew_id(session, actor)
+        crew = await session.get(Crew, crew_id) if crew_id else None
+        if crew is None:
+            await callback.answer("Нет программы", show_alert=True)
+            return
+        await set_schedule_mode(session, crew, mode, actor_user_id=actor.id)
+        await session.commit()
+        if mode == MODE_ROTATION:
+            text, kb = await _rotation_screen(session, crew.id)
+        else:
+            text, kb = await _schedule_screen(session, crew.id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer("Режим обновлён")
+
+
+@router.callback_query(F.data == "adm:rot")
+async def adm_rotation_open(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    async with SessionLocal() as session:
+        crew_id = await _actor_crew_id(session, actor)
+        if crew_id is None:
+            await callback.answer("Нет программы", show_alert=True)
+            return
+        text, kb = await _rotation_screen(session, crew_id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:rot:"))
+async def adm_rotation_action(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.data is None or callback.from_user is None or callback.message is None:
+        return
+    actor = await _admin_user(callback.from_user.id, callback.from_user.full_name or "Admin")
+    if not actor:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    # adm:rot:<action>[:id]
+    action = parts[2] if len(parts) > 2 else ""
+    async with SessionLocal() as session:
+        from app.db.models import Crew
+        from app.services.rotation import (
+            json_from_column,
+            move_rotation_day,
+            ordered_rotation_templates,
+        )
+
+        crew_id = await _actor_crew_id(session, actor)
+        crew = await session.get(Crew, crew_id) if crew_id else None
+        if crew is None:
+            await callback.answer("Нет программы", show_alert=True)
+            return
+        if action == "add":
+            await state.set_state(AdminSG.new_template_name)
+            await state.update_data(rotation_return=True)
+            await callback.message.answer("Название дня ротации, например «Fullbody A»:")
+            await callback.answer()
+            return
+        if action == "ren" and len(parts) > 3 and parts[3].isdigit():
+            tpl_id = int(parts[3])
+            days = await ordered_rotation_templates(session, crew.id)
+            tpl = next((t for t in days if t.id == tpl_id), None)
+            if tpl is None:
+                await callback.answer("Нет такого дня", show_alert=True)
+                return
+            await state.set_state(AdminSG.rotation_day_name)
+            await state.update_data(rotation_tpl_id=tpl_id)
+            await callback.message.answer(f"Новое название для «{tpl.name}»:")
+            await callback.answer()
+            return
+        if action in {"up", "dn"} and len(parts) > 3 and parts[3].isdigit():
+            err = await move_rotation_day(
+                session, crew.id, int(parts[3]), -1 if action == "up" else 1
+            )
+            if err:
+                await callback.answer(err, show_alert=True)
+                return
+            await session.commit()
+        elif action == "rem":
+            arg = parts[3] if len(parts) > 3 else ""
+            if arg == "all":
+                crew.reminder_weekdays = None
+            elif arg == "none":
+                crew.reminder_weekdays = ""
+            elif arg.isdigit():
+                wd = int(arg)
+                current = json_from_column(crew.reminder_weekdays)
+                selected = set(range(7)) if current is None else set(current)
+                if wd in selected:
+                    selected.discard(wd)
+                else:
+                    selected.add(wd)
+                if len(selected) == 7:
+                    crew.reminder_weekdays = None
+                elif not selected:
+                    crew.reminder_weekdays = ""
+                else:
+                    crew.reminder_weekdays = ",".join(str(d) for d in sorted(selected))
+            await session.commit()
+        text, kb = await _rotation_screen(session, crew.id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminSG.rotation_day_name)
+async def adm_rotation_rename(message: Message, state: FSMContext) -> None:
+    if message.from_user is None:
+        return
+    actor = await _admin_user(message.from_user.id, message.from_user.full_name or "Admin")
+    if not actor:
+        return
+    name = (message.text or "").strip()
+    if len(name) < 2:
+        await message.answer("Слишком короткое название.")
+        return
+    data = await state.get_data()
+    tpl_id = data.get("rotation_tpl_id")
+    async with SessionLocal() as session:
+        crew_id = await _actor_crew_id(session, actor)
+        tpl = await _load_template(session, int(tpl_id or 0), crew_id=crew_id)
+        if tpl is None or crew_id is None:
+            await state.clear()
+            await message.answer("День не найден.")
+            return
+        old = tpl.name
+        tpl.name = name[:128]
+        tpl.hashtag = _hashtag_from_name(name)
+        await log_program_change(
+            session,
+            action="tpl.rename",
+            actor_user_id=actor.id,
+            template_name=tpl.name,
+            template_id=tpl.id,
+            detail=f"{old} → {tpl.name}",
+            crew_id=crew_id,
+        )
+        await session.commit()
+        text, kb = await _rotation_screen(session, crew_id)
+    await state.clear()
+    await message.answer(f"День теперь «{name}».\n\n{text}", reply_markup=kb)
 
 
 @router.callback_query(F.data == "adm:hours")

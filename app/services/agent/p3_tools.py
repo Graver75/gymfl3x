@@ -84,6 +84,8 @@ async def edit_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
         "set_superset",
         "clear_superset",
         "set_schedule",
+        "set_schedule_mode",
+        "reorder_days",
     }
     handlers = {
         "add_day": T._add_day,
@@ -97,6 +99,8 @@ async def edit_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
         "set_superset": T._set_superset,
         "clear_superset": T._clear_superset,
         "set_schedule": T._set_schedule,
+        "set_schedule_mode": T._set_schedule_mode,
+        "reorder_days": T._reorder_days,
     }
     results: list[dict[str, Any]] = []
     for raw in ops[:24]:
@@ -232,6 +236,19 @@ async def override_today(ctx: AgentContext, args: dict[str, Any]) -> dict[str, A
         return _err("Нет программы.")
     if not await ctx.can_access_crew(crew_id):
         return _err("Нет доступа.")
+    from app.services.rotation import MODE_ROTATION, crew_mode, next_rotation_template
+
+    if await crew_mode(ctx.session, crew_id) == MODE_ROTATION:
+        nxt = await next_rotation_template(
+            ctx.session, user_id=ctx.user.id, crew_id=crew_id
+        )
+        who = nxt.name if nxt else "не задан"
+        return _err(
+            "Это ротация: следующий день у каждого свой "
+            f"(у тебя сейчас «{who}»). "
+            "Разовая замена на всю тусовку не ставится — другой день выбирается "
+            "в «Тренировка» / «Сегодня»."
+        )
     today = _today()
     day_key = args.get("day_key")
     template_id: int | None = None

@@ -293,6 +293,100 @@ async def send_missing_nudges(bot: Bot, settings: Settings) -> None:
                 crew = await ensure_crew_for_group(session, group)
                 await session.commit()
 
+            from app.services.rotation import (
+                MODE_ROTATION,
+                crew_mode,
+                next_rotation_template,
+                reminder_allows,
+            )
+
+            if await crew_mode(session, crew.id) == MODE_ROTATION:
+                from app.db.models import Crew, SessionStatus, WorkoutSession
+
+                crew_row = await session.get(Crew, crew.id)
+                if crew_row is None or not reminder_allows(
+                    crew_row.reminder_weekdays, weekday
+                ):
+                    await _mark_sent(session, group.chat_id, today, "missing_nudge")
+                    continue
+                member_rows = list(
+                    (
+                        await session.execute(
+                            select(User).where(User.id.in_(
+                                select(CrewMember.user_id).where(
+                                    CrewMember.crew_id == crew.id
+                                )
+                            ))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                sent_any = False
+                missing_rot = []
+                for user in member_rows:
+                    if not user.onboarding_done or not user.telegram_id:
+                        continue
+                    done = (
+                        await session.execute(
+                            select(WorkoutSession.id).where(
+                                WorkoutSession.user_id == user.id,
+                                WorkoutSession.session_date == today,
+                                WorkoutSession.status == SessionStatus.finished,
+                            )
+                        )
+                    ).first()
+                    if done:
+                        continue
+                    nxt = await next_rotation_template(
+                        session, user_id=user.id, crew_id=crew.id
+                    )
+                    if nxt is None:
+                        continue
+                    missing_rot.append((user, nxt))
+                for user, nxt in missing_rot:
+                    text = (
+                        f"{ui.ICO_FIRE} Следующая по ротации: {ui.b(nxt.name)}.\n"
+                        f"#{ui.esc(nxt.hashtag)}\n\n"
+                        f"Ты ещё не залогировал подходы за сегодня — "
+                        f"вечером в сводку попадёшь после лога в личке."
+                    )
+                    try:
+                        await bot.send_message(
+                            user.telegram_id, text, reply_markup=kb, parse_mode="HTML"
+                        )
+                        await log_action(
+                            user.id,
+                            "nudge.missing",
+                            detail=f"{nxt.hashtag}:{today.isoformat()}",
+                        )
+                        sent_any = True
+                    except Exception:
+                        logger.exception(
+                            "missing nudge DM failed user=%s", user.telegram_id
+                        )
+                if missing_rot:
+                    names = ", ".join(
+                        ui.esc(u.display_name or u.short_code) for u, _n in missing_rot[:12]
+                    )
+                    more = f" +{len(missing_rot) - 12}" if len(missing_rot) > 12 else ""
+                    try:
+                        await send_with_divert(
+                            bot,
+                            session,
+                            intended_chat_id=group.chat_id,
+                            intended_label=group.title or str(group.chat_id),
+                            text=f"{ui.ICO_FIRE} Ещё не в сводке (ротация): {names}{more}",
+                        )
+                        sent_any = True
+                    except Exception:
+                        logger.exception(
+                            "missing nudge group failed chat=%s", group.chat_id
+                        )
+                if sent_any or not missing_rot:
+                    await _mark_sent(session, group.chat_id, today, "missing_nudge")
+                continue
+
             template = await get_template_for_weekday(
                 session, weekday, crew_id=crew.id, on_date=today
             )

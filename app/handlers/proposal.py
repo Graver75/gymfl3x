@@ -175,6 +175,17 @@ def render_home(draft: dict, crew_name: str) -> str:
     for i, tpl in enumerate(templates, 1):
         n = len(tpl.get("exercises") or [])
         lines.append(f"{i}. {ui.esc(tpl.get('name') or 'шаблон')} — {n} упр.")
+    from app.services.rotation import MODE_ROTATION, normalize_mode
+
+    if normalize_mode(draft.get("schedule_mode")) == MODE_ROTATION:
+        lines.append("")
+        lines.append(ui.b("Ротация"))
+        order = " → ".join(ui.esc(t.get("name") or "?") for t in templates) or "—"
+        lines.append(order)
+        lines.append(
+            "<i>У каждого свой следующий день. "
+            "Дни недели ниже — напоминания, если заданы, и график на случай возврата.</i>"
+        )
     lines.append("")
     lines.append(ui.b("График"))
     for i in range(7):

@@ -12,7 +12,7 @@ from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db.models import ScheduleDay, SessionSet, SessionStatus, WorkoutSession
+from app.db.models import SessionSet, SessionStatus, WorkoutSession
 
 
 def _iso_week(d: date) -> tuple[int, int]:
@@ -92,14 +92,9 @@ def _session_has_sets():
 async def _schedule_weekdays(
     session: AsyncSession, crew_id: int | None
 ) -> set[int]:
-    if crew_id is None:
-        return set()
-    rows = (
-        await session.execute(
-            select(ScheduleDay.weekday).where(ScheduleDay.crew_id == crew_id)
-        )
-    ).scalars().all()
-    return {int(w) for w in rows}
+    from app.services.rotation import adherence_weekdays
+
+    return await adherence_weekdays(session, crew_id)
 
 
 async def _finished_dates_with_sets(

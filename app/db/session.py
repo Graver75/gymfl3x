@@ -332,6 +332,8 @@ async def _add_missing_columns(conn) -> None:
             text("ALTER TABLE crews ADD COLUMN persona_slug VARCHAR(64)")
         )
 
+    await _migrate_schedule_mode(conn)
+
     result = await conn.execute(text("PRAGMA table_info(agent_drafts)"))
     ad_cols = {row[1] for row in result}
     if ad_cols and "seed_json" not in ad_cols:
@@ -355,6 +357,33 @@ async def _add_missing_columns(conn) -> None:
         )
 
     await _migrate_crews(conn)
+
+
+async def _migrate_schedule_mode(conn) -> None:
+    """Idempotent: rotation schedule columns on crews and templates.
+
+    Existing rows keep schedule_mode='weekdays' via the column default.
+    """
+    result = await conn.execute(text("PRAGMA table_info(crews)"))
+    crew_cols = {row[1] for row in result}
+    if crew_cols and "schedule_mode" not in crew_cols:
+        await conn.execute(
+            text(
+                "ALTER TABLE crews ADD COLUMN schedule_mode "
+                "VARCHAR(16) DEFAULT 'weekdays'"
+            )
+        )
+    if crew_cols and "reminder_weekdays" not in crew_cols:
+        await conn.execute(
+            text("ALTER TABLE crews ADD COLUMN reminder_weekdays VARCHAR(32)")
+        )
+
+    result = await conn.execute(text("PRAGMA table_info(templates)"))
+    tpl_cols = {row[1] for row in result}
+    if tpl_cols and "rotation_position" not in tpl_cols:
+        await conn.execute(
+            text("ALTER TABLE templates ADD COLUMN rotation_position INTEGER")
+        )
 
 
 async def _migrate_crews(conn) -> None:

@@ -68,6 +68,12 @@ AGENT_PROMPT_BLOCK = """
 15) Записать подход текстом — log_set(name, kg, reps).
 16) Прогресс / история / «как идёт жим» — СНАЧАЛА get_progress_summary
     и/или get_exercise_history. Не выдумывай цифры только из athlete JSON.
+17) Ротация (fullbody A/B, A/B/C — без привязки к дню недели):
+    set_schedule_mode(mode="rotation"), дни — add_day/rename_day,
+    порядок круга — reorder_days(day_keys=[...все дни...]).
+    reminder_weekdays — только когда напоминать (0=Пн..6=Вс).
+    Следующий день у каждого свой (your_next_day в get_program).
+    Вернуть график пн–вс: set_schedule_mode(mode="weekdays") и set_schedule.
 """.strip()
 
 _GROUP_EDIT_BLOCK = (

@@ -22,6 +22,10 @@ def _slim_schedule(schedule: Any) -> list[dict[str, Any]]:
         item: dict[str, Any] = {"wd": row.get("wd"), "date": row.get("date"), "tpl": row.get("tpl")}
         if row.get("today"):
             item["today"] = True
+        if row.get("rotation"):
+            item["rotation"] = True
+        if row.get("reminder") is False:
+            item["reminder"] = False
         out.append(item)
     return out
 
@@ -80,6 +84,10 @@ def slim_athlete(full: dict[str, Any]) -> dict[str, Any]:
         "exercise_state": _slim_states(full.get("exercise_state"), _STATE_MAX),
         "last_same_day": _last_same_day(full),
     }
+    if full.get("schedule_mode"):
+        out["schedule_mode"] = full.get("schedule_mode")
+    if full.get("rotation_pointer"):
+        out["rotation_pointer"] = full.get("rotation_pointer")
     if full.get("memory"):
         out["memory"] = full["memory"]
     notes = _slim_notes(full.get("notes"))
