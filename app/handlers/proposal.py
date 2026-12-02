@@ -2044,27 +2044,28 @@ async def prop_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> Non
             chat = await active_group_for_crew(session, row.crew_id)
             row.diff_json = json.dumps(diff, ensure_ascii=False)
             if not vote_on:
-                # Voting off → apply immediately, optionally notify group
+                # Voting off → apply immediately, one group notice.
+                from app.services.program_update_notify import (
+                    notify_program_updated,
+                    origin_ack,
+                )
+
                 await apply_draft(session, row, user.id)
                 row.status = "accepted"
                 touch(row)
                 await session.commit()
-                if chat is not None:
-                    try:
-                        who = ui.esc(user.display_name or f"#{user.id}")
-                        await bot.send_message(
-                            int(chat.chat_id),
-                            f"{ui.ICO_DONE} <b>Программа обновлена</b> ({who})\n\n"
-                            f"{ui.esc((blurb or '')[:1500])}",
-                            parse_mode="HTML",
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "proposal direct notify failed: %s", type(exc).__name__
-                        )
+                notice = await notify_program_updated(
+                    bot,
+                    session,
+                    crew_id=int(row.crew_id),
+                    author_name=user.display_name or f"#{user.id}",
+                    diff=diff,
+                    vote_enabled=False,
+                    origin_chat_id=callback.message.chat.id,
+                )
                 await safe_edit_text(
                     callback.message,
-                    "Голосование выкл. — программа применена сразу.",
+                    origin_ack(notice),
                     reply_markup=program_advice_kb(),
                 )
                 return

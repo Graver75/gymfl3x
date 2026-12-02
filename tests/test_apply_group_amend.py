@@ -292,12 +292,8 @@ async def test_group_apply_direct_when_vote_disabled():
             new=AsyncMock(),
         ) as apply_live,
         patch(
-            "app.services.agent.apply.active_group_for_crew",
+            "app.services.program_update_notify.active_group_for_crew",
             new=AsyncMock(return_value=chat),
-        ),
-        patch(
-            "app.handlers.agent.format_agent_diff_html",
-            return_value="+ Жим",
         ),
     ):
         result = await apply_agent_draft(session, draft, user, bot=bot)
@@ -307,5 +303,10 @@ async def test_group_apply_direct_when_vote_disabled():
     assert draft.status == "applied"
     cancel.assert_awaited()
     apply_live.assert_awaited()
-    bot.send_message.assert_awaited()
+    bot.send_message.assert_awaited_once()
     assert bot.send_message.await_args.args[0] == -100
+    body = bot.send_message.await_args.args[1]
+    assert "Автор: Илья" in body
+    assert "Голосование выкл." in body
+    assert result["notice_html"] == body
+    assert result["notice_inplace"] is False

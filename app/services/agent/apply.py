@@ -47,6 +47,7 @@ async def apply_agent_draft(
     user: User,
     *,
     bot: Bot | None = None,
+    origin_chat_id: int | None = None,
 ) -> dict[str, Any]:
     """Apply submitted draft. Returns {ok, mode, message, proposal_id?}."""
     if draft.status not in {"open", "submitted"}:
@@ -112,6 +113,7 @@ async def apply_agent_draft(
             data=data,
             base=base,
             bot=bot,
+            origin_chat_id=origin_chat_id,
         )
 
     # solo existing
@@ -145,8 +147,9 @@ async def _apply_group_direct(
     data: dict[str, Any],
     base: dict[str, Any],
     bot: Bot | None,
+    origin_chat_id: int | None = None,
 ) -> dict[str, Any]:
-    """Apply crew program immediately (voting disabled). Notify group chat if linked."""
+    """Apply crew program immediately (voting disabled). One group notice."""
     diff = compute_diff(base, data)
     if diff_is_empty(diff):
         draft.status = "discarded"
@@ -170,29 +173,28 @@ async def _apply_group_direct(
     draft.status = "applied"
     draft.updated_at = _now()
 
-    chat = await active_group_for_crew(session, crew_id)
-    if chat is not None and bot is not None:
-        try:
-            from app.handlers.agent import format_agent_diff_html
-            from app import ui_copy as ui
+    from app.services.program_update_notify import notify_program_updated
 
-            who = ui.esc(user.display_name or user.short_code or f"#{user.id}")
-            body = format_agent_diff_html(diff) or "Программа обновлена."
-            await bot.send_message(
-                int(chat.chat_id),
-                f"{ui.ICO_DONE} <b>Программа «{ui.esc(crew_name)}» обновлена</b>\n"
-                f"Автор: {who}\n\n{body}",
-                parse_mode="HTML",
-            )
-        except Exception:
-            logger.exception("group direct-apply notify failed crew=%s", crew_id)
-
+    who = user.display_name or user.short_code or f"#{user.id}"
+    notice = await notify_program_updated(
+        bot,
+        session,
+        crew_id=crew_id,
+        crew_name=crew_name,
+        author_name=who,
+        diff=diff,
+        vote_enabled=False,
+        origin_chat_id=origin_chat_id,
+    )
     return {
         "ok": True,
         "mode": "group_direct",
         "crew_id": crew_id,
         "message": "Программа тусовки обновлена.",
         "diff": diff,
+        "notice_html": notice["text"],
+        "notice_sent": bool(notice["sent"]),
+        "notice_inplace": bool(notice["inplace"]),
     }
 
 
