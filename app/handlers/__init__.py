@@ -12,6 +12,7 @@ from app.handlers import (
     privacy,
     profile,
     program,
+    program_drafts,
     proposal,
     start,
     tennis,
@@ -28,6 +29,7 @@ def setup_routers() -> Router:
     root.include_router(coach.router)
     root.include_router(agent.router)
     root.include_router(program.router)
+    root.include_router(program_drafts.router)
     root.include_router(proposal.router)
     root.include_router(history.router)
     root.include_router(workout.router)

@@ -76,8 +76,19 @@ _GROUP_EDIT_BLOCK = (
     "open_draft() без аргументов — программа ЭТОГО чата (crew_id ниже); "
     "если уже есть голосование — продолжи с него. "
     "НЕ вызывай new_program_name. Правки → submit_draft → Apply "
-    "(сразу в программу, либо голосование — если включено админом)."
+    "(сразу в программу, либо голосование — если включено админом). "
+    "Вариант на выбор без смены программы — save_program_draft, не submit_draft. "
+    "Голосование между вариантами запускают в чате командой /drafts."
 )
+
+PROGRAM_VARIANT_NOTE = """
+## Именованные варианты программы
+Это не open_draft. open_draft → submit_draft применяет правку (или да/нет, если голосование включено).
+save_program_draft(name, program=...) сохраняет целый вариант и НЕ трогает живую программу.
+from_open_draft=true — снять уже собранный open_draft как вариант.
+Несколько вариантов в тусовке сравнивают голосованием: команда /drafts в чате.
+Когда просят «сохрани как вариант», «черновик программы», «давай на выбор» — вызови save_program_draft, не ограничивайся текстом.
+""".strip()
 
 _VOTE_OFF_NOTE = """
 ## Голосования ВЫКЛЮЧЕНЫ админом
@@ -125,7 +136,10 @@ def _edit_intent(question: str | None) -> bool:
             r"хочу\s+вместо|а\s+без\s+\w+\s+можно|"
             r"суперсет\w*|супер-сет\w*|superset|объедини|соедини|"
             r"раздели|разъедини|переставь|перемести|"
-            r"open_draft|submit_draft|replace_exercise|set_superset|clear_superset"
+            r"сохран\w*.{0,24}черновик|сохран\w*.{0,24}вариант|"
+            r"вариант\w*\s+програм\w*|черновик\w*\s+програм\w*|"
+            r"open_draft|submit_draft|replace_exercise|set_superset|clear_superset|"
+            r"save_program_draft"
             r")\b"
         )
     return bool(_EDIT_INTENT_RE.search(question or ""))
@@ -190,6 +204,8 @@ _EDIT_FORCE_BLOCK = (
     "\n\n[система] Юзер просит ИЗМЕНИТЬ программу. "
     "Сначала вызови tools (open_draft → правки → submit_draft). "
     "Для замены упражнения — replace_exercise. "
+    "Если просят СОХРАНИТЬ вариант / черновик программы на выбор, не меняя живую — "
+    "save_program_draft(name, program=...), не submit_draft. "
     "Ответ только текстом-советом без tools — ОШИБКА."
 )
 
@@ -303,6 +319,8 @@ async def _build_system(
             parts.extend(["", ONBOARDING_BLOCK])
     else:
         parts.extend(["", _ADVICE_SYSTEM_NOTE])
+    if allow_mutate and kind in {"chat", "chat_group"}:
+        parts.extend(["", PROGRAM_VARIANT_NOTE])
     # Quick-reply buttons for both advice and edit turns
     parts.extend(["", GF_BTNS_PROMPT])
     if not use_native and allowed_tools is not None:

@@ -1198,3 +1198,96 @@ class AdminOutboundMessage(Base):
     admin: Mapped[User] = relationship(foreign_keys=[admin_user_id])
     user: Mapped[User | None] = relationship(foreign_keys=[user_id])
     group_chat: Mapped[GroupChat | None] = relationship()
+
+
+class ProgramDraft(Base):
+    """Named full-program variant. Does not change the live program until applied.
+
+    status: open | applied | archived | deleted
+    source: manual | coach | history
+    """
+
+    __tablename__ = "program_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    author_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), default="")
+    source: Mapped[str] = mapped_column(String(16), default="manual", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    draft_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    crew: Mapped[Crew | None] = relationship()
+    author: Mapped[User | None] = relationship()
+
+
+class ProgramChoiceVote(Base):
+    """One-of-many vote: crew picks a program draft (or keeps the live program)."""
+
+    __tablename__ = "program_choice_votes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    crew_id: Mapped[int] = mapped_column(
+        ForeignKey("crews.id", ondelete="CASCADE"), index=True
+    )
+    author_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    # [{key, draft_id, label, draft_json}] — json is the snapshot at launch
+    options_json: Mapped[str] = mapped_column(Text, default="[]")
+    voter_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Telegram chat id (same meaning as ProgramProposal.group_chat_id)
+    group_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    group_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    winner_key: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    crew: Mapped[Crew | None] = relationship()
+    author: Mapped[User | None] = relationship()
+    ballots: Mapped[list["ProgramChoiceBallot"]] = relationship(
+        back_populates="vote", cascade="all, delete-orphan"
+    )
+
+
+class ProgramChoiceBallot(Base):
+    __tablename__ = "program_choice_ballots"
+    __table_args__ = (
+        UniqueConstraint("vote_id", "user_id", name="uq_program_choice_ballot"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vote_id: Mapped[int] = mapped_column(
+        ForeignKey("program_choice_votes.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    option_key: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    vote: Mapped[ProgramChoiceVote] = relationship(back_populates="ballots")
+    user: Mapped[User] = relationship()

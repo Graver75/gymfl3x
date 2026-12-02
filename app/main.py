@@ -203,6 +203,19 @@ async def main() -> None:
         misfire_grace_time=3600,
         coalesce=True,
     )
+
+    from app.services.program_drafts import tick_choice_votes
+
+    scheduler.add_job(
+        tick_choice_votes,
+        "cron",
+        minute=40,
+        args=[bot],
+        id="choice_vote_tick",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        coalesce=True,
+    )
     scheduler.add_job(
         send_week_digests,
         "cron",
