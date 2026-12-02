@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     # comma list of provider ids that support tools, or "0"/"off" to disable all
     coach_tools_providers: str = Field(default="", alias="COACH_TOOLS_PROVIDERS")
     agent_max_steps: int = Field(default=24, alias="AGENT_MAX_STEPS")
+    # Coach self-feedback (Songularity-style). Off skips the prompt, the tool,
+    # and storage. Reflect is a second short call: off | fail | always.
+    agent_feedback: bool = Field(default=True, alias="AGENT_FEEDBACK")
+    agent_feedback_notify: bool = Field(default=True, alias="AGENT_FEEDBACK_NOTIFY")
+    agent_feedback_reflect: str = Field(default="off", alias="AGENT_FEEDBACK_REFLECT")
 
     @field_validator("admin_telegram_ids", mode="before")
     @classmethod
@@ -92,6 +97,21 @@ class Settings(BaseSettings):
     @classmethod
     def parse_coach_profile(cls, value: object) -> bool:
         return _parse_bool(value, default=False)
+
+    @field_validator("agent_feedback", "agent_feedback_notify", mode="before")
+    @classmethod
+    def parse_agent_feedback_flag(cls, value: object) -> bool:
+        return _parse_bool(value, default=True)
+
+    @field_validator("agent_feedback_reflect", mode="before")
+    @classmethod
+    def parse_agent_feedback_reflect(cls, value: object) -> str:
+        text = str(value or "off").strip().lower()
+        if text in {"1", "true", "yes", "on", "always", "all"}:
+            return "always"
+        if text in {"fail", "error", "errors", "failure"}:
+            return "fail"
+        return "off"
 
 
 def _parse_bool(value: object, *, default: bool) -> bool:

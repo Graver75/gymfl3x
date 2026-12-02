@@ -1878,6 +1878,13 @@ def admin_nn_load_kb(
     rows.append(
         [
             InlineKeyboardButton(
+                text=ui.BTN_ADM_AGENT_FEEDBACK, callback_data="adm:agfb:0:all:all"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text=ui.BTN_ADM_NN_DYN, callback_data="adm:nndyn:kind:7"
             )
         ]
@@ -3087,6 +3094,155 @@ def admin_agent_run_detail_kb(run_id: int, page: int) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text=ui.BTN_BACK, callback_data=f"adm:agruns:{page}"
+                )
+            ]
+        ]
+    )
+
+
+def admin_agent_feedback_kb(
+    items: list,
+    *,
+    page: int,
+    total: int,
+    page_size: int,
+    kind_code: str,
+    sev_code: str,
+    counts: dict[int, tuple[int, str]],
+) -> InlineKeyboardMarkup:
+    """counts: run_id → (n_items, worst severity)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for row in items:
+        rid = int(getattr(row, "id", 0) or 0)
+        n, worst = counts.get(rid, (0, ""))
+        mark = {"high": "🔴", "medium": "🟠", "low": "🟡", "info": "·"}.get(worst, "✓")
+        who = getattr(row, "user_label", None) or "?"
+        extra = f" ·{n}" if n else ""
+        label = f"{mark} #{rid} {who}{extra}"[:64]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"adm:agfbi:{rid}:{page}:{kind_code}:{sev_code}",
+                )
+            ]
+        )
+    pages = max(1, (total + page_size - 1) // page_size) if total else 1
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_PREV,
+                callback_data=f"adm:agfb:{page - 1}:{kind_code}:{sev_code}",
+            )
+        )
+    if pages > 1:
+        nav.append(
+            InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="adm:noop")
+        )
+    if page + 1 < pages:
+        nav.append(
+            InlineKeyboardButton(
+                text=ui.ICO_NEXT,
+                callback_data=f"adm:agfb:{page + 1}:{kind_code}:{sev_code}",
+            )
+        )
+    if nav:
+        rows.append(nav)
+
+    def _mark(code: str, current: str, label: str) -> str:
+        return f"✓ {label}" if code == current else label
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("all", kind_code, "все"),
+                callback_data=f"adm:agfb:0:all:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("bug", kind_code, "баг"),
+                callback_data=f"adm:agfb:0:bug:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("fail", kind_code, "сбой"),
+                callback_data=f"adm:agfb:0:fail:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("tool", kind_code, "tool"),
+                callback_data=f"adm:agfb:0:tool:{sev_code}",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("data", kind_code, "данные"),
+                callback_data=f"adm:agfb:0:data:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("conf", kind_code, "текст"),
+                callback_data=f"adm:agfb:0:conf:{sev_code}",
+            ),
+            InlineKeyboardButton(
+                text=_mark("idea", kind_code, "идея"),
+                callback_data=f"adm:agfb:0:idea:{sev_code}",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_mark("all", sev_code, "любая"),
+                callback_data=f"adm:agfb:0:{kind_code}:all",
+            ),
+            InlineKeyboardButton(
+                text=_mark("low", sev_code, "low"),
+                callback_data=f"adm:agfb:0:{kind_code}:low",
+            ),
+            InlineKeyboardButton(
+                text=_mark("med", sev_code, "med"),
+                callback_data=f"adm:agfb:0:{kind_code}:med",
+            ),
+            InlineKeyboardButton(
+                text=_mark("high", sev_code, "high"),
+                callback_data=f"adm:agfb:0:{kind_code}:high",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="↻ Частые",
+                callback_data=f"adm:agfba:{kind_code}",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text=ui.BTN_BACK, callback_data="adm:nnload")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_agent_feedback_detail_kb(
+    run_id: int, page: int, kind_code: str, sev_code: str
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_BACK,
+                    callback_data=f"adm:agfb:{page}:{kind_code}:{sev_code}",
+                )
+            ]
+        ]
+    )
+
+
+def admin_agent_feedback_agg_kb(kind_code: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=ui.BTN_BACK,
+                    callback_data=f"adm:agfb:0:{kind_code}:all",
                 )
             ]
         ]

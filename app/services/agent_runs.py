@@ -41,7 +41,7 @@ async def get_agent_run(session: AsyncSession, run_id: int) -> AgentRun | None:
     return await session.get(AgentRun, run_id)
 
 
-def format_agent_run_card(row: AgentRun) -> str:
+def format_agent_run_card(row: AgentRun, feedback: list[Any] | None = None) -> str:
     from app import ui_copy as ui
 
     steps: list[dict[str, Any]] = []
@@ -62,6 +62,13 @@ def format_agent_run_card(row: AgentRun) -> str:
         + (f" · draft={row.submitted_draft_id}" if row.submitted_draft_id else ""),
         f"ctx: {row.ctx_chars if row.ctx_chars is not None else '?'} chars · "
         f"{(row.elapsed_ms or 0) / 1000:.1f} s",
+        f"tokens: {int(getattr(row, 'prompt_tokens', 0) or 0)} in + "
+        f"{int(getattr(row, 'output_tokens', 0) or 0)} out"
+        + (
+            f" · finish {ui.esc(row.finish_reason)}"
+            if getattr(row, "finish_reason", None)
+            else ""
+        ),
         "",
         f"<b>Q:</b> {ui.esc((row.question or '')[:240])}",
     ]
@@ -91,6 +98,15 @@ def format_agent_run_card(row: AgentRun) -> str:
             lines.append(line)
         if len(steps) > 15:
             lines.append(f"<i>…ещё {len(steps) - 15} tools</i>")
+    if feedback:
+        lines.append("")
+        lines.append(f"<b>feedback</b> ({len(feedback)})")
+        from app.services.agent.self_feedback import format_feedback_item_line
+
+        for item in feedback[:8]:
+            lines.append(format_feedback_item_line(item))
+        if len(feedback) > 8:
+            lines.append(f"<i>…ещё {len(feedback) - 8} — в «Заметки агента»</i>")
     if row.final_text:
         lines.extend(["", f"<b>reply:</b> {ui.esc(row.final_text[:400])}"])
     text = "\n".join(lines)

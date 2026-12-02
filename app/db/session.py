@@ -353,6 +353,7 @@ async def _add_missing_columns(conn) -> None:
         await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN ctx_chars INTEGER"))
     if ar_cols and "elapsed_ms" not in ar_cols:
         await conn.execute(text("ALTER TABLE agent_runs ADD COLUMN elapsed_ms INTEGER"))
+    await ensure_agent_feedback_schema(conn)
 
     result = await conn.execute(text("PRAGMA table_info(program_proposal_votes)"))
     pv_cols = {row[1] for row in result}
@@ -365,6 +366,62 @@ async def _add_missing_columns(conn) -> None:
         )
 
     await _migrate_crews(conn)
+
+
+async def ensure_agent_feedback_schema(conn) -> None:
+    """Idempotent: token columns on agent_runs + agent_run_feedback table.
+
+    ``create_all`` builds the table on a fresh DB. This covers databases that
+    already had ``agent_runs`` before the feedback columns existed.
+    """
+    result = await conn.execute(text("PRAGMA table_info(agent_runs)"))
+    ar_cols = {row[1] for row in result}
+    if ar_cols and "prompt_tokens" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN prompt_tokens INTEGER DEFAULT 0")
+        )
+    if ar_cols and "output_tokens" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN output_tokens INTEGER DEFAULT 0")
+        )
+    if ar_cols and "finish_reason" not in ar_cols:
+        await conn.execute(
+            text("ALTER TABLE agent_runs ADD COLUMN finish_reason VARCHAR(32)")
+        )
+
+    await conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS agent_run_feedback (
+                id INTEGER PRIMARY KEY,
+                agent_run_id INTEGER NOT NULL
+                    REFERENCES agent_runs(id) ON DELETE CASCADE,
+                kind VARCHAR(24) NOT NULL,
+                severity VARCHAR(8) NOT NULL DEFAULT 'low',
+                tool_name VARCHAR(64),
+                title VARCHAR(200) NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                detail_json TEXT,
+                dedupe_key VARCHAR(64) NOT NULL,
+                source VARCHAR(24) NOT NULL DEFAULT 'friction',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+    )
+    for index_sql in (
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_agent_run_id "
+        "ON agent_run_feedback (agent_run_id)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_kind "
+        "ON agent_run_feedback (kind)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_severity "
+        "ON agent_run_feedback (severity)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_dedupe_key "
+        "ON agent_run_feedback (dedupe_key)",
+        "CREATE INDEX IF NOT EXISTS ix_agent_run_feedback_created_at "
+        "ON agent_run_feedback (created_at)",
+    ):
+        await conn.execute(text(index_sql))
 
 
 async def _migrate_crews(conn) -> None:
