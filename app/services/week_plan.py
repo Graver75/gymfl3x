@@ -804,8 +804,19 @@ async def exercises_for_week(
     *,
     crew_id: int | None = None,
 ) -> list[TemplateExercise]:
-    """Unique template exercises from schedule Mon–Sun of week_start (crew-scoped)."""
+    """Unique template exercises from schedule Mon–Sun of week_start (crew-scoped).
+
+    Rotation programs contribute every day in the cycle: the calendar week
+    does not decide which letter is next.
+    """
+    from app.services.rotation import MODE_ROTATION, crew_mode, ordered_rotation_templates
+
     by_id: dict[int, TemplateExercise] = {}
+    if crew_id is not None and await crew_mode(session, crew_id) == MODE_ROTATION:
+        for tpl in await ordered_rotation_templates(session, crew_id):
+            for ex in tpl.exercises or []:
+                by_id[ex.id] = ex
+        return sorted(by_id.values(), key=lambda e: (e.template_id, e.position, e.id))
     for offset in range(7):
         day = week_start + timedelta(days=offset)
         tpl = await get_template_for_weekday(

@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import select
 
@@ -19,8 +20,9 @@ from app.keyboards import (
     program_card_kb,
     program_empty_kb,
     program_pick_kb,
+    rotation_today_kb,
 )
-from app.services.reminders import WEEKDAY_NAMES, get_template_for_weekday
+from app.services.reminders import WEEKDAY_NAMES
 from app.services.telegram_safe import safe_edit_text
 from app.services.users import can_open_admin, get_or_create_user
 
@@ -297,22 +299,40 @@ async def show_today(message: Message) -> None:
 
     async with SessionLocal() as session:
         from app.services.crew import fix_active_crew
+        from app.services.rotation import MODE_ROTATION, today_view
 
         db = await get_or_create_user(
             session, message.from_user.id, message.from_user.full_name or "Athlete"
         )
         await fix_active_crew(session, db)
         await session.commit()
-        template = await get_template_for_weekday(
-            session, weekday, crew_id=db.active_crew_id
+        view = await today_view(
+            session, user_id=db.id, crew_id=db.active_crew_id, on_date=today
         )
 
-    kb = main_menu(user=user)
+    menu = main_menu(user=user)
+    if view.mode == MODE_ROTATION:
+        text = _rotation_today_text(view, weekday)
+        kb = (
+            rotation_today_kb(
+                view.days,
+                current_id=view.template.id if view.template else None,
+                can_start=not view.in_progress and bool(view.days),
+            )
+            if view.days
+            else menu
+        )
+        await message.answer(text, reply_markup=kb)
+        if kb is not menu:
+            await message.answer("Меню внизу.", reply_markup=menu)
+        return
+
+    template = view.template
     if not template:
         await message.answer(
             f"{ui.b(ui.BTN_TODAY)} {ui.b(WEEKDAY_NAMES[weekday])} — "
             "по графику отдых / день не назначен.",
-            reply_markup=kb,
+            reply_markup=menu,
         )
         return
 
@@ -321,5 +341,98 @@ async def show_today(message: Message) -> None:
         f"#{ui.esc(template.hashtag)}\n\n"
         + _format_template(template)
         + f"\n\nЖми «{ui.b(ui.BTN_WORKOUT)}», чтобы логировать.",
-        reply_markup=kb,
+        reply_markup=menu,
     )
+
+
+def _rotation_today_text(view, weekday: int) -> str:
+    template = view.template
+    if view.in_progress and template:
+        head = f"{ui.b(ui.BTN_TODAY)} — в процессе {ui.b(template.name)}"
+    elif template:
+        head = f"{ui.b(ui.BTN_TODAY)} — следующая по ротации {ui.b(template.name)}"
+    else:
+        return (
+            f"{ui.b(ui.BTN_TODAY)} {ui.b(WEEKDAY_NAMES[weekday])}\n"
+            "Ротация ещё без дней. Админ добавит их в графике."
+        )
+    body = (
+        f"{head}\n#{ui.esc(template.hashtag)}\n\n"
+        + _format_template(template)
+        + "\n\nДни идут по кругу и не зависят от дня недели. "
+        "У каждого свой следующий — после последней начатой или завершённой тренировки."
+    )
+    if view.in_progress:
+        body += f"\n\nПродолжить: «{ui.b(ui.BTN_WORKOUT)}»."
+    else:
+        body += "\n\nСтрелка — этот день. Можно выбрать другой."
+    return body
+
+
+@router.callback_query(F.data.startswith("td:view:"))
+async def today_view_day(callback: CallbackQuery) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    try:
+        template_id = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    settings = get_settings()
+    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+        from app.services.rotation import ordered_rotation_templates, today_view
+        from app.services.workout_ui import load_template_with_exercises
+
+        db = await get_or_create_user(
+            session, callback.from_user.id, callback.from_user.full_name or "Athlete"
+        )
+        await fix_active_crew(session, db)
+        await session.commit()
+        view = await today_view(
+            session, user_id=db.id, crew_id=db.active_crew_id, on_date=today
+        )
+        template = await load_template_with_exercises(session, template_id)
+        days = view.days or await ordered_rotation_templates(session, db.active_crew_id)
+        if template is None or template.crew_id != db.active_crew_id:
+            await callback.answer("Нет такого дня", show_alert=True)
+            return
+    text = (
+        f"{ui.b(template.name)}\n#{ui.esc(template.hashtag)}\n\n"
+        + _format_template(template)
+        + "\n\nЭто не старт — сначала закончи текущую тренировку."
+    )
+    await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=rotation_today_kb(
+            days, current_id=template.id, can_start=False
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("td:go:"))
+async def today_start_day(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    try:
+        template_id = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    from app.handlers.workout import start_crew_template
+
+    err = await start_crew_template(
+        callback.message,
+        state,
+        telegram_id=callback.from_user.id,
+        full_name=callback.from_user.full_name or "Athlete",
+        template_id=template_id,
+        edit=True,
+    )
+    if err:
+        await callback.answer(err, show_alert=True)
+        return
+    await callback.answer()

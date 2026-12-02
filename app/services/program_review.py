@@ -223,12 +223,35 @@ async def build_program_payload(
         session, limit=CHANGE_LOG_LIMIT, crew_id=crew_id, athlete_facing=True
     )
 
-    return {
+    from app.db.models import Crew
+    from app.services.rotation import (
+        MODE_ROTATION,
+        json_from_column,
+        normalize_mode,
+    )
+
+    crew = await session.get(Crew, crew_id) if crew_id is not None else None
+    mode = normalize_mode(getattr(crew, "schedule_mode", None) if crew else None)
+    if mode == MODE_ROTATION:
+        pos = {
+            t.id: (t.rotation_position is None, t.rotation_position or 0, t.id)
+            for t in templates_db
+        }
+        templates.sort(key=lambda row: pos.get(row["id"], (True, 0, 0)))
+    payload: dict[str, Any] = {
         "kind": KIND,
         "schedule": schedule,
         "templates": templates,
         "change_log": change_log,
     }
+    if mode == MODE_ROTATION:
+        payload["schedule_mode"] = MODE_ROTATION
+        payload["rotation"] = [t["name"] for t in templates]
+        payload["pointer"] = "per_user"
+        payload["reminder_weekdays"] = json_from_column(
+            getattr(crew, "reminder_weekdays", None) if crew else None
+        )
+    return payload
 
 
 def program_fingerprint(payload: dict[str, Any]) -> str:
@@ -237,6 +260,10 @@ def program_fingerprint(payload: dict[str, Any]) -> str:
         "schedule": payload.get("schedule"),
         "templates": payload.get("templates"),
     }
+    if payload.get("schedule_mode"):
+        slim["schedule_mode"] = payload.get("schedule_mode")
+        slim["rotation"] = payload.get("rotation")
+        slim["reminder_weekdays"] = payload.get("reminder_weekdays")
     raw = json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -341,19 +368,56 @@ async def build_program_card_text(
         if alarm is None:
             alarm = 3
 
+    from app.db.models import Crew
+    from app.services.rotation import (
+        MODE_ROTATION,
+        json_from_column,
+        normalize_mode,
+        ordered_rotation_templates,
+    )
+
+    crew = await session.get(Crew, crew_id) if crew_id is not None else None
+    mode = normalize_mode(getattr(crew, "schedule_mode", None) if crew else None)
+    shown = templates
     by_day = {s.weekday: s.template for s in schedule}
-    if title:
-        lines = [title, "", ui.b("🗓 График недели")]
+    if mode == MODE_ROTATION:
+        ordered = await ordered_rotation_templates(session, crew_id)
+        shown = ordered
+        if title:
+            lines = [title, "", ui.b("🔁 Ротация")]
+        else:
+            lines = [f"{ui.b(ui.BTN_PROGRAM)} Ротация (read-only):"]
+        lines.append(
+            "<i>Дни по кругу, без привязки к дню недели. "
+            "Следующий день у каждого свой — после последней начатой или завершённой тренировки.</i>"
+        )
+        if not ordered:
+            lines.append("· дни пока не заданы")
+        for i, tpl in enumerate(ordered, 1):
+            lines.append(f"{i}. {ui.b(tpl.name)}")
+        reminder = json_from_column(
+            getattr(crew, "reminder_weekdays", None) if crew else None
+        )
+        if reminder is None:
+            rem = "каждый день"
+        elif not reminder:
+            rem = "выключены"
+        else:
+            rem = ", ".join(WEEKDAY_NAMES[d] for d in reminder)
+        lines.append(f"Напоминания: {rem}.")
     else:
-        lines = [f"{ui.b(ui.BTN_PROGRAM)} График недели (read-only):"]
-    for weekday in range(7):
-        tpl = by_day.get(weekday)
-        label = ui.b(tpl.name) if tpl else "отдых"
-        lines.append(f"• {ui.b(WEEKDAY_NAMES[weekday])}: {label}")
+        if title:
+            lines = [title, "", ui.b("🗓 График недели")]
+        else:
+            lines = [f"{ui.b(ui.BTN_PROGRAM)} График недели (read-only):"]
+        for weekday in range(7):
+            tpl = by_day.get(weekday)
+            label = ui.b(tpl.name) if tpl else "отдых"
+            lines.append(f"• {ui.b(WEEKDAY_NAMES[weekday])}: {label}")
 
     lines.append("")
     lines.append(ui.b("📚 Дни программы") if title else f"{ui.b('Шаблоны:')}")
-    for tpl in templates:
+    for tpl in shown:
         lines.append("")
         lines.append(_format_template_html(tpl))
 

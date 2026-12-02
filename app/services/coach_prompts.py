@@ -165,7 +165,10 @@ DATA_SCHEMA_RU = """Компактный JSON (без дублей):
 • plan_calibration — sessions_required + by_exercise{ex_id:{done,required,calibrating}};
   пока calibrating=true по упражнению — это уточнение базы, НЕ «игнор плана»
 • week_plans — план ИИ текущей недели (ex_id, sets[{n,kg,reps,rpe}], advice) — не live_set
-• schedule — только week/week_group/week_plan: шаблоны пн–вс
+• schedule — только week/week_group/week_plan: шаблоны пн–вс.
+  Если schedule_mode=rotation (или today.rotation): тренировка НЕ привязана к wd.
+  today.tpl — следующий день ротации ЭТОГО атлета (у каждого свой указатель,
+  после его последней начатой или завершённой тренировки). Не называй этот день «понедельником».
 • notes, exercise_state (m = тренажёр, ss = суперсет-пара, muscles = группы мышц,
   bodyweight = свой вес), sessions
 • sessions: sets_n = рабочие подходы (уник. упражнение+номер); parts_n = все куски лога с дропами;

@@ -26,12 +26,14 @@ from app.services.program_drafts import (
     KEEP_KEY,
     apply_program_draft_to_crew,
     cast_choice_ballot,
+    create_program_draft,
     decide_choice,
     delete_program_draft,
     detach_live_ids,
     duplicate_from_live,
     duplicate_program_draft,
     finalize_choice_vote,
+    format_draft_card,
     normalize_coach_program,
     parse_options,
     start_choice_vote,
@@ -84,6 +86,26 @@ def test_normalize_russian_schedule():
     assert data["schedule"]["4"] is None
     assert data["templates"][1]["exercises"][0]["target_reps_min"] == 10
     assert data["templates"][1]["exercises"][0]["target_reps_max"] == 10
+    assert "schedule_mode" not in data
+
+
+def test_normalize_rotation_keeps_mode_order_and_reminders():
+    data = normalize_coach_program(
+        {
+            "schedule_mode": "rotation",
+            "rotation": ["Тяга", "Жим"],
+            "reminder_weekdays": ["Ср", "Пн"],
+            "templates": [
+                {"name": "Жим", "exercises": [{"name": "Жим лёжа", "sets": 3, "reps": 8}]},
+                {"name": "Тяга", "exercises": [{"name": "Тяга блока", "reps": 10}]},
+            ],
+            "schedule": {"Пн": "Жим", "Ср": "Тяга"},
+        }
+    )
+    assert data["schedule_mode"] == "rotation"
+    assert [t["name"] for t in data["templates"]] == ["Тяга", "Жим"]
+    assert data["reminder_weekdays"] == [0, 2]
+    assert data["schedule"]["0"] != data["schedule"]["2"]
 
 
 def test_decide_quorum_deadline_and_tie():
@@ -233,6 +255,103 @@ async def test_apply_solo_archives_previous(session: AsyncSession):
     logs = (await session.execute(select(ProgramChangeLog.action))).scalars().all()
     assert "draft.archive" in logs
     assert "draft.applied" in logs
+
+
+def _rotation_program() -> dict:
+    return normalize_coach_program(
+        {
+            "schedule_mode": "rotation",
+            "rotation": ["Спина", "Ноги"],
+            "reminder_weekdays": "каждый день",
+            "templates": [
+                {"name": "Ноги", "exercises": [{"name": "Присед", "sets": 3, "reps": 8}]},
+                {"name": "Спина", "exercises": [{"name": "Тяга", "sets": 3, "reps": 8}]},
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_program_draft_and_vote_apply_rotation(session: AsyncSession):
+    user = await _user(session, 20, "Нина")
+    solo = await _crew(session, "Своя", CrewKind.solo, user)
+    user.active_crew_id = solo.id
+    await apply_draft_dict(
+        session, solo.id, _program("Старая", "Жим"), user.id, detail="seed", upsert_custom_archive=False
+    )
+    body = _rotation_program()
+    variant = await create_program_draft(
+        session,
+        crew_id=solo.id,
+        author_user_id=user.id,
+        name="Круг",
+        source="coach",
+        data=body,
+    )
+    from app.services.program_proposal import parse_draft
+
+    stored = parse_draft(variant.draft_json)
+    assert stored["schedule_mode"] == "rotation"
+    assert [t["name"] for t in stored["templates"]] == ["Спина", "Ноги"]
+    card = format_draft_card(variant)
+    assert "Ротация" in card
+    assert "Спина" in card and "Ноги" in card
+
+    applied = await apply_program_draft_to_crew(session, variant, solo.id, user.id, user=user)
+    assert applied["ok"] is True
+    live = await snapshot_live(session, solo.id)
+    assert live["schedule_mode"] == "rotation"
+    assert [t["name"] for t in live["templates"]] == ["Спина", "Ноги"]
+    assert live.get("reminder_weekdays") in (None, [])
+    await session.refresh(solo)
+    assert solo.schedule_mode == "rotation"
+    positions = list(
+        (
+            await session.execute(
+                select(WorkoutTemplate.name, WorkoutTemplate.rotation_position)
+                .where(WorkoutTemplate.crew_id == solo.id)
+                .order_by(WorkoutTemplate.rotation_position)
+            )
+        ).all()
+    )
+    assert positions == [("Спина", 0), ("Ноги", 1)]
+
+    ira = await _user(session, 21, "Ира")
+    katya = await _user(session, 22, "Катя")
+    group = await _crew(session, "Тусовка", CrewKind.group, ira, katya)
+    await apply_draft_dict(
+        session, group.id, _program("Старая", "Жим"), ira.id, detail="seed", upsert_custom_archive=False
+    )
+    circle = await create_program_draft(
+        session,
+        crew_id=group.id,
+        author_user_id=ira.id,
+        name="Ротация",
+        source="coach",
+        data=_rotation_program(),
+    )
+    other = await duplicate_from_live(session, crew_id=group.id, author_user_id=katya.id, name="Как есть")
+    vote, err, _old = await start_choice_vote(
+        session,
+        crew_id=group.id,
+        author_user_id=ira.id,
+        draft_ids=[circle.id, other.id],
+        include_keep=False,
+    )
+    assert err is None and vote is not None
+    options = parse_options(vote.options_json)
+    winner = next(item for item in options if item["draft_id"] == circle.id)
+    assert parse_draft(winner["draft_json"])["schedule_mode"] == "rotation"
+    assert [t["name"] for t in parse_draft(winner["draft_json"])["templates"]] == ["Спина", "Ноги"]
+    await cast_choice_ballot(session, vote.id, ira.id, winner["key"])
+    await cast_choice_ballot(session, vote.id, katya.id, winner["key"])
+    done = await finalize_choice_vote(session, vote.id)
+    assert done["closed"] is True
+    live = await snapshot_live(session, group.id)
+    assert live["schedule_mode"] == "rotation"
+    assert [t["name"] for t in live["templates"]] == ["Спина", "Ноги"]
+    await session.refresh(group)
+    assert group.schedule_mode == "rotation"
 
 
 @pytest.mark.asyncio

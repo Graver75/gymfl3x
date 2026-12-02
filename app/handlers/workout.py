@@ -1689,12 +1689,15 @@ async def _start_workout_flow(
             )
             return
 
-        today_tpl = await get_template_for_weekday(
+        from app.services.rotation import MODE_ROTATION, today_view
+
+        view = await today_view(
             session,
-            weekday,
+            user_id=db_user.id,
             crew_id=db_user.active_crew_id,
             on_date=today,
         )
+        today_tpl = view.template
 
         if prefer_today and today_tpl:
             ws = WorkoutSession(
@@ -1727,22 +1730,34 @@ async def _start_workout_flow(
             return
 
         has_templates = await _crew_has_templates(session, db_user.active_crew_id)
+        rotation_days = view.days if view.mode == MODE_ROTATION else None
+        next_id = today_tpl.id if today_tpl and rotation_days else None
 
     await state.set_state(WorkoutSG.pick_mode)
     await state.update_data(session_date=today.isoformat())
-    hint = (
-        f"{ui.BTN_TODAY} по графику: {today_tpl.name}."
-        if today_tpl
-        else f"{ui.BTN_TODAY} {WEEKDAY_NAMES[weekday]} — в графике выходной."
-    )
+    if view.mode == MODE_ROTATION:
+        if today_tpl:
+            hint = f"Следующая по ротации: {today_tpl.name}."
+        else:
+            hint = "Ротация: дни ещё не заданы."
+    else:
+        hint = (
+            f"{ui.BTN_TODAY} по графику: {today_tpl.name}."
+            if today_tpl
+            else f"{ui.BTN_TODAY} {WEEKDAY_NAMES[weekday]} — в графике выходной."
+        )
     await message.answer(
         f"{hint}\nМеню внизу всегда доступно.",
         reply_markup=main_menu(user=user),
     )
     await message.answer(
-        "Как стартуем?",
+        "Как стартуем?"
+        + (" Стрелка — следующий день, остальные можно выбрать вручную." if rotation_days else ""),
         reply_markup=workout_mode_kb(
-            has_today=bool(today_tpl), has_templates=has_templates
+            has_today=bool(today_tpl) and not rotation_days,
+            has_templates=has_templates,
+            rotation_days=rotation_days,
+            next_template_id=next_id,
         ),
     )
 
@@ -1764,11 +1779,17 @@ async def workout_mode_today(callback: CallbackQuery, state: FSMContext) -> None
         )
         await fix_active_crew(session, user)
         await session.commit()
-        template = await get_template_for_weekday(
-            session, weekday, crew_id=user.active_crew_id, on_date=today
+        from app.services.rotation import today_view
+
+        view = await today_view(
+            session, user_id=user.id, crew_id=user.active_crew_id, on_date=today
         )
+        template = view.template
         if not template:
-            await callback.answer("Сегодня нет дня в графике", show_alert=True)
+            await callback.answer(
+                "Нет дня в ротации" if view.mode == "rotation" else "Сегодня нет дня в графике",
+                show_alert=True,
+            )
             return
         ws = WorkoutSession(
             user_id=user.id,
@@ -1993,10 +2014,15 @@ async def workout_mode_back(callback: CallbackQuery, state: FSMContext) -> None:
         )
         await fix_active_crew(session, user)
         await session.commit()
-        today_tpl = await get_template_for_weekday(
-            session, weekday, crew_id=user.active_crew_id, on_date=today
+        from app.services.rotation import MODE_ROTATION, today_view
+
+        view = await today_view(
+            session, user_id=user.id, crew_id=user.active_crew_id, on_date=today
         )
+        today_tpl = view.template
         has_templates = await _crew_has_templates(session, user.active_crew_id)
+        rotation_days = view.days if view.mode == MODE_ROTATION else None
+        next_id = today_tpl.id if today_tpl and rotation_days else None
         # Drop empty build-day session if user backs out with no sets
         data = await state.get_data()
         sid = data.get("session_id")
@@ -2017,17 +2043,106 @@ async def workout_mode_back(callback: CallbackQuery, state: FSMContext) -> None:
                 await session.commit()
     await state.set_state(WorkoutSG.pick_mode)
     await state.update_data(session_id=None, build_day=False, free_session=False)
-    hint = (
-        f"{ui.BTN_TODAY} по графику: {today_tpl.name}."
-        if today_tpl
-        else f"{ui.BTN_TODAY} {WEEKDAY_NAMES[weekday]} — в графике выходной."
-    )
+    if view.mode == "rotation":
+        hint = (
+            f"Следующая по ротации: {today_tpl.name}."
+            if today_tpl
+            else "Ротация: дни ещё не заданы."
+        )
+    else:
+        hint = (
+            f"{ui.BTN_TODAY} по графику: {today_tpl.name}."
+            if today_tpl
+            else f"{ui.BTN_TODAY} {WEEKDAY_NAMES[weekday]} — в графике выходной."
+        )
     await callback.message.edit_text(
         f"{hint}\nКак стартуем?",
         reply_markup=workout_mode_kb(
-            has_today=bool(today_tpl), has_templates=has_templates
+            has_today=bool(today_tpl) and not rotation_days,
+            has_templates=has_templates,
+            rotation_days=rotation_days,
+            next_template_id=next_id,
         ),
     )
+    await callback.answer()
+
+
+async def start_crew_template(
+    message: Message,
+    state: FSMContext,
+    *,
+    telegram_id: int,
+    full_name: str,
+    template_id: int,
+    edit: bool = True,
+) -> str | None:
+    """Start a program-day session. Returns an error string, or None on success."""
+    settings = get_settings()
+    today = datetime.now(ZoneInfo(settings.timezone)).date()
+    async with SessionLocal() as session:
+        from app.services.crew import fix_active_crew
+
+        user = await get_or_create_user(session, telegram_id, full_name)
+        await fix_active_crew(session, user)
+        await session.commit()
+        existing = await _active_session(session, user.id)
+        if existing is not None:
+            return "Сначала закончи текущую тренировку."
+        template = await load_template_with_exercises(session, template_id)
+        if not template or (
+            user.active_crew_id is None
+            or getattr(template, "crew_id", None) != user.active_crew_id
+        ):
+            return "Этот день не из твоей программы."
+        ws = WorkoutSession(
+            user_id=user.id,
+            template_id=template.id,
+            session_date=today,
+            status=SessionStatus.active,
+            started_at=utc_now(),
+        )
+        session.add(ws)
+        await session.commit()
+        await session.refresh(ws)
+        await log_action(
+            user.id,
+            "workout.start",
+            detail=f"{template.name} (#{template.hashtag})",
+            entity_type="session",
+            entity_id=ws.id,
+        )
+        await _show_session_map(
+            message,
+            state,
+            user_id=user.id,
+            template=template,
+            ws=ws,
+            prefix=f"Старт: {template.name} (#{template.hashtag})",
+            edit=edit,
+        )
+    return None
+
+
+@router.callback_query(F.data.startswith("wo:rot:"))
+async def workout_rotation_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message is None or callback.from_user is None or callback.data is None:
+        return
+    try:
+        template_id = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    err = await start_crew_template(
+        callback.message,
+        state,
+        telegram_id=callback.from_user.id,
+        full_name=callback.from_user.full_name or "Athlete",
+        template_id=template_id,
+        edit=True,
+    )
+    if err:
+        await callback.answer(err, show_alert=True)
+        return
     await callback.answer()
 
 

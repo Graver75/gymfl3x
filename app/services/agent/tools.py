@@ -114,6 +114,8 @@ async def _list_programs(ctx: AgentContext, _args: dict[str, Any]) -> dict[str, 
     else:
         crews = await list_user_crews(ctx.session, ctx.user.id)
     open_d = await get_open_draft(ctx.session, ctx.user.id)
+    from app.services.rotation import normalize_mode
+
     items = []
     for c in crews:
         items.append(
@@ -121,6 +123,7 @@ async def _list_programs(ctx: AgentContext, _args: dict[str, Any]) -> dict[str, 
                 "crew_id": c.id,
                 "name": c.name,
                 "kind": getattr(c.kind, "value", c.kind),
+                "schedule_mode": normalize_mode(getattr(c, "schedule_mode", None)),
                 "active": c.id == ctx.user.active_crew_id,
                 "has_open_draft": bool(open_d and open_d.crew_id == c.id),
             }
@@ -148,7 +151,15 @@ async def _get_program(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any
     if not await ctx.can_access_crew(crew_id):
         return _err("Нет доступа к этой программе.")
     live = await snapshot_live(ctx.session, crew_id)
-    return _ok(source="live", crew_id=crew_id, program=compact_program(live))
+    program = compact_program(live)
+    if program.get("schedule_mode") == "rotation":
+        from app.services.rotation import next_rotation_template
+
+        nxt = await next_rotation_template(
+            ctx.session, user_id=ctx.user.id, crew_id=crew_id
+        )
+        program["your_next_day"] = nxt.name if nxt else None
+    return _ok(source="live", crew_id=crew_id, program=program)
 
 
 async def _search_exercises(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -1026,6 +1037,73 @@ async def _set_schedule(ctx: AgentContext, args: dict[str, Any]) -> dict[str, An
     return _ok(weekday=weekday, day_key=day_key)
 
 
+async def _set_schedule_mode(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    """weekdays | rotation. Rotation order is the template list order."""
+    from app.services.rotation import (
+        MODE_ROTATION,
+        normalize_mode,
+        reminder_json_value,
+    )
+
+    err = _require_draft(ctx)
+    if err:
+        return err
+    data = draft_dict(ctx.draft)  # type: ignore[arg-type]
+    mode = normalize_mode(args.get("mode") or args.get("schedule_mode"))
+    data["schedule_mode"] = mode
+    if "reminder_weekdays" in args:
+        data["reminder_weekdays"] = reminder_json_value(args.get("reminder_weekdays"))
+    elif mode == MODE_ROTATION and "reminder_weekdays" not in data:
+        seeded = sorted(
+            int(k)
+            for k, val in (data.get("schedule") or {}).items()
+            if val and str(k).isdigit()
+        )
+        if seeded:
+            data["reminder_weekdays"] = seeded
+    save_draft_dict(ctx.draft, data)  # type: ignore[arg-type]
+    names = [str(t.get("name") or "") for t in data.get("templates") or []]
+    ctx.log(f"set_schedule_mode({mode})")
+    return _ok(
+        schedule_mode=mode,
+        rotation=names if mode == MODE_ROTATION else None,
+        reminder_weekdays=data.get("reminder_weekdays"),
+        note=(
+            "Ротация: дни по кругу, у каждого атлета свой следующий день. "
+            "reminder_weekdays — только когда слать напоминание."
+            if mode == MODE_ROTATION
+            else "График снова по дням недели."
+        ),
+    )
+
+
+async def _reorder_days(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    from app.services.rotation import reorder_templates
+
+    err = _require_draft(ctx)
+    if err:
+        return err
+    data = draft_dict(ctx.draft)  # type: ignore[arg-type]
+    raw = args.get("day_keys") or args.get("order") or args.get("days")
+    if not isinstance(raw, list) or not raw:
+        return _err("Нужен day_keys: полный порядок дней.")
+    indices: list[int] = []
+    for key in raw:
+        ti = template_index(data, str(key))
+        if ti is None:
+            return _err(f"День не найден: {key}")
+        if ti in indices:
+            return _err(f"День повторяется: {key}")
+        indices.append(ti)
+    msg = reorder_templates(data, indices)
+    if msg:
+        return _err(msg)
+    save_draft_dict(ctx.draft, data)  # type: ignore[arg-type]
+    names = [str(t.get("name") or "") for t in data.get("templates") or []]
+    ctx.log("reorder_days")
+    return _ok(rotation=names)
+
+
 async def _discard_draft(ctx: AgentContext, _args: dict[str, Any]) -> dict[str, Any]:
     n = await discard_open_drafts(ctx.session, ctx.user.id)
     ctx.draft = None
@@ -1255,7 +1333,11 @@ _TOOLS: list[Tool] = [
     ),
     Tool(
         name="get_program",
-        description="Текущий черновик или живая программа (по crew_id / активная).",
+        description=(
+            "Текущий черновик или живая программа (по crew_id / активная). "
+            "schedule_mode=weekdays — дни на пн–вс; rotation — круг дней "
+            "(rotation[], your_next_day у этого атлета, pointer=per_user)."
+        ),
         params_schema={
             "type": "object",
             "properties": {
@@ -1604,6 +1686,51 @@ _TOOLS: list[Tool] = [
         mutates=True,
     ),
     Tool(
+        name="set_schedule_mode",
+        description=(
+            "Режим программы: weekdays (график пн–вс) или rotation "
+            "(дни по кругу, без привязки к дню недели). "
+            "reminder_weekdays — опционально [0..6], только для напоминаний; "
+            "null/не передавать при переключении в rotation — взять дни, "
+            "где уже стоит шаблон, иначе напоминать каждый день. "
+            "Указатель ротации у каждого атлета свой."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["weekdays", "rotation"],
+                },
+                "reminder_weekdays": {
+                    "description": "Дни напоминаний 0=Пн..6=Вс, [] = без автонапоминаний, null = каждый день",
+                },
+            },
+            "required": ["mode"],
+        },
+        handler=_set_schedule_mode,
+        mutates=True,
+    ),
+    Tool(
+        name="reorder_days",
+        description=(
+            "Порядок дней ротации: day_keys — все дни черновика в новом порядке. "
+            "Первый в списке идёт после последнего."
+        ),
+        params_schema={
+            "type": "object",
+            "properties": {
+                "day_keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["day_keys"],
+        },
+        handler=_reorder_days,
+        mutates=True,
+    ),
+    Tool(
         name="discard_draft",
         description="Отменить открытый черновик.",
         params_schema={"type": "object", "properties": {}},
@@ -1887,6 +2014,8 @@ TOOL_PROGRESS_RU: dict[str, str] = {
     "set_superset": "собираю суперсет",
     "clear_superset": "снимаю суперсет",
     "set_schedule": "правлю расписание",
+    "set_schedule_mode": "меняю режим графика",
+    "reorder_days": "меняю порядок ротации",
     "edit_draft": "пакет правок",
     "discard_draft": "сбрасываю черновик",
     "submit_draft": "готовлю черновик",

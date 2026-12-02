@@ -141,6 +141,14 @@ class Crew(Base):
     persona_slug: Mapped[str | None] = mapped_column(
         String(64), nullable=True, index=True
     )
+    # weekdays = template per weekday (default). rotation = ordered days, per user.
+    schedule_mode: Mapped[str] = mapped_column(
+        String(16), default="weekdays", server_default="weekdays"
+    )
+    # Rotation only. NULL = remind every day; "" = no auto reminders; "0,2,4" = those weekdays.
+    # Weekday programs ignore this. The rotation pointer itself is not stored here:
+    # each member's next day is the one after their own last started/finished session.
+    reminder_weekdays: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -217,6 +225,8 @@ class WorkoutTemplate(Base):
     )
     name: Mapped[str] = mapped_column(String(128))
     hashtag: Mapped[str] = mapped_column(String(64))
+    # Order in rotation mode (0-based). Ignored while the crew stays on weekdays.
+    rotation_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     exercises: Mapped[list[TemplateExercise]] = relationship(
