@@ -67,40 +67,244 @@ async def typing_indicator(bot: Bot, chat_id: int) -> AsyncIterator[None]:
             pass
 
 
-def chunk_telegram_text(text: str, limit: int = 3500) -> list[str]:
-    """Split long Telegram HTML/text on newlines; never mid-word hard-cut.
+# Bot API rejects text longer than this (the string we send, tags included).
+TELEGRAM_MESSAGE_LIMIT = 4096
 
-    Prefers splitting between ``</blockquote>`` cards so HTML tags stay balanced
-    (Telegram rejects messages with an unclosed ``<blockquote>``).
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][\w-]*)([^>]*)>")
+_ATOMIC_TAGS = frozenset({"pre", "code", "blockquote"})
+
+
+def chunk_telegram_text(text: str, limit: int = 3500) -> list[str]:
+    """Split Telegram HTML/text so each piece is under ``limit`` (hard cap 4096).
+
+    Does not cut through a tag, and does not cut through a ``<pre>``, ``<code>``
+    or ``<blockquote>`` that fits in one message (a markdown table is a
+    ``<pre>``). When a split falls inside an open span, that span is closed at
+    the end of the chunk and reopened on the next one.
     """
-    text = (text or "").rstrip()
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").rstrip()
     if not text:
         return []
+    limit = max(1, min(int(limit), TELEGRAM_MESSAGE_LIMIT))
     if len(text) <= limit:
         return [text]
+    try:
+        parts = _split_balanced(text, limit)
+    except Exception:
+        logger.exception("chunk_telegram_text failed; line fallback")
+        parts = []
+    if not parts:
+        parts = _chunk_by_lines(text, limit)
+    return [p for p in parts if p and p.strip()]
 
-    # Prefer card boundaries first
-    if "</blockquote>" in text:
-        parts = re.split(r"(?<=</blockquote>)\n*", text)
-        chunks: list[str] = []
-        buf = ""
-        for part in parts:
-            if not part:
+
+def _split_balanced(text: str, limit: int) -> list[str]:
+    tags = list(_TAG_RE.finditer(text))
+    tag_ranges = [(m.start(), m.end()) for m in tags]
+    spans = _atomic_spans(tags)
+    n = len(text)
+    chunks: list[str] = []
+    pos = 0
+    guard = 0
+    while pos < n:
+        guard += 1
+        if guard > n + 2:
+            chunks.append(_balance(text, tags, pos, min(n, pos + limit)).rstrip())
+            break
+        if not text[pos:].strip():
+            break
+        end = _choose_end(text, tags, tag_ranges, spans, pos, limit)
+        if end <= pos:
+            end = min(n, pos + 1)
+        piece = _balance(text, tags, pos, end)
+        if piece.strip():
+            chunks.append(piece.rstrip())
+        pos = end if end > pos else pos + 1
+    return chunks
+
+
+def _atomic_spans(tags: list[re.Match[str]]) -> list[tuple[int, int]]:
+    stack: list[tuple[str, int]] = []
+    spans: list[tuple[int, int]] = []
+    for match in tags:
+        name = match.group(2).lower()
+        if name not in _ATOMIC_TAGS:
+            continue
+        raw = match.group(0)
+        if raw.endswith("/>"):
+            continue
+        if match.group(1):
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == name:
+                    spans.append((stack[i][1], match.end()))
+                    del stack[i:]
+                    break
+        else:
+            stack.append((name, match.start()))
+    return spans
+
+
+def _stack_at(tags: list[re.Match[str]], pos: int) -> list[tuple[str, str]]:
+    stack: list[tuple[str, str]] = []
+    for match in tags:
+        if match.start() >= pos:
+            break
+        name = match.group(2).lower()
+        raw = match.group(0)
+        if raw.endswith("/>") or name == "br":
+            continue
+        if match.group(1):
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == name:
+                    stack.pop(i)
+                    break
+        else:
+            stack.append((name, raw))
+    return stack
+
+
+def _balance(text: str, tags: list[re.Match[str]], start: int, end: int) -> str:
+    if end < start:
+        end = start
+    opened = _stack_at(tags, start)
+    still = _stack_at(tags, end)
+    prefix = "".join(raw for _, raw in opened)
+    suffix = "".join(f"</{name}>" for name, _ in reversed(still))
+    return prefix + text[start:end] + suffix
+
+
+def _inside_tag(pos: int, tag_ranges: list[tuple[int, int]]) -> tuple[int, int] | None:
+    for start, end in tag_ranges:
+        if start < pos < end:
+            return (start, end)
+        if start >= pos:
+            break
+    return None
+
+
+def _fits(
+    text: str,
+    tags: list[re.Match[str]],
+    start: int,
+    end: int,
+    limit: int,
+    tag_ranges: list[tuple[int, int]],
+) -> bool:
+    if end <= start or end > len(text):
+        return False
+    if _inside_tag(end, tag_ranges):
+        return False
+    return len(_balance(text, tags, start, end)) <= limit
+
+
+def _choose_end(
+    text: str,
+    tags: list[re.Match[str]],
+    tag_ranges: list[tuple[int, int]],
+    spans: list[tuple[int, int]],
+    pos: int,
+    limit: int,
+) -> int:
+    n = len(text)
+    hi = min(n, pos + limit)
+    best = pos
+    lo = pos + 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        snapped = _snap_out_of_tag(pos, mid, tag_ranges)
+        if snapped <= pos:
+            lo = mid + 1
+            continue
+        if _fits(text, tags, pos, snapped, limit, tag_ranges):
+            best = snapped
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best <= pos:
+        # A single tag longer than the limit, or a prefix of reopen tags.
+        nxt = _snap_out_of_tag(pos, min(n, pos + 1), tag_ranges)
+        return nxt if nxt > pos else min(n, pos + 1)
+
+    end = _respect_atomic(text, tags, tag_ranges, spans, pos, best, limit)
+    if not _fits(text, tags, pos, end, limit, tag_ranges):
+        end = best
+    end = _nice_boundary(text, tag_ranges, spans, pos, end)
+    if not _fits(text, tags, pos, end, limit, tag_ranges):
+        end = best if _fits(text, tags, pos, best, limit, tag_ranges) else end
+    return end if end > pos else min(n, pos + 1)
+
+
+def _snap_out_of_tag(
+    pos: int, end: int, tag_ranges: list[tuple[int, int]]
+) -> int:
+    hit = _inside_tag(end, tag_ranges)
+    if not hit:
+        return end
+    start, stop = hit
+    if start > pos:
+        return start
+    return stop if stop > pos else end
+
+
+def _span_holding(spans: list[tuple[int, int]], point: int) -> tuple[int, int] | None:
+    holder: tuple[int, int] | None = None
+    for start, end in spans:
+        if start < point < end and (holder is None or start >= holder[0]):
+            holder = (start, end)
+    return holder
+
+
+def _respect_atomic(
+    text: str,
+    tags: list[re.Match[str]],
+    tag_ranges: list[tuple[int, int]],
+    spans: list[tuple[int, int]],
+    pos: int,
+    fit: int,
+    limit: int,
+) -> int:
+    """Keep a table / pre / card whole when it fits; otherwise cut before it."""
+    seen = 0
+    while seen < 6:
+        seen += 1
+        holder = _span_holding(spans, fit)
+        if holder is None:
+            return fit
+        start, end = holder
+        span_len = end - start
+        if start <= pos:
+            if span_len <= limit and _fits(text, tags, pos, end, limit, tag_ranges):
+                return end
+            return fit
+        if span_len <= limit and _fits(text, tags, pos, end, limit, tag_ranges):
+            fit = end
+            continue
+        # Next message starts at the block so we don't slice it in half.
+        return start
+    return fit
+
+
+def _nice_boundary(
+    text: str,
+    tag_ranges: list[tuple[int, int]],
+    spans: list[tuple[int, int]],
+    pos: int,
+    fit: int,
+) -> int:
+    window = text[pos:fit]
+    for sep in ("\n\n", "\n", " "):
+        idx = window.rfind(sep)
+        while idx != -1:
+            end = pos + idx + len(sep)
+            if end <= pos or end > fit:
+                break
+            if _inside_tag(end, tag_ranges):
+                idx = window.rfind(sep, 0, idx)
                 continue
-            candidate = f"{buf}\n\n{part}".strip() if buf else part
-            if buf and len(candidate) > limit:
-                chunks.append(buf.strip())
-                buf = part
-            else:
-                buf = candidate
-        if buf:
-            if len(buf) <= limit:
-                chunks.append(buf.strip())
-            else:
-                chunks.extend(_chunk_by_lines(buf, limit))
-        return [c for c in chunks if c]
-
-    return _chunk_by_lines(text, limit)
+            if _span_holding(spans, end) and not _span_holding(spans, fit):
+                return fit
+            return end
+    return fit
 
 
 def _chunk_by_lines(text: str, limit: int) -> list[str]:
