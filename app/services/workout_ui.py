@@ -27,6 +27,36 @@ def touch_action_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def remember_superset_exit(current: list | tuple | str | None, pair_key: str | None) -> list[str]:
+    """Pair keys the athlete left for this workout. Does not touch the program."""
+    from app.services.forearm_superset_migrate import norm_pair_key
+
+    off: list[str] = []
+    raw: list | tuple | str = current or []
+    if isinstance(raw, str):
+        raw = [raw]
+    for item in raw:
+        key = norm_pair_key(None if item is None else str(item))
+        if key and key not in off:
+            off.append(key)
+    key = norm_pair_key(pair_key)
+    if key and key not in off:
+        off.append(key)
+    return off
+
+
+def superset_is_off(data: dict | None, pair_key: str | None) -> bool:
+    from app.services.forearm_superset_migrate import norm_pair_key
+
+    key = norm_pair_key(pair_key)
+    if not key:
+        return False
+    raw = (data or {}).get("superset_off") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return key in {norm_pair_key(None if item is None else str(item)) for item in raw}
+
+
 def rest_line(data: dict) -> str:
     raw = data.get("last_action_at")
     if not raw:

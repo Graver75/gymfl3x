@@ -940,7 +940,11 @@ def after_set_kb(
     rest_label: str | None = None,
     show_time_fix: bool = False,
 ) -> InlineKeyboardMarkup:
-    """After a set: for grip supersets hide «Ещё подход» — continue only via partner."""
+    """After a set.
+
+    A superset still offers the partner, and also another set of this
+    exercise plus a way to leave the pair for the rest of the workout.
+    """
     rows: list[list[InlineKeyboardButton]] = []
     if rest_label is not None:
         rows.append(
@@ -960,6 +964,17 @@ def after_set_kb(
     if paired:
         rows.append(
             [InlineKeyboardButton(text=grip_switch_label, callback_data=grip_switch_cb)]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=ui.same_exercise_set_label(target_sets, done_sets),
+                    callback_data="wo:more",
+                )
+            ]
+        )
+        rows.append(
+            [InlineKeyboardButton(text=ui.BTN_SS_LEAVE, callback_data="wo:ss:off")]
         )
     else:
         more = ui.more_set_label(target_sets, done_sets)
