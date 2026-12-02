@@ -10,7 +10,15 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AdminOpDraft, Crew, CrewMember, NnCoachMemory, ProgramProposal, User
+from app.db.models import (
+    AdminOpDraft,
+    Crew,
+    CrewKind,
+    CrewMember,
+    NnCoachMemory,
+    ProgramProposal,
+    User,
+)
 from app.services.crew import (
     crew_ids_with_templates,
     get_crew,
@@ -299,6 +307,7 @@ async def apply_draft(
     row: AdminOpDraft,
     *,
     bot: Any | None = None,
+    origin_chat_id: int | None = None,
 ) -> dict[str, Any]:
     if row.status != "open":
         return {"ok": False, "error": f"Черновик уже «{row.status}»."}
@@ -439,7 +448,12 @@ async def apply_draft(
             out = {"ok": True, "action": action, "message": f"Память #{mid} удалена."}
         elif action == "program_edit":
             from app.services.agent.admin_program_edit import program_sig
-            from app.services.program_proposal import apply_draft_dict, snapshot_live
+            from app.services.program_proposal import (
+                apply_draft_dict,
+                compute_diff,
+                snapshot_live,
+            )
+            from app.services.program_update_notify import notify_program_updated
 
             crew_id = int(args["crew_id"])
             draft = args.get("draft")
@@ -451,6 +465,8 @@ async def apply_draft(
                     "ok": False,
                     "error": "Программа изменилась после черновика — подготовь заново.",
                 }
+            crew = await session.get(Crew, crew_id)
+            diff = compute_diff(live, draft)
             await apply_draft_dict(
                 session,
                 crew_id,
@@ -459,11 +475,29 @@ async def apply_draft(
                 detail="админ-чат",
                 upsert_custom_archive=False,
             )
+            notice: dict[str, Any] | None = None
+            kind = getattr(crew.kind, "value", crew.kind) if crew is not None else None
+            if kind == CrewKind.group.value:
+                admin_user = await session.get(User, int(row.admin_user_id))
+                notice = await notify_program_updated(
+                    bot,
+                    session,
+                    crew_id=crew_id,
+                    crew_name=crew.name if crew is not None else None,
+                    author_name=(
+                        admin_user.display_name if admin_user is not None else None
+                    ),
+                    diff=diff,
+                    origin_chat_id=origin_chat_id,
+                )
             out = {
                 "ok": True,
                 "action": action,
                 "message": "Программа тусовки обновлена.",
                 "crew_id": crew_id,
+                "notice_html": (notice or {}).get("text"),
+                "notice_sent": bool((notice or {}).get("sent")),
+                "notice_inplace": bool((notice or {}).get("inplace")),
             }
         elif action == "clear_dialog":
             uid = int(args["user_id"])

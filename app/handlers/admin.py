@@ -484,7 +484,12 @@ async def adm_op_draft_decide(callback: CallbackQuery, state: FSMContext) -> Non
             await callback.answer(f"Уже «{row.status}»", show_alert=True)
             return
         if decide == "ok":
-            result = await apply_draft(session, row, bot=callback.bot)
+            result = await apply_draft(
+                session,
+                row,
+                bot=callback.bot,
+                origin_chat_id=callback.message.chat.id,
+            )
             if not result.get("ok"):
                 await callback.answer(
                     (result.get("error") or "Не удалось")[:180],
@@ -492,10 +497,21 @@ async def adm_op_draft_decide(callback: CallbackQuery, state: FSMContext) -> Non
                 )
                 return
             await session.commit()
-            text = (
-                f"{ui.ICO_DONE} {ui.esc(result.get('message') or 'Применено.')}\n\n"
-                f"<i>Черновик #{draft_id} выполнен.</i>"
-            )
+            if result.get("notice_inplace") and result.get("notice_html"):
+                text = (
+                    f"{result['notice_html']}\n\n"
+                    f"<i>Черновик #{draft_id} выполнен.</i>"
+                )
+            else:
+                sent_note = (
+                    "\n<i>В чат тусовки ушло одно уведомление.</i>"
+                    if result.get("notice_sent")
+                    else ""
+                )
+                text = (
+                    f"{ui.ICO_DONE} {ui.esc(result.get('message') or 'Применено.')}\n\n"
+                    f"<i>Черновик #{draft_id} выполнен.</i>{sent_note}"
+                )
             await callback.answer("Применено")
         else:
             result = await discard_draft(session, row)

@@ -112,7 +112,11 @@ async def agent_apply(callback: CallbackQuery) -> None:
             return
         try:
             result = await apply_agent_draft(
-                session, draft, user, bot=callback.bot
+                session,
+                draft,
+                user,
+                bot=callback.bot,
+                origin_chat_id=callback.message.chat.id,
             )
             await session.commit()
         except Exception:
@@ -136,11 +140,21 @@ async def agent_apply(callback: CallbackQuery) -> None:
     diff = result.get("diff") or {}
     summary = format_agent_diff_html(diff)
     if mode == "group_direct":
-        text = (
-            f"{ui.ICO_DONE} <b>Программа тусовки обновлена</b>\n\n"
-            f"{summary}\n\n"
-            "Голосование выкл. — изменения уже в программе "
-            "(уведомление ушло в чат тусовки, если он привязан)."
+        from app.services.program_update_notify import origin_ack
+
+        # Same text the group chat got. If this callback already is that
+        # chat, origin_ack is the only copy — notify did not send another.
+        text = origin_ack(
+            {
+                "text": result.get("notice_html")
+                or (
+                    f"{ui.ICO_DONE} <b>Программа тусовки обновлена</b>\n\n"
+                    f"{summary}\n\n"
+                    "Голосование выкл. — изменения уже в программе."
+                ),
+                "sent": bool(result.get("notice_sent")),
+                "inplace": bool(result.get("notice_inplace")),
+            }
         )
     elif mode == "group_vote":
         text = (
