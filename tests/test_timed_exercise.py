@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -21,7 +22,15 @@ from app.db.models import (
     WorkoutSession,
     WorkoutTemplate,
 )
-from app.handlers.workout import _logged_parts_from_sets, _upsert_logged_parts
+from app.handlers.workout import (
+    _hold_screen_text,
+    _logged_parts_from_sets,
+    _upsert_logged_parts,
+    hold_manual,
+    hold_stop,
+    typed_hold_seconds,
+)
+from app.keyboards import hold_timer_kb
 from app.services.live_timers import (
     cancel,
     clamp_rest,
@@ -52,6 +61,178 @@ class _Ex:
     def __init__(self, **kwargs):
         for key, value in kwargs.items():
             setattr(self, key, value)
+
+
+def _callbacks(markup) -> list[str]:
+    return [btn.callback_data for row in markup.inline_keyboard for btn in row]
+
+
+def _labels(markup) -> list[str]:
+    return [btn.text for row in markup.inline_keyboard for btn in row]
+
+
+class _HoldState:
+    def __init__(self, data: dict | None = None):
+        self.data = dict(data or {})
+
+    async def get_data(self):
+        return dict(self.data)
+
+    async def update_data(self, **kwargs):
+        self.data.update(kwargs)
+
+
+class _HoldMessage:
+    def __init__(self, text: str):
+        self.text = text
+        self.from_user = SimpleNamespace(id=7, full_name="Ann")
+        self.replies: list[str] = []
+
+    async def answer(self, text: str, **_kwargs):
+        self.replies.append(text)
+
+
+def test_hold_timer_kb_omits_type_seconds_button():
+    kb = hold_timer_kb([30, 45, 60, 90], show_fix=True, show_replace=True)
+    callbacks = _callbacks(kb)
+    labels = _labels(kb)
+    assert "wo:thold:manual" not in callbacks
+    assert all("Ввести секунды" not in text for text in labels)
+    assert "wo:tsec:45" in callbacks
+    assert callbacks.index("wo:thold:stop") < callbacks.index("wo:thold:fix")
+    assert "wo:repl" in callbacks
+    assert callbacks[-1] == "wo:back"
+
+    plain = _callbacks(hold_timer_kb([30]))
+    assert plain == ["wo:tsec:30", "wo:thold:stop", "wo:back"]
+
+
+def test_hold_screen_hints_invite_typing_not_the_removed_button():
+    live = _hold_screen_text(
+        "Планка",
+        {"current_set": 1, "drop_index": 0},
+        elapsed=12,
+        hint="Дальше: 1:05 — чуть дольше",
+        fixing=False,
+    )
+    assert "Ввести секунды" not in live
+    assert "wo:thold:manual" not in live
+    assert "написать число" in live
+    assert "готовое время" in live
+
+    fixing = _hold_screen_text(
+        "Планка",
+        {
+            "logged": [
+                {
+                    "set_number": 1,
+                    "drop_index": 0,
+                    "reps": 0,
+                    "weight": 0,
+                    "duration_sec": 40,
+                }
+            ]
+        },
+        elapsed=0,
+        hint="",
+        fixing=True,
+    )
+    assert "Ввести секунды" not in fixing
+    assert "напиши секунды" in fixing
+    assert "готовое время" in fixing
+
+
+async def test_typed_hold_seconds_still_logs_a_plain_message(monkeypatch):
+    calls: dict = {}
+
+    async def append(_target, _state, reps, *, edit, from_user_id, from_user_name, duration_sec):
+        calls.update(
+            reps=reps,
+            edit=edit,
+            from_user_id=from_user_id,
+            from_user_name=from_user_name,
+            duration_sec=duration_sec,
+        )
+
+    monkeypatch.setattr("app.handlers.workout._append_reps_and_continue", append)
+    state = _HoldState({"time_fix": False})
+    await typed_hold_seconds(_HoldMessage(" 45 "), state)
+    assert calls == {
+        "reps": 0,
+        "edit": False,
+        "from_user_id": 7,
+        "from_user_name": "Ann",
+        "duration_sec": 45,
+    }
+    assert state.data["set_finished_at"]
+
+
+async def test_typed_hold_seconds_replaces_last_duration_when_fixing(monkeypatch):
+    shown: dict = {}
+
+    async def show(_target, state, *, edit, with_rest):
+        shown["edit"] = edit
+        shown["with_rest"] = with_rest
+        shown["logged"] = (await state.get_data())["logged"]
+
+    monkeypatch.setattr("app.handlers.workout._show_after_set", show)
+    state = _HoldState(
+        {
+            "time_fix": True,
+            "logged": [
+                {
+                    "set_number": 1,
+                    "drop_index": 0,
+                    "reps": 0,
+                    "weight": 0,
+                    "duration_sec": 30,
+                }
+            ],
+        }
+    )
+    await typed_hold_seconds(_HoldMessage("90"), state)
+    assert shown["edit"] is False
+    assert shown["with_rest"] is False
+    assert shown["logged"][-1]["duration_sec"] == 90
+    assert state.data["draft_reps"] == 90
+    assert state.data["time_fix"] is False
+
+
+async def test_typed_hold_seconds_rejects_non_integers():
+    state = _HoldState()
+    message = _HoldMessage("полторы")
+    await typed_hold_seconds(message, state)
+    assert message.replies == ["Целое число секунд, например 45 или 90."]
+    assert "set_finished_at" not in state.data
+
+    blank = _HoldMessage("0")
+    await typed_hold_seconds(blank, state)
+    assert blank.replies == ["Целое число секунд, например 45 или 90."]
+
+
+async def test_stop_during_fix_asks_to_type_or_pick_a_preset():
+    answers: list[tuple] = []
+
+    class _Cb:
+        message = SimpleNamespace()
+        from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text="", **kwargs):
+            answers.append((text, kwargs))
+
+    await hold_stop(_Cb(), _HoldState({"time_fix": True, "logged": [{"duration_sec": 30}]}))
+    assert answers == [("Напиши секунды или нажми готовое время", {"show_alert": True})]
+
+
+async def test_legacy_manual_seconds_button_still_answers():
+    answers: list[tuple] = []
+
+    class _Cb:
+        async def answer(self, text="", **kwargs):
+            answers.append((text, kwargs))
+
+    await hold_manual(_Cb(), _HoldState())
+    assert answers == [("Напиши секунды в чат, например 45 или 90", {"show_alert": True})]
 
 
 def test_format_duration_short_and_clock():

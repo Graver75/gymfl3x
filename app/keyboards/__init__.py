@@ -936,7 +936,6 @@ def hold_timer_kb(
     for i in range(0, len(chips), 4):
         rows.append(chips[i : i + 4])
     rows.append([InlineKeyboardButton(text="⏹ Стоп", callback_data="wo:thold:stop")])
-    rows.append([InlineKeyboardButton(text="⌨️ Ввести секунды", callback_data="wo:thold:manual")])
     if show_fix:
         rows.append([InlineKeyboardButton(text="✏️ Поправить последний", callback_data="wo:thold:fix")])
     if show_replace:
