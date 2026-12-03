@@ -1007,7 +1007,7 @@ def _hold_screen_text(header: str, data: dict, *, elapsed: int, hint: str, fixin
     if fixing:
         return (
             f"{header}\n\nПоследний подход: {format_logged_parts(data.get('logged') or [])}\n"
-            "Новая длительность в секундах (или кнопка):"
+            "Новая длительность: напиши секунды или нажми готовое время."
         )
     lines = [
         header,
@@ -4786,7 +4786,7 @@ async def hold_stop(callback: CallbackQuery, state: FSMContext) -> None:
         return
     data = await state.get_data()
     if data.get("time_fix"):
-        await callback.answer("Напиши секунды или выбери кнопку", show_alert=True)
+        await callback.answer("Напиши секунды или нажми готовое время", show_alert=True)
         return
     await state.update_data(**_finish_stamp(data, force=True))
     await _append_reps_and_continue(
@@ -4801,6 +4801,8 @@ async def hold_stop(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer("Записал")
 
 
+# Old hold messages can still show «⌨️ Ввести секунды». New keyboards omit it;
+# a plain number in chat is the way to enter seconds.
 @router.callback_query(WorkoutSG.timed, F.data == "wo:thold:manual")
 async def hold_manual(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer("Напиши секунды в чат, например 45 или 90", show_alert=True)
